@@ -62,6 +62,16 @@ module RustTaintTrackingGen<DataFlowImpl::RustDataFlowInputSig I> implements
         not excludedTaintStepContent(cs.getAReadContent())
       )
       or
+      // A field read through an implicit dereference gives rise to a taint step as
+      // well. In `params.name`, where `params` is a wrapper that derefs to the struct
+      // (for example an `actix_web::web::Query<T>`), there is no read step from `params`
+      // to the field, because the field belongs to the wrapper's target.
+      exists(FieldExpr access |
+        pred.asExpr() = access.getContainer() and
+        succ.asExpr() = access and
+        not DataFlow::readStep(pred, _, succ)
+      )
+      or
       exists(FormatArgsExpr format | succ.asExpr() = format |
         pred.asExpr() = format.getAnArg().getExpr()
         or
