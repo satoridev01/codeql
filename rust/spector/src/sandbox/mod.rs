@@ -7,6 +7,7 @@
 
 pub mod docker;
 pub mod local;
+pub mod scan;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -29,6 +30,36 @@ pub struct Options {
     pub cache: bool,
     /// Extra label for every container, network and volume, so a controller can clean up.
     pub run_label: Option<String>,
+    /// Relative CPU weight of every container (Docker's default is 1024). A controller that
+    /// shares its host sets a lower one, so its builds yield under contention.
+    pub cpu_shares: Option<u32>,
+    /// The link is slow or shared: downloads use plain connections in parallel instead of
+    /// one multiplexed connection (which gets one share of a saturated link), and retry more.
+    pub slow_link: bool,
+}
+
+impl Options {
+    /// Environment of a container that downloads dependencies.
+    pub fn fetch_env(&self) -> Vec<String> {
+        if !self.slow_link {
+            return Vec::new();
+        }
+        ["CARGO_HTTP_MULTIPLEXING=false", "CARGO_NET_RETRY=6", "CARGO_HTTP_TIMEOUT=120"]
+            .iter()
+            .flat_map(|pair| ["-e".to_string(), (*pair).to_string()])
+            .collect()
+    }
+}
+
+fn env_number<T: std::str::FromStr>(name: &str) -> Option<T> {
+    std::env::var(name).ok().and_then(|value| value.trim().parse().ok())
+}
+
+/// A Docker memory size from the environment (`8g`, `512m`), when it is one.
+fn env_memory(name: &str) -> Option<String> {
+    let value = std::env::var(name).ok()?.trim().to_ascii_lowercase();
+    let digits = value.trim_end_matches(['g', 'm']);
+    (value.len() == digits.len() + 1 && !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())).then_some(value)
 }
 
 impl Default for Options {
@@ -38,8 +69,8 @@ impl Default for Options {
             cpus: "2".to_string(),
             memory: "1g".to_string(),
             pids: 256,
-            build_jobs: parallelism.clamp(1, 8),
-            build_memory: "8g".to_string(),
+            build_jobs: env_number::<usize>("SPECTOR_BUILD_JOBS").filter(|jobs| (1..=64).contains(jobs)).unwrap_or(parallelism.clamp(1, 8)),
+            build_memory: env_memory("SPECTOR_BUILD_MEMORY").unwrap_or_else(|| "8g".to_string()),
             build_timeout: Duration::from_secs(1800),
             start_timeout: Duration::from_secs(90),
             cache: std::env::var("SPECTOR_IMAGE_CACHE").is_ok_and(|value| value == "1"),
@@ -48,6 +79,8 @@ impl Default for Options {
                     && label.len() <= 64
                     && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
             }),
+            cpu_shares: env_number::<u32>("SPECTOR_CPU_SHARES").filter(|shares| (2..=262_144).contains(shares)),
+            slow_link: std::env::var("SPECTOR_SLOW_LINK").is_ok_and(|value| value == "1"),
         }
     }
 }
@@ -189,6 +222,17 @@ mod tests {
         let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000 10001        0 1 1 0\n   1: 0B00007F:A1B2 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 2 1 0\n   2: 0100007F:C350 0100007F:0BB8 01 00000000:00000000 00:00000000 00000000 10001        0 3 1 0\n   0: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 10001 0 4 1 0\n";
         assert_eq!(listening_ports(table), vec![3000, 8080]);
         assert!(listening_ports("").is_empty());
+    }
+
+    #[test]
+    fn memory_sizes_from_the_environment_are_checked() {
+        std::env::set_var("RUSTSPECTOR_TEST_MEMORY", "12G");
+        assert_eq!(env_memory("RUSTSPECTOR_TEST_MEMORY").as_deref(), Some("12g"));
+        for bad in ["", "g", "12", "12gb", "-1g", "1g --privileged"] {
+            std::env::set_var("RUSTSPECTOR_TEST_MEMORY", bad);
+            assert_eq!(env_memory("RUSTSPECTOR_TEST_MEMORY"), None, "{bad}");
+        }
+        std::env::remove_var("RUSTSPECTOR_TEST_MEMORY");
     }
 
     #[test]

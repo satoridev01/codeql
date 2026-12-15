@@ -1,0 +1,347 @@
+//! CodeQL inside the sandbox.
+//!
+//! Building a Rust database is not a read-only operation on the project: the extractor
+//! loads it the way an editor does, which compiles and runs its build scripts and loads
+//! the procedural macros of every dependency. On a repository nobody has reviewed, that is
+//! running its code. So the database is built in a container with no network and no
+//! capabilities, after the dependencies were downloaded by a container that runs none of
+//! the project's code, and the queries run in a third container that never saw that code
+//! run. Nothing but the SARIF log leaves the sandbox.
+
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use crate::codeql::EXTRACTOR_TOOLCHAIN;
+use crate::sandbox::docker::{docker, docker_owned, ensure_base_image, CARGO_VOLUME, LABEL, QUICK, USER};
+use crate::util;
+
+/// Where the host directories appear in the containers.
+pub const DIST_MOUNT: &str = "/opt/codeql";
+pub const PACKS_MOUNT: &str = "/opt/rs-packs";
+pub const COMPILED_MOUNT: &str = "/opt/rs-compiled";
+/// The writable copy of `PACKS_MOUNT`, so the CLI can keep its compilation cache.
+pub const PACKS_WORK: &str = "/work/packs";
+
+/// Manifests whose dependencies are downloaded, shallowest first. A workspace is covered by
+/// its root manifest; the bound is for repositories that are a collection of projects.
+const MAX_MANIFESTS: usize = 24;
+
+pub struct Request<'a> {
+    pub source: &'a Path,
+    /// The unpacked CodeQL distribution (the directory that holds the `codeql` launcher).
+    pub dist: &'a Path,
+    /// The adapter's own packs (fact queries and model rows), as sources.
+    pub packs: &'a Path,
+    /// Precompiled packs, when the scan uses them.
+    pub compiled: Option<&'a Path>,
+    /// Arguments of `codeql database analyze <db>`, with container paths.
+    pub analyze: Vec<String>,
+    pub threads: usize,
+    pub ram_mb: usize,
+    pub timeout: Duration,
+}
+
+/// What one container of the scan runs, and within which limits.
+struct Step<'a> {
+    name: &'a str,
+    network: bool,
+    memory: &'a str,
+    cpus: usize,
+    mounts: &'a [String],
+    script: &'a str,
+    args: &'a [String],
+    timeout: Duration,
+}
+
+struct Scan {
+    id: String,
+    image: String,
+    run_label: Option<String>,
+    cpu_shares: Option<u32>,
+    fetch_env: Vec<String>,
+}
+
+impl Scan {
+    fn name(&self, kind: &str) -> String {
+        format!("rustspector-scan{kind}-{}", self.id)
+    }
+
+    fn labels(&self) -> Vec<String> {
+        let mut labels = vec!["--label".to_string(), format!("{LABEL}.run={}", self.id)];
+        if let Some(label) = &self.run_label {
+            labels.push("--label".to_string());
+            labels.push(format!("ci.satori.spector.verify-run={label}"));
+        }
+        labels
+    }
+
+    /// One container of the scan. It is named, so a step that outlives its time limit can
+    /// be removed: killing the `docker run` client leaves its container running.
+    fn container(&self, step: &Step) -> util::Output {
+        let name = self.name(&format!("-{}", step.name));
+        let mut command = vec!["run".to_string(), "--rm".to_string(), "--name".to_string(), name.clone()];
+        command.extend(self.labels());
+        if let Some(shares) = self.cpu_shares {
+            command.extend(["--cpu-shares".to_string(), shares.to_string()]);
+        }
+        if step.network {
+            command.extend(self.fetch_env.iter().cloned());
+        } else {
+            command.extend(["--network".to_string(), "none".to_string()]);
+        }
+        command.extend(
+            [
+                "--user", USER, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "4096",
+                "--memory", step.memory, "--cpus", &step.cpus.to_string(),
+                "--tmpfs", "/tmp:rw,exec,nosuid,size=4g,mode=1777",
+                "-e", "HOME=/tmp", "-e", "CARGO_TERM_COLOR=never",
+                "-e", &format!("CARGO_BUILD_JOBS={}", step.cpus),
+            ]
+            .iter()
+            .map(|arg| (*arg).to_string()),
+        );
+        for mount in step.mounts {
+            command.push("-v".to_string());
+            command.push(mount.clone());
+        }
+        command.extend([self.image.clone(), "sh".to_string(), "-c".to_string(), step.script.to_string(), "sh".to_string()]);
+        command.extend(step.args.iter().cloned());
+        let output = docker_owned(&command, None, step.timeout);
+        if output.timed_out {
+            let _ = docker(&["rm", "-f", "-v", &name], None, QUICK);
+        }
+        output
+    }
+
+    fn remove(&self) {
+        for step in ["-fetch", "-extract", "-analyze", "-load"] {
+            let _ = docker(&["rm", "-f", "-v", &self.name(step)], None, QUICK);
+        }
+        for volume in [self.name("-src"), self.name("-work")] {
+            let _ = docker(&["volume", "rm", "-f", &volume], None, QUICK);
+        }
+    }
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+fn bind(host: &Path, mount: &str) -> Result<String, String> {
+    let real = std::fs::canonicalize(host).map_err(|error| format!("`{}` cannot be mounted: {error}", host.display()))?;
+    let text = real.to_string_lossy().into_owned();
+    if text.contains(':') {
+        return Err(format!("`{text}` cannot be mounted into the sandbox: its path contains `:`"));
+    }
+    Ok(format!("{text}:{mount}:ro"))
+}
+
+/// Builds the database and runs the queries in containers. Returns the SARIF log's text and
+/// notes about what the analysis lacked.
+pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
+    let image = ensure_base_image().map_err(|error| error.message().to_string())?;
+    let defaults = crate::sandbox::Options::default();
+    let scan = Scan {
+        id: util::hex(&util::random_bytes(6)),
+        image,
+        fetch_env: defaults.fetch_env(),
+        run_label: defaults.run_label,
+        cpu_shares: defaults.cpu_shares,
+    };
+    let started = Instant::now();
+    let remaining = |floor: u64| request.timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(floor));
+
+    for volume in [scan.name("-src"), scan.name("-work"), CARGO_VOLUME.to_string()] {
+        let mut create = vec!["volume".to_string(), "create".to_string()];
+        if volume == CARGO_VOLUME {
+            create.extend(["--label".to_string(), format!("{LABEL}.cache=1")]);
+        } else {
+            create.extend(scan.labels());
+        }
+        create.push(volume);
+        let created = docker_owned(&create, None, QUICK);
+        if !created.ok() {
+            return Err(format!("could not create a sandbox volume: {}", created.combined()));
+        }
+    }
+    let src = format!("{}:/src", scan.name("-src"));
+    let work = format!("{}:/work", scan.name("-work"));
+    let dist = bind(request.dist, DIST_MOUNT)?;
+
+    // The source goes in as an archive on standard input; nothing of the host is mounted
+    // writable.
+    let archive = util::run(
+        Command::new("tar").arg("-C").arg(request.source).args(["--exclude=./.git", "-cf", "-", "."]),
+        None,
+        Duration::from_secs(300),
+    );
+    if !archive.ok() {
+        return Err(format!("could not archive the source tree: {}", archive.err()));
+    }
+    let mut load = vec!["run".to_string(), "--rm".to_string(), "-i".to_string(), "--name".to_string(), scan.name("-load")];
+    load.extend(scan.labels());
+    load.extend(
+        ["--network", "none", "--user", USER, "--cap-drop", "ALL", "-v", &src, &scan.image, "tar", "-xf", "-", "-C", "/src"]
+            .iter()
+            .map(|arg| (*arg).to_string()),
+    );
+    let loaded = docker_owned(&load, Some(&archive.stdout), Duration::from_secs(600));
+    if !loaded.ok() {
+        return Err(format!("could not copy the source into the sandbox: {}", loaded.combined()));
+    }
+
+    // Dependencies: downloaded with the extractor's own toolchain, by a container that
+    // compiles nothing. A manifest that does not resolve is not fatal: its crate is
+    // extracted without its dependencies.
+    let fetch_script = format!(
+        "export RUSTUP_TOOLCHAIN={EXTRACTOR_TOOLCHAIN}; cd /src || exit 1; : > /tmp/failed; \
+         find . -name Cargo.toml -not -path '*/target/*' -not -path '*/node_modules/*' -not -path '*/vendor/*' \
+         | awk -F/ '{{ print NF, $0 }}' | sort -n | cut -d' ' -f2- | head -n {MAX_MANIFESTS} > /tmp/manifests; \
+         while IFS= read -r manifest; do \
+             cargo fetch --manifest-path \"$manifest\" >/dev/null 2>/tmp/fetch.err \
+               || echo \"$manifest: $(grep -m1 -A2 '^error' /tmp/fetch.err | tr '\\n' ' ' | cut -c1-300)\" >> /tmp/failed; \
+         done < /tmp/manifests; \
+         echo \"{FETCH_SUMMARY} manifests=$(($(wc -l < /tmp/manifests))) failed=$(($(wc -l < /tmp/failed)))\" >&2; \
+         head -n 3 /tmp/failed >&2; true"
+    );
+    let cargo_rw = format!("{CARGO_VOLUME}:/cargo-home");
+    // At most half of the scan's time: on a slow link the downloads are most of it, and
+    // what was not downloaded only costs precision.
+    let fetch_limit = remaining(60).min(request.timeout / 2);
+    let fetched = scan.container(&Step {
+        name: "fetch",
+        network: true,
+        memory: "4g",
+        cpus: 2,
+        mounts: &[src.clone(), cargo_rw],
+        script: &fetch_script,
+        args: &[],
+        timeout: fetch_limit,
+    });
+    let mut notes = Vec::new();
+    if fetched.timed_out {
+        notes.push("the dependencies were not all downloaded within the time limit; crates were analyzed without the missing ones".to_string());
+    } else if let Some(note) = fetch_note(&fetched.err()) {
+        notes.push(note);
+    }
+
+    // The database: the project's build scripts and procedural macros run here, offline.
+    let memory = format!("{}m", (request.ram_mb + 6144).max(8192));
+    let cargo_ro = format!("{CARGO_VOLUME}:/cargo-home:ro");
+    let extract_script = format!(
+        "export CARGO_NET_OFFLINE=true; exec {DIST_MOUNT}/codeql database create /work/db --language=rust --overwrite \
+         --threads={threads} --ram={ram} --source-root /src",
+        threads = request.threads,
+        ram = request.ram_mb,
+    );
+    let extracted = scan.container(&Step {
+        name: "extract",
+        network: false,
+        memory: &memory,
+        cpus: request.threads,
+        mounts: &[src, cargo_ro, work.clone(), dist.clone()],
+        script: &extract_script,
+        args: &[],
+        timeout: remaining(120),
+    });
+    if !extracted.ok() {
+        let why = if extracted.timed_out { " within the time limit" } else { "" };
+        return Err(format!(
+            "CodeQL could not build the database{why}:\n{}\n{}",
+            util::tail(&extracted.combined(), 40),
+            notes.join("\n")
+        ));
+    }
+
+    // The queries: a container that never ran the project's code.
+    let mut mounts = vec![work, dist, bind(request.packs, PACKS_MOUNT)?];
+    if let Some(compiled) = request.compiled {
+        mounts.push(bind(compiled, COMPILED_MOUNT)?);
+    }
+    let analyze_script = format!(
+        "rm -rf {PACKS_WORK} && cp -r {PACKS_MOUNT} {PACKS_WORK} || exit 1; \
+         {DIST_MOUNT}/codeql database analyze /work/db \"$@\" --output /work/results.sarif >&2 || exit 1; \
+         cat /work/results.sarif"
+    );
+    let analyzed = scan.container(&Step {
+        name: "analyze",
+        network: false,
+        memory: &memory,
+        cpus: request.threads,
+        mounts: &mounts,
+        script: &analyze_script,
+        args: &request.analyze,
+        timeout: remaining(120),
+    });
+    if !analyzed.ok() {
+        let why = if analyzed.timed_out { " within the time limit" } else { "" };
+        return Err(format!("CodeQL could not run the queries{why}:\n{}", util::tail(&analyzed.err(), 40)));
+    }
+    let sarif = analyzed.out();
+    if !sarif.trim_start().starts_with('{') {
+        return Err(format!("CodeQL returned no SARIF log:\n{}", util::tail(&analyzed.err(), 20)));
+    }
+    Ok((sarif, notes))
+}
+
+/// The line the fetch step ends with: how many manifests it saw and how many did not resolve.
+const FETCH_SUMMARY: &str = "SPECTOR_FETCH";
+
+/// What the fetch step's output says went wrong, for the report's notes. A crate whose
+/// dependencies are missing is still analyzed, but flows through them are not found.
+fn fetch_note(stderr: &str) -> Option<String> {
+    let mut lines = stderr.lines().skip_while(|line| !line.starts_with(FETCH_SUMMARY));
+    let summary = lines.next()?;
+    let number = |key: &str| -> Option<usize> {
+        summary.split_whitespace().find_map(|word| word.strip_prefix(key)).and_then(|value| value.parse().ok())
+    };
+    let (manifests, failed) = (number("manifests=")?, number("failed=")?);
+    if failed == 0 {
+        return None;
+    }
+    let first = lines.next().map(|line| format!(" (first: {})", util::clip(line.trim(), 240))).unwrap_or_default();
+    Some(format!(
+        "the dependencies of {failed} of {manifests} manifest(s) could not be downloaded; their crates were analyzed without them{first}"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mount_is_read_only_and_refuses_a_path_docker_would_misread() {
+        let directory = util::temp_dir("rustspector-scan-test").unwrap();
+        let mount = bind(&directory, DIST_MOUNT).unwrap();
+        assert!(mount.ends_with(":/opt/codeql:ro"), "{mount}");
+        assert!(bind(&directory.join("missing"), DIST_MOUNT).is_err());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_failed_download_becomes_a_note_and_a_clean_one_does_not() {
+        assert_eq!(fetch_note("SPECTOR_FETCH manifests=3 failed=0\n"), None);
+        assert_eq!(fetch_note("warning: something\n"), None);
+        let note = fetch_note("noise\nSPECTOR_FETCH manifests=4 failed=2\n./api/Cargo.toml: error: failed to get `x`\n").unwrap();
+        assert!(note.starts_with("the dependencies of 2 of 4 manifest(s) could not be downloaded"), "{note}");
+        assert!(note.contains("first: ./api/Cargo.toml: error: failed to get `x`"), "{note}");
+    }
+
+    #[test]
+    fn resources_are_named_after_the_scan_so_a_cleanup_finds_them() {
+        let scan = Scan {
+            id: "abc123".to_string(),
+            image: String::new(),
+            run_label: Some("pass_1".to_string()),
+            cpu_shares: None,
+            fetch_env: Vec::new(),
+        };
+        assert_eq!(scan.name("-src"), "rustspector-scan-src-abc123");
+        assert!(scan.labels().contains(&"ci.satori.spector.verify-run=pass_1".to_string()));
+        // Nothing was created: dropping it only issues removals that find nothing.
+        std::mem::forget(scan);
+    }
+}

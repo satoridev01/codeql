@@ -17,6 +17,12 @@ use crate::util;
 /// schema agree. Bump all three together (`scripts/sync-upstream.sh`).
 pub const CODEQL_VERSION: &str = "2.27.7";
 
+/// The Rust toolchain the extractor of that release loads a project with
+/// (`FIXED_RUST_TOOLCHAIN` in `rust/extractor/src/toolchain.rs`). The sandbox image carries
+/// it with the standard library's sources, because a scan in the sandbox has no network to
+/// download it with.
+pub const EXTRACTOR_TOOLCHAIN: &str = "1.99.0";
+
 /// sha256 of each bundle of `CODEQL_VERSION`, as published next to it. Recorded here so a
 /// replaced release asset is refused instead of executed.
 const BUNDLES: &[(&str, &str, &str)] = &[
@@ -47,6 +53,16 @@ const MODELS_PACK: &[(&str, &str)] = &[
 
 const MODELS_PACK_NAME: &str = "satori/rust-spector-models";
 
+/// Where the database is built and queried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanRuntime {
+    /// On this host. Building a Rust database compiles and runs the project's build
+    /// scripts and procedural macros, so this is for code the operator trusts.
+    Host,
+    /// In containers without network (`sandbox::scan`).
+    Docker,
+}
+
 pub struct CodeQl {
     pub binary: PathBuf,
     pub version: String,
@@ -66,6 +82,70 @@ pub struct ScanOptions {
     /// the bundle's precompiled pack. Changes to the QL library on the `satori` branch
     /// take effect only this way.
     pub ql_root: Option<PathBuf>,
+    /// Packs built from this repository with `scripts/build-packs.sh`: the suite and the
+    /// fact queries, compiled once. Nothing is compiled during the scan.
+    pub packs: Option<PathBuf>,
+    pub runtime: ScanRuntime,
+}
+
+/// What `database analyze` runs, as host paths.
+struct Queries {
+    suite: String,
+    facts: PathBuf,
+    /// Directories the CLI resolves pack names in.
+    search: Vec<PathBuf>,
+}
+
+/// The single version directory of a built pack (`<packs>/<scope>/<name>/<version>`).
+fn built_pack(packs: &Path, name: &str) -> Result<PathBuf> {
+    let parent = packs.join(name);
+    let mut versions: Vec<PathBuf> = std::fs::read_dir(&parent)
+        .with_context(|| format!("`{}` holds no built `{name}` pack; build it with scripts/build-packs.sh", packs.display()))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.join("qlpack.yml").is_file())
+        .collect();
+    versions.sort();
+    versions.pop().ok_or_else(|| anyhow!("`{}` holds no version of `{name}`", parent.display()))
+}
+
+impl Queries {
+    fn resolve(options: &ScanOptions, own_packs: &Path) -> Result<Queries> {
+        let mut search = vec![own_packs.to_path_buf()];
+        if let Some(packs) = &options.packs {
+            let facts = built_pack(packs, "satori/rust-spector-facts")?;
+            for (name, text) in FACTS_PACK.iter().filter(|(name, _)| name.ends_with(".ql")) {
+                if std::fs::read_to_string(facts.join(name)).ok().as_deref() != Some(*text) {
+                    bail!(
+                        "the packs in `{}` were built from other fact queries than this adapter's ({name} differs); rebuild them with scripts/build-packs.sh",
+                        packs.display()
+                    );
+                }
+            }
+            let suite = match &options.suite {
+                Some(suite) => suite.clone(),
+                None => {
+                    let suite = built_pack(packs, "codeql/rust-queries")?.join("codeql-suites/rust-security-extended.qls");
+                    if !suite.is_file() {
+                        bail!("`{}` is missing: the built query pack is incomplete", suite.display());
+                    }
+                    suite.to_string_lossy().into_owned()
+                }
+            };
+            return Ok(Queries { suite, facts, search });
+        }
+        let suite = match (&options.suite, &options.ql_root) {
+            (Some(suite), _) => suite.clone(),
+            (None, Some(root)) => root.join(SOURCE_SUITE).to_string_lossy().into_owned(),
+            (None, None) => DEFAULT_SUITE.to_string(),
+        };
+        if let Some(root) = &options.ql_root {
+            if !root.join(SOURCE_SUITE).is_file() {
+                bail!("`{}` is not a checkout of this repository: it has no {SOURCE_SUITE}", root.display());
+            }
+            search.push(root.clone());
+        }
+        Ok(Queries { suite, facts: own_packs.join("facts"), search })
+    }
 }
 
 fn platform() -> Result<&'static str> {
@@ -142,8 +222,41 @@ impl CodeQl {
         command
     }
 
-    /// Builds the database and runs the queries. Returns the SARIF log's text.
-    pub fn scan(&self, source_root: &Path, work: &Path, options: &ScanOptions) -> Result<String> {
+    /// Builds the database and runs the queries. Returns the SARIF log's text and notes
+    /// about what the analysis lacked.
+    pub fn scan(&self, source_root: &Path, work: &Path, options: &ScanOptions) -> Result<(String, Vec<String>)> {
+        let packs = write_packs()?;
+        let queries = Queries::resolve(options, &packs)?;
+        match options.runtime {
+            ScanRuntime::Host => Ok((self.scan_on_host(source_root, work, options, &queries)?, Vec::new())),
+            ScanRuntime::Docker => self.scan_in_sandbox(source_root, options, &queries, &packs),
+        }
+    }
+
+    /// The arguments of `database analyze` after the database, for either runtime: `path`
+    /// maps a host path to where the CLI sees it.
+    fn analyze_arguments(options: &ScanOptions, queries: &Queries, path: &dyn Fn(&Path) -> String) -> Vec<String> {
+        let suite = Path::new(&queries.suite);
+        let mut arguments = vec![
+            if suite.is_absolute() { path(suite) } else { queries.suite.clone() },
+            path(&queries.facts),
+            "--additional-packs".to_string(),
+            queries.search.iter().map(|directory| path(directory)).collect::<Vec<_>>().join(":"),
+            "--format=sarif-latest".to_string(),
+            "--no-sarif-add-snippets".to_string(),
+            format!("--threads={}", options.threads),
+            format!("--ram={}", options.ram_mb),
+        ];
+        if !options.no_models {
+            arguments.extend(["--model-packs".to_string(), MODELS_PACK_NAME.to_string()]);
+        }
+        for model in &options.threat_models {
+            arguments.push(format!("--threat-model={model}"));
+        }
+        arguments
+    }
+
+    fn scan_on_host(&self, source_root: &Path, work: &Path, options: &ScanOptions, queries: &Queries) -> Result<String> {
         let database = work.join("db");
         let sarif = work.join("results.sarif");
         let threads = format!("--threads={}", options.threads);
@@ -160,39 +273,14 @@ impl CodeQl {
         if !created.ok() {
             bail!("CodeQL could not build the database:\n{}", util::tail(&created.combined(), 40));
         }
-        let packs = write_packs()?;
         let remaining = options.timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(60));
-        let suite = match (&options.suite, &options.ql_root) {
-            (Some(suite), _) => suite.clone(),
-            (None, Some(root)) => root.join(SOURCE_SUITE).to_string_lossy().into_owned(),
-            (None, None) => DEFAULT_SUITE.to_string(),
-        };
-        let mut search = packs.clone().into_os_string();
-        if let Some(root) = &options.ql_root {
-            if !root.join(SOURCE_SUITE).is_file() {
-                bail!("`{}` is not a checkout of this repository: it has no {SOURCE_SUITE}", root.display());
-            }
-            search.push(":");
-            search.push(root);
-        }
         let mut analyze = self.command();
         analyze
             .args(["database", "analyze"])
             .arg(&database)
-            .arg(&suite)
-            .arg(packs.join("facts"))
-            .arg("--additional-packs")
-            .arg(&search)
-            .args(["--format=sarif-latest", "--no-sarif-add-snippets", &threads])
-            .arg(format!("--ram={}", options.ram_mb))
+            .args(CodeQl::analyze_arguments(options, queries, &|path| path.to_string_lossy().into_owned()))
             .arg("--output")
             .arg(&sarif);
-        if !options.no_models {
-            analyze.args(["--model-packs", MODELS_PACK_NAME]);
-        }
-        for model in &options.threat_models {
-            analyze.arg(format!("--threat-model={model}"));
-        }
         let analyzed = util::run(&mut analyze, None, remaining);
         // The database holds the extracted source of every dependency; it is hundreds of
         // megabytes for a small project and has no use once the queries have run.
@@ -202,6 +290,52 @@ impl CodeQl {
         }
         std::fs::read_to_string(&sarif).with_context(|| format!("reading {}", sarif.display()))
     }
+
+    fn scan_in_sandbox(&self, source_root: &Path, options: &ScanOptions, queries: &Queries, own_packs: &Path) -> Result<(String, Vec<String>)> {
+        use crate::sandbox::scan;
+        if options.ql_root.is_some() && options.packs.is_none() {
+            bail!("a scan in the sandbox cannot compile the queries of a checkout; build them once with scripts/build-packs.sh and pass --packs");
+        }
+        if Path::new(&queries.suite).is_absolute() && options.packs.as_ref().is_none_or(|packs| !Path::new(&queries.suite).starts_with(packs)) {
+            bail!("a scan in the sandbox takes a suite by pack name, or from the directory given with --packs");
+        }
+        let launcher = std::fs::canonicalize(&self.binary)
+            .or_else(|_| which(&self.binary))
+            .with_context(|| format!("locating `{}`", self.binary.display()))?;
+        let dist = launcher.parent().ok_or_else(|| anyhow!("`{}` has no directory", launcher.display()))?;
+        let compiled = options.packs.as_deref();
+        let map = |path: &Path| -> String {
+            if let Some(inside) = compiled.and_then(|compiled| path.strip_prefix(compiled).ok()) {
+                return format!("{}/{}", scan::COMPILED_MOUNT, inside.to_string_lossy());
+            }
+            match path.strip_prefix(own_packs) {
+                Ok(inside) if inside.as_os_str().is_empty() => scan::PACKS_WORK.to_string(),
+                Ok(inside) => format!("{}/{}", scan::PACKS_WORK, inside.to_string_lossy()),
+                Err(_) => path.to_string_lossy().into_owned(),
+            }
+        };
+        let request = scan::Request {
+            source: source_root,
+            dist,
+            packs: own_packs,
+            compiled,
+            analyze: CodeQl::analyze_arguments(options, queries, &map),
+            threads: options.threads,
+            ram_mb: options.ram_mb,
+            timeout: options.timeout,
+        };
+        scan::scan(&request).map_err(|message| anyhow!(message))
+    }
+}
+
+/// The file a bare program name resolves to on `PATH`.
+fn which(program: &Path) -> std::io::Result<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|directory| directory.join(program))
+        .find(|candidate| candidate.is_file())
+        .map(std::fs::canonicalize)
+        .unwrap_or_else(|| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not on PATH")))
 }
 
 /// Writes the embedded fact queries and model rows where the CLI can load them. The
@@ -325,6 +459,59 @@ mod tests {
         assert_eq!(fact(message, "kinds"), Some("TaintedPath"));
         assert_eq!(fact(message, "missing"), None);
         assert_eq!(fact("callee=;kinds=Xss", "callee"), Some(""));
+    }
+
+    #[test]
+    fn the_sandbox_toolchain_is_the_one_the_extractor_asks_for() {
+        let extractor = include_str!("../../extractor/src/toolchain.rs");
+        assert!(
+            extractor.contains(&format!("const FIXED_RUST_TOOLCHAIN: &str = \"{EXTRACTOR_TOOLCHAIN}\";")),
+            "EXTRACTOR_TOOLCHAIN must follow rust/extractor/src/toolchain.rs"
+        );
+    }
+
+    #[test]
+    fn built_packs_are_used_without_compiling_and_refused_when_stale() {
+        let own = util::temp_dir("rustspector-own-packs").unwrap();
+        let built = util::temp_dir("rustspector-built-packs").unwrap();
+        let facts = built.join("satori/rust-spector-facts/0.1.0");
+        let queries = built.join("codeql/rust-queries/0.1.48");
+        std::fs::create_dir_all(&facts).unwrap();
+        std::fs::create_dir_all(queries.join("codeql-suites")).unwrap();
+        for (name, text) in FACTS_PACK {
+            std::fs::write(facts.join(name), text).unwrap();
+        }
+        std::fs::write(queries.join("qlpack.yml"), "name: codeql/rust-queries\n").unwrap();
+        std::fs::write(queries.join("codeql-suites/rust-security-extended.qls"), "").unwrap();
+        let options = ScanOptions {
+            threads: 2,
+            ram_mb: 2000,
+            timeout: Duration::from_secs(60),
+            suite: None,
+            threat_models: vec!["local".to_string()],
+            no_models: false,
+            ql_root: None,
+            packs: Some(built.clone()),
+            runtime: ScanRuntime::Docker,
+        };
+        let resolved = Queries::resolve(&options, &own).unwrap();
+        assert!(resolved.suite.ends_with("codeql/rust-queries/0.1.48/codeql-suites/rust-security-extended.qls"));
+        assert_eq!(resolved.facts, facts);
+        let arguments = CodeQl::analyze_arguments(&options, &resolved, &|path| {
+            path.strip_prefix(&built).map(|inside| format!("/opt/rs-compiled/{}", inside.display())).unwrap_or_else(|_| "/work/packs".to_string())
+        });
+        assert_eq!(arguments[0], "/opt/rs-compiled/codeql/rust-queries/0.1.48/codeql-suites/rust-security-extended.qls");
+        assert_eq!(arguments[1], "/opt/rs-compiled/satori/rust-spector-facts/0.1.0");
+        assert_eq!(&arguments[2..4], ["--additional-packs", "/work/packs"]);
+        assert!(arguments.contains(&"--threat-model=local".to_string()));
+        assert!(arguments.windows(2).any(|pair| pair == ["--model-packs", MODELS_PACK_NAME]));
+
+        std::fs::write(facts.join("SinkFacts.ql"), "select 1").unwrap();
+        let stale = Queries::resolve(&options, &own).err().map(|error| error.to_string()).unwrap_or_default();
+        assert!(stale.contains("rebuild them"), "{stale}");
+        for directory in [own, built] {
+            let _ = std::fs::remove_dir_all(directory);
+        }
     }
 
     #[test]

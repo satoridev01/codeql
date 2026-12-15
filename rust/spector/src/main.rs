@@ -58,6 +58,8 @@ enum Commands {
     Routes { path: PathBuf },
     /// Download the pinned CodeQL bundle
     InstallCodeql,
+    /// Build the sandbox image when it is missing and print its tag
+    BaseImage,
     /// Show what this host can and cannot do
     Doctor,
     /// Remove what earlier runs left in Docker
@@ -83,6 +85,14 @@ enum VerifyMode {
     BestEffort,
     /// Fail when no sandbox runtime is available
     Strict,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ScanRuntimeArg {
+    /// On this host: the extractor runs the project's build scripts, so only for trusted code
+    Host,
+    /// In containers without network
+    Docker,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -195,6 +205,14 @@ struct ScanArgs {
     /// bundle's precompiled pack (needed for the branch's own QL library changes)
     #[arg(long, env = "RUSTSPECTOR_QL_ROOT")]
     ql_root: Option<PathBuf>,
+    /// Run the queries from packs built once with `scripts/build-packs.sh` (the branch's
+    /// queries and the adapter's fact queries, compiled), instead of the bundle's pack
+    #[arg(long, env = "RUSTSPECTOR_PACKS")]
+    packs: Option<PathBuf>,
+    /// Where CodeQL builds the database. Building one runs the project's build scripts and
+    /// procedural macros: use `docker` for a repository nobody has reviewed
+    #[arg(long, value_enum, env = "RUSTSPECTOR_SCAN_RUNTIME", default_value = "host")]
+    scan_runtime: ScanRuntimeArg,
     #[arg(long, default_value_t = default_threads())]
     threads: usize,
     /// Memory for the CodeQL evaluator, in MB
@@ -272,6 +290,12 @@ fn run() -> ExitCode {
             println!("{}", binary.display());
             0
         }),
+        Commands::BaseImage => sandbox::docker::ensure_base_image()
+            .map(|tag| {
+                println!("{tag}");
+                0
+            })
+            .map_err(|error| anyhow!(error.message().to_string())),
         Commands::Doctor => Ok(doctor()),
         Commands::Clean { caches } => {
             for removed in sandbox::docker::clean(caches) {
@@ -422,10 +446,17 @@ fn scan(args: ScanArgs) -> Result<u8> {
                 threat_models: args.threat_models.clone(),
                 no_models: args.no_models,
                 ql_root: args.ql_root.clone(),
+                packs: args.packs.clone(),
+                runtime: match args.scan_runtime {
+                    ScanRuntimeArg::Host => codeql::ScanRuntime::Host,
+                    ScanRuntimeArg::Docker => codeql::ScanRuntime::Docker,
+                },
             };
             let scanned = engine.scan(&root, &work, &options);
             let _ = std::fs::remove_dir_all(&work);
-            scanned?
+            let (sarif, lacking) = scanned?;
+            notes.extend(lacking);
+            sarif
         }
     };
     if let Some(path) = &args.keep_sarif {

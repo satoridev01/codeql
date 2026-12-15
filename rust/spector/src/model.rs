@@ -290,6 +290,10 @@ pub struct Exploitation {
     pub strategy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
+    /// The marker in front of the planned sink ran while the proving request was served.
+    /// Always true for `verified`: without it an effect is reported as `skipped`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sink_observed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poc: Option<Poc>,
 }
@@ -305,6 +309,7 @@ impl Exploitation {
             oracle_kind: None,
             strategy: None,
             runtime: None,
+            sink_observed: false,
             poc: None,
         }
     }

@@ -16,24 +16,29 @@ use crate::marker;
 use crate::sandbox::{base_env, listening_ports, Options, Sandbox, StageError, Target};
 use crate::util::{self, Output};
 
+/// `1.99.0` is the toolchain the CodeQL extractor of the pinned release loads a project
+/// with (`codeql::EXTRACTOR_TOOLCHAIN`); it needs the standard library's sources, and it
+/// cannot download either inside a container that has no network.
 const DOCKERFILE: &str = r#"FROM rust:1-slim
 RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-      build-essential pkg-config cmake clang protobuf-compiler git curl ca-certificates \
-      libssl-dev libpq-dev libsqlite3-dev default-libmysqlclient-dev zlib1g-dev \
+      build-essential pkg-config cmake clang libclang-dev protobuf-compiler git curl ca-certificates perl \
+      libssl-dev libpq-dev libsqlite3-dev default-libmysqlclient-dev zlib1g-dev libzstd-dev liblzma-dev \
+      libbz2-dev libsasl2-dev \
  && rm -rf /var/lib/apt/lists/*
+RUN rustup toolchain install 1.99.0 --profile minimal --component rust-src
 COPY marker.rs /opt/spector/marker.rs
 RUN rustc -O --edition 2021 -o /usr/local/bin/spector-marker /opt/spector/marker.rs
 RUN groupadd -g 10001 spector && useradd -u 10001 -g 10001 -m -d /home/spector spector \
- && mkdir -p /cargo-home /target /src /app /spector-bin \
- && chown 10001:10001 /cargo-home /target /src /app /spector-bin
+ && mkdir -p /cargo-home /target /src /app /spector-bin /work \
+ && chown 10001:10001 /cargo-home /target /src /app /spector-bin /work
 ENV CARGO_HOME=/cargo-home
 "#;
 
 const MARKER_SOURCE: &str = include_str!("../marker.rs");
-const USER: &str = "10001:10001";
-const CARGO_VOLUME: &str = "rustspector-cargo-v1";
-const LABEL: &str = "ci.satori.rustspector";
+pub(super) const USER: &str = "10001:10001";
+pub(super) const CARGO_VOLUME: &str = "rustspector-cargo-v1";
+pub(super) const LABEL: &str = "ci.satori.rustspector";
 const APP_PORT: u16 = 8080;
 const MARKER_ALIAS: &str = "spector-marker";
 const PUBLIC_ALIAS: &str = "public.callback.spector.test";
@@ -55,15 +60,15 @@ pub fn available() -> bool {
     util::run(Command::new("docker").args(["info", "--format", "{{.ServerVersion}}"]), None, Duration::from_secs(20)).ok()
 }
 
-fn docker(args: &[&str], stdin: Option<&[u8]>, timeout: Duration) -> Output {
+pub(super) fn docker(args: &[&str], stdin: Option<&[u8]>, timeout: Duration) -> Output {
     util::run(Command::new("docker").args(args), stdin, timeout)
 }
 
-fn docker_owned(args: &[String], stdin: Option<&[u8]>, timeout: Duration) -> Output {
+pub(super) fn docker_owned(args: &[String], stdin: Option<&[u8]>, timeout: Duration) -> Output {
     util::run(Command::new("docker").args(args), stdin, timeout)
 }
 
-const QUICK: Duration = Duration::from_secs(60);
+pub(super) const QUICK: Duration = Duration::from_secs(60);
 
 impl DockerSandbox {
     pub fn new(target: Target, options: Options) -> Result<DockerSandbox, StageError> {
@@ -100,6 +105,11 @@ impl DockerSandbox {
             labels.push(format!("ci.satori.spector.verify-run={label}"));
         }
         labels
+    }
+
+    /// `--cpu-shares` for every container of this sandbox, when a weight was asked for.
+    fn weight(&self) -> Vec<String> {
+        self.options.cpu_shares.map(|shares| vec!["--cpu-shares".to_string(), shares.to_string()]).unwrap_or_default()
     }
 
     fn package_dir(&self, root: &str) -> String {
@@ -215,9 +225,15 @@ impl DockerSandbox {
 
     /// Runs a cargo command in a build container.
     fn cargo(&self, script: &str, network: bool, cargo_home_writable: bool, timeout: Duration) -> Output {
-        let mut args = vec!["run".to_string(), "--rm".to_string()];
+        // Named, so a build that outlives its time limit can be removed: killing the
+        // `docker run` client leaves its container compiling.
+        let name = self.name("build");
+        let mut args = vec!["run".to_string(), "--rm".to_string(), "--name".to_string(), name.clone()];
         args.extend(self.labels());
-        if !network {
+        args.extend(self.weight());
+        if network {
+            args.extend(self.options.fetch_env());
+        } else {
             args.extend(["--network".to_string(), "none".to_string()]);
         }
         let cargo_mount = if cargo_home_writable {
@@ -245,7 +261,11 @@ impl DockerSandbox {
             .iter()
             .map(|arg| (*arg).to_string()),
         );
-        docker_owned(&args, None, timeout)
+        let output = docker_owned(&args, None, timeout);
+        if output.timed_out {
+            let _ = docker(&["rm", "-f", "-v", &name], None, QUICK);
+        }
+        output
     }
 
     fn exec(&self, args: &[&str], stdin: Option<&[u8]>, timeout: Duration) -> Output {
@@ -270,7 +290,7 @@ impl DockerSandbox {
 }
 
 /// Builds the base image once per content of its Dockerfile and helper.
-fn ensure_base_image() -> Result<String, StageError> {
+pub fn ensure_base_image() -> Result<String, StageError> {
     let digest = util::sha256_hex(format!("{DOCKERFILE}\0{MARKER_SOURCE}").as_bytes());
     let tag = format!("rustspector-base:{}", &digest[..12]);
     if docker(&["image", "inspect", "--format", "{{.Id}}", &tag], None, QUICK).ok() {
@@ -380,6 +400,7 @@ impl Sandbox for DockerSandbox {
         self.port = None;
         let mut args = vec!["run".to_string(), "-d".to_string(), "--name".to_string(), self.name("app")];
         args.extend(self.labels());
+        args.extend(self.weight());
         let tmpfs = |path: &str, size: &str, exec: bool| {
             format!("{path}:rw,nosuid,{}size={size},uid=10001,gid=10001,mode=0755", if exec { "exec," } else { "" })
         };
@@ -563,7 +584,7 @@ impl Sandbox for DockerSandbox {
     }
 
     fn teardown(&mut self) {
-        for container in [self.name("app"), self.name("marker")] {
+        for container in [self.name("app"), self.name("marker"), self.name("build")] {
             // `-v` also removes anonymous volumes, which otherwise leak.
             let _ = docker(&["rm", "-f", "-v", &container], None, QUICK);
         }
@@ -636,6 +657,10 @@ mod tests {
     fn the_dockerfile_builds_the_marker_and_the_sandbox_user() {
         assert!(DOCKERFILE.contains("rustc -O --edition 2021 -o /usr/local/bin/spector-marker"));
         assert!(DOCKERFILE.contains("useradd -u 10001"));
+        assert!(DOCKERFILE.contains(&format!(
+            "rustup toolchain install {} --profile minimal --component rust-src",
+            crate::codeql::EXTRACTOR_TOOLCHAIN
+        )));
         assert!(MARKER_SOURCE.contains("fn main()"));
     }
 }
