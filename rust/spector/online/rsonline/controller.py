@@ -150,15 +150,32 @@ class Controller:
             self._leave(lane)
 
     # -- discovery --------------------------------------------------------------------
-    def _offer(self, batch: List[discover.RepoCandidate]) -> None:
+    def _offer(self, batch: List[discover.RepoCandidate], *, record: bool = True) -> None:
         for candidate in batch:
             key = candidate.full_name.casefold()
             with self._seen_lock:
                 if key in self._seen:
                     continue
                 self._seen.add(key)
+            if record:
+                # Before it waits in a queue: a pass that ends now must not lose it.
+                self.store.note_handed(candidate.to_dict())
             if not self._put(self.fresh, candidate):
                 return
+
+    def _reoffer(self) -> None:
+        """Take up again what an earlier pass was handed and did not settle."""
+        since = util.github_time(util.parse_since(self.options.since))
+        known = set(discover.RepoCandidate.__dataclass_fields__)
+        left: List[discover.RepoCandidate] = []
+        for entry in self.store.unsettled(since):
+            try:
+                left.append(discover.RepoCandidate(**{key: value for key, value in entry.items() if key in known}))
+            except (TypeError, ValueError):
+                continue
+        if left:
+            self.store.emit("log", level="info", message="%d repositories an earlier pass did not settle are taken up again" % len(left))
+            self._offer(discover.order_candidates(left), record=False)
 
     def _walk(self, terms: str, license: str = "") -> int:
         """One walk of the window for one search. Returns how many candidates it handed over."""
@@ -220,6 +237,9 @@ class Controller:
         if options.sweep:
             phases += [("", license) for license in licenses]
         try:
+            if not options.repos_file:
+                self._discovering = "what an earlier pass left"
+                self._reoffer()
             while not self.stopping():
                 handed = 0
                 if options.repos_file:

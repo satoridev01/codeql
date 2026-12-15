@@ -5,6 +5,8 @@
                        report show is derived from these
     ledger.jsonl       one line per repository that reached a final outcome; a later pass
                        skips those it lists
+    handed.jsonl       one line per repository discovery handed over; those that never
+                       reached an outcome are taken up again by the next pass
     discovery.json     the `pushed:` windows already walked
     sync.json          Satori synchronizations (pending, then confirmed)
     control.json       live changes asked by the dashboard (slot counts)
@@ -36,6 +38,7 @@ LEDGER_NAME = "ledger.jsonl"
 STOP_NAME = "stop.flag"
 CONTROL_NAME = "control.json"
 DISCOVERY_NAME = "discovery.json"
+HANDED_NAME = "handed.jsonl"
 SYNC_NAME = "sync.json"
 RUNS_DIR = "runs"
 
@@ -231,6 +234,42 @@ class StateDir:
             self._done[repository.casefold()] = entry
             with open(self.path(LEDGER_NAME), "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(entry, sort_keys=True) + "\n")
+
+    # -- handed over, not settled ----------------------------------------------------
+    def note_handed(self, candidate: Dict[str, Any]) -> None:
+        """Remember a repository discovery handed over. Its `pushed:` window counts as walked
+        from then on, so this record is what brings it back when the pass ends before the
+        repository reaches an outcome."""
+        with self._ledger_lock:
+            with open(self.path(HANDED_NAME), "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(candidate, sort_keys=True) + "\n")
+
+    def unsettled(self, since: Optional[str] = None) -> List[Dict[str, Any]]:
+        """The repositories handed over that no pass settled, each once (its latest record),
+        leaving out those last pushed before `since`. The file is rewritten to hold only
+        these, so it does not grow with what is done."""
+        latest: Dict[str, Dict[str, Any]] = {}
+        try:
+            with open(self.path(HANDED_NAME), "r", encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(entry, dict) and isinstance(entry.get("full_name"), str):
+                        latest[entry["full_name"].casefold()] = entry
+        except OSError:
+            return []
+        kept = [entry for entry in latest.values()
+                if not self.completed(entry["full_name"], entry.get("pushed_at"))
+                and not (since and isinstance(entry.get("pushed_at"), str) and entry["pushed_at"] < since)]
+        with self._ledger_lock:
+            temporary = self.path(HANDED_NAME + ".tmp")
+            with open(temporary, "w", encoding="utf-8") as handle:
+                for entry in kept:
+                    handle.write(json.dumps(entry, sort_keys=True) + "\n")
+            os.replace(temporary, self.path(HANDED_NAME))
+        return kept
 
     def ledger_size(self) -> int:
         with self._ledger_lock:

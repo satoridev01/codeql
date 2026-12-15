@@ -137,6 +137,24 @@ class StateTests(unittest.TestCase):
             self.assertTrue(again.completed("o/scanned", old))
             self.assertEqual(again.ledger_size(), 4)
 
+    def test_what_was_handed_over_and_not_settled_comes_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = state.StateDir(directory)
+            store.acquire()
+            for name, pushed in (("o/done", "2026-12-10T00:00:00Z"), ("o/waiting", "2026-12-10T00:00:00Z"),
+                                 ("o/old", "2026-12-01T00:00:00Z"), ("o/waiting", "2026-12-11T00:00:00Z"),
+                                 ("o/failed", "2026-12-10T00:00:00Z")):
+                store.note_handed({"full_name": name, "pushed_at": pushed, "stars": 1})
+            store.record("o/done", "no-candidates", pushed_at="2026-12-10T00:00:00Z")
+            store.record("o/failed", "clone-failed", pushed_at="2026-12-10T00:00:00Z")
+            left = store.unsettled("2026-12-05T00:00:00Z")
+            self.assertEqual(sorted((entry["full_name"], entry["pushed_at"]) for entry in left),
+                             [("o/failed", "2026-12-10T00:00:00Z"), ("o/waiting", "2026-12-11T00:00:00Z")])
+            self.assertEqual(len(store.path(state.HANDED_NAME).read_text(encoding="utf-8").splitlines()), 2, "the file is compacted")
+            store.record("o/waiting", "synced", pushed_at="2026-12-11T00:00:00Z")
+            self.assertEqual([entry["full_name"] for entry in store.unsettled()], ["o/failed"])
+            store.release()
+
     def test_directory_names_cannot_leave_their_parent(self):
         self.assertEqual(state.repo_dirname("owner/repo"), "owner__repo")
         hostile = state.repo_dirname("../../etc/passwd")

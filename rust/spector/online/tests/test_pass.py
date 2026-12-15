@@ -113,6 +113,19 @@ class FakeGitHub:
         return {"core": 4990}
 
 
+class NoResults(FakeGitHub):
+    """A GitHub whose search finds nothing."""
+
+    def search_repositories(self, query, *, page=1, per_page=100, sort=None, order="desc"):
+        return {"total_count": 0, "items": []}
+
+
+def util_now_iso():
+    from rsonline import util
+
+    return util.iso()
+
+
 def fake_clone(repository, dest, *, token=None, timeout=120.0, stop=None, _source=None):
     root = Path(dest)
     (root / "src").mkdir(parents=True)
@@ -295,6 +308,26 @@ class PassTests(unittest.TestCase):
         self.assertEqual(len(backend.executions), 0)
         settled = [event for event in events if event["type"] == "repo_skipped" and event["reason"] == "settled"]
         self.assertEqual({event["repository"] for event in settled}, {"o/shop", "o/clean", "o/cli"})
+
+    def test_a_repository_a_pass_did_not_settle_is_taken_up_by_the_next(self):
+        # A pass that was handed a repository and ended before settling it (here: recorded by hand).
+        store = state.StateDir(self.directory / "state")
+        store.acquire()
+        store.note_handed({"full_name": "o/shop", "pushed_at": util_now_iso(), "default_branch": "main", "license": "MIT", "stars": 3})
+        store.release()
+        empty = self.directory / "none.txt"
+        empty.write_text("o/missing\n", encoding="utf-8")
+        # The next pass searches (here: finds nothing new) and still analyzes it.
+        backend, reviewer = FakeSatori(), ApprovingReviewer()
+        controller = Controller(self.options(repos_file=None, terms=(), licenses=(), sweep=False), say=lambda line: None,
+                                client=NoResults(), satori_client=satori.SatoriClient(cli="satori-v2", profile="test", runner=backend),
+                                claude=reviewer)
+        with mock.patch("signal.signal"):
+            self.assertEqual(controller.run(), 0)
+        events = status.read_events(self.directory / "state")
+        finished = {event["repository"]: event["outcome"] for event in events if event["type"] == "repo_finished"}
+        self.assertEqual(finished, {"o/shop": "synced"})
+        self.assertEqual(state.StateDir(self.directory / "state").unsettled(), [])
 
     def test_without_the_sync_the_approved_findings_stay_on_disk(self):
         code, events, backend, _reviewer, _lines = self.run_pass(satori_sync=False)
