@@ -205,7 +205,7 @@ impl Sandbox for LocalSandbox {
         let mut command = Command::new(self.work.join("bin").join(variant));
         command
             .args(&self.target.args)
-            .current_dir(self.package_dir(&app))
+            .current_dir(app.join(self.target.start_dir()))
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", self.work.join("home"))
@@ -275,6 +275,10 @@ impl Sandbox for LocalSandbox {
         self.target.args = args;
     }
 
+    fn set_workdir(&mut self, directory: String) {
+        self.target.workdir = Some(directory);
+    }
+
     fn alive(&mut self) -> bool {
         self.port.is_some() && self.child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)))
     }
@@ -298,7 +302,7 @@ impl Sandbox for LocalSandbox {
     }
 
     fn app_dir(&self) -> String {
-        self.package_dir(&self.work.join("app")).to_string_lossy().into_owned()
+        self.work.join("app").join(self.target.start_dir()).to_string_lossy().into_owned()
     }
 
     fn plant(&mut self, name: &str, content: &str, executable: bool) -> Result<String, String> {

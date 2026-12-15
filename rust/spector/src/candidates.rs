@@ -18,6 +18,8 @@ use crate::util;
 
 const FACT_RULE_PREFIX: &str = "rust/spector/";
 const MAX_TRACE_STEPS: usize = 40;
+/// Flows of one alert that are examined for a source the driver can fill.
+const MAX_FLOWS_PER_RESULT: usize = 8;
 
 pub struct Built {
     pub candidates: Vec<Candidate>,
@@ -110,14 +112,34 @@ pub fn build(root: &Path, log: &Log, project: &Project) -> Built {
             }
             None => continue,
         };
-        let flow = result.flows.iter().min_by_key(|flow| flow.len());
-        let source_step = flow.and_then(|flow| flow.first()).map(|step| step.location.clone());
+        // An alert can come with several flows, from different sources. The shortest one is
+        // the analyzer's first choice, but a flow that starts at an input the driver can fill
+        // is the one that can be proven: a sink reached from a numeric identifier and from
+        // the request body is driven through the body.
+        let mut flows: Vec<&Vec<Step>> = result.flows.iter().collect();
+        flows.sort_by_key(|flow| flow.len());
+        let mut built: Option<(Candidate, Option<Location>)> = None;
+        for flow in flows.iter().take(MAX_FLOWS_PER_RESULT) {
+            let source_step = flow.first().map(|step| step.location.clone());
+            let attempt = candidate(result, Some(flow.as_slice()), &info, log, project, &facts, &mut sources);
+            let drivable = attempt.undrivable.is_none();
+            if built.is_none() || drivable {
+                built = Some((attempt, source_step));
+            }
+            if drivable {
+                break;
+            }
+        }
+        let (built, source_step) = match built {
+            Some(found) => found,
+            None => (candidate(result, None, &info, log, project, &facts, &mut sources), None),
+        };
         let key = (result.rule.clone(), result.location.clone(), source_step);
         if seen.contains(&key) {
             continue;
         }
         seen.push(key);
-        candidates.push(candidate(result, flow.map(Vec::as_slice), &info, log, project, &facts, &mut sources));
+        candidates.push(built);
     }
 
     for rule in unmapped {

@@ -349,6 +349,9 @@ class StatusTests(unittest.TestCase):
             self.assertEqual(status.collect(directory, "all")["funnel"]["seen"], 3)
             self.assertEqual(status.headline(summary)["verified"], 1)
 
+    def test_rows_of_different_lengths_are_one_table(self):
+        self.assertEqual(status._table([["a", "x=1"], ["bbb", "x=1", "y=2"]]), ["  a    x=1", "  bbb  x=1  y=2"])
+
     def test_an_empty_directory_reports_nothing_without_failing(self):
         with tempfile.TemporaryDirectory() as directory:
             self.assertIn("FUNNEL", status.report(directory))

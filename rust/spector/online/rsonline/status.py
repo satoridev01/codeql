@@ -246,7 +246,9 @@ def _table(rows: Iterable[Iterable[Any]], indent: str = "  ") -> List[str]:
     rows = [[str(cell) for cell in row] for row in rows]
     if not rows:
         return []
-    widths = [max(len(row[column]) for row in rows) for column in range(len(rows[0]))]
+    columns = max(len(row) for row in rows)
+    rows = [row + [""] * (columns - len(row)) for row in rows]
+    widths = [max(len(row[column]) for row in rows) for column in range(columns)]
     return [indent + "  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip() for row in rows]
 
 

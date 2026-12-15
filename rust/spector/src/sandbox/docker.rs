@@ -212,6 +212,14 @@ impl DockerSandbox {
         }
     }
 
+    /// Where the program starts, under `root`.
+    fn start_dir(&self, root: &str) -> String {
+        match self.target.start_dir() {
+            "" => root.to_string(),
+            directory => format!("{root}/{directory}"),
+        }
+    }
+
     fn ensure_networks(&mut self) -> Result<(), StageError> {
         if self.networks_ready {
             return Ok(());
@@ -542,7 +550,7 @@ impl Sandbox for DockerSandbox {
         let arguments: String = self.target.args.iter().map(|arg| format!(" {}", util::shell_quote(arg))).collect();
         args.push(format!(
             "cp -a /src/. /app/ && cd {} && exec /spector-bin/{variant}{arguments}",
-            util::shell_quote(&self.package_dir("/app"))
+            util::shell_quote(&self.start_dir("/app"))
         ));
         let started = docker_owned(&args, None, SLOW);
         if !started.ok() {
@@ -594,6 +602,10 @@ impl Sandbox for DockerSandbox {
         self.target.args = args;
     }
 
+    fn set_workdir(&mut self, directory: String) {
+        self.target.workdir = Some(directory);
+    }
+
     fn take_notes(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notes)
     }
@@ -628,7 +640,7 @@ impl Sandbox for DockerSandbox {
     }
 
     fn app_dir(&self) -> String {
-        self.package_dir("/app")
+        self.start_dir("/app")
     }
 
     fn plant(&mut self, name: &str, content: &str, executable: bool) -> Result<String, String> {

@@ -98,6 +98,16 @@ pub struct Target {
     pub args: Vec<String>,
     /// Services the program needs beside it (a database, a cache).
     pub services: Vec<services::Service>,
+    /// The directory the program is started in, relative to the repository root, when it is
+    /// not the package's own (a workspace member that reads files of the workspace root).
+    pub workdir: Option<String>,
+}
+
+impl Target {
+    /// Where the program starts, relative to the repository root.
+    pub fn start_dir(&self) -> &str {
+        self.workdir.as_deref().unwrap_or(&self.launch.package_dir)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +147,10 @@ pub trait Sandbox {
     /// Sets the arguments the program is started with from the next start on (a serving
     /// subcommand). None by default.
     fn set_args(&mut self, args: Vec<String>);
+
+    /// Starts the program in this directory (relative to the repository root) from the next
+    /// start on, instead of its package's.
+    fn set_workdir(&mut self, directory: String);
 
     /// Whether the started program is still running.
     fn alive(&mut self) -> bool;

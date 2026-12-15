@@ -317,7 +317,7 @@ fn run_group(
         let names: Vec<&str> = wanted.iter().map(|service| service.name()).collect();
         notes.push(format!("`{}` uses {}, which the local runtime does not provide", launch.package, names.join(" and ")));
     }
-    let target = Target { source: work.clone(), launch: launch.clone(), env: example_env, args: Vec::new(), services: wanted };
+    let target = Target { source: work.clone(), launch: launch.clone(), env: example_env, args: Vec::new(), services: wanted, workdir: None };
     let created: Result<Box<dyn Sandbox>, StageError> = match runtime {
         Runtime::Local => LocalSandbox::new(target, options.sandbox.clone()).map(|sandbox| Box::new(sandbox) as Box<dyn Sandbox>),
         _ => DockerSandbox::new(target, options.sandbox.clone()).map(|sandbox| Box::new(sandbox) as Box<dyn Sandbox>),
@@ -352,6 +352,7 @@ fn run_group(
     let mut start_failure: Option<String> = None;
     let mut remedies = 0;
     let mut serving = false;
+    let mut moved = false;
     let mut stopped_after_first = false;
     for index in &active {
         let candidate = &file.candidates[*index];
@@ -377,6 +378,22 @@ fn run_group(
                     progress.debug(format!("start remedy: running the `{subcommand}` subcommand"));
                     notes.push(format!("`{}` was started with its `{subcommand}` subcommand", launch.bin));
                     sandbox.set_args(vec![subcommand]);
+                    started = sandbox.start("original");
+                    continue;
+                }
+            }
+            if !moved {
+                // `cargo run -p member` starts a workspace member in the workspace root, and
+                // its relative paths (a configuration file, a data directory) are written for it.
+                if let Some(directory) = directory_of_missing_file(message, root, launch) {
+                    moved = true;
+                    progress.debug(format!("start remedy: starting in `{directory}`"));
+                    notes.push(format!(
+                        "`{}` was started in `{}`, where the file it asked for is",
+                        launch.bin,
+                        if directory.is_empty() { "the repository root" } else { directory.as_str() }
+                    ));
+                    sandbox.set_workdir(directory);
                     started = sandbox.start("original");
                     continue;
                 }
@@ -447,6 +464,47 @@ fn start_remedy(message: &str, used: usize, provided: &[services::Service]) -> O
         "rustspector-placeholder-0123456789abcdef".to_string()
     };
     Some((name, value))
+}
+
+/// The directory to start the program in, when its output says a file is missing and names a
+/// relative path that exists somewhere above the package: the workspace root, the repository
+/// root, or a directory in between. `None` when the output says nothing of the kind.
+fn directory_of_missing_file(output: &str, root: &Path, launch: &Launch) -> Option<String> {
+    let lower = output.to_ascii_lowercase();
+    let missing = ["no such file", "os error 2", "not found", "could not read", "failed to read", "cannot open", "failed to open", "unable to open"];
+    if !missing.iter().any(|phrase| lower.contains(phrase)) {
+        return None;
+    }
+    let mut directories: Vec<String> = vec![launch.workspace_dir.clone()];
+    let mut above = launch.package_dir.as_str();
+    while let Some((parent, _)) = above.rsplit_once('/') {
+        directories.push(parent.to_string());
+        above = parent;
+    }
+    directories.push(String::new());
+    directories.retain(|directory| *directory != launch.package_dir);
+    directories.dedup();
+    let relative = |token: &str| {
+        let token = token.trim_start_matches("./");
+        (!token.is_empty()
+            && token.len() <= 200
+            && !token.starts_with('/')
+            && !token.contains("..")
+            && !token.contains("://")
+            && (token.contains('/') || token.contains('.'))
+            && token.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/')))
+        .then(|| token.to_string())
+    };
+    let separators = |character: char| character.is_whitespace() || matches!(character, '"' | '\'' | '`' | ':' | ',' | '(' | ')' | '[' | ']' | '=');
+    for token in output.split(separators).filter_map(relative) {
+        if root.join(&launch.package_dir).join(&token).exists() {
+            continue;
+        }
+        if let Some(directory) = directories.iter().find(|directory| root.join(directory.as_str()).join(&token).is_file()) {
+            return Some(directory.clone());
+        }
+    }
+    None
 }
 
 /// Subcommands that start a server, most specific first.
@@ -527,6 +585,31 @@ pub fn read_candidates(path: &Path) -> Result<CandidateFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_member_that_reads_files_of_its_workspace_is_started_there() {
+        let root = util::temp_dir("rustspector-workdir").unwrap();
+        std::fs::create_dir_all(root.join("lab/config")).unwrap();
+        std::fs::create_dir_all(root.join("lab/apps/api/src")).unwrap();
+        std::fs::write(root.join("lab/config/app.toml"), "x = 1\n").unwrap();
+        let launch = Launch {
+            package: "api".to_string(),
+            bin: "api".to_string(),
+            package_dir: "lab/apps/api".to_string(),
+            workspace_dir: "lab".to_string(),
+            dependency_digest: String::new(),
+            has_lockfile: false,
+        };
+        let said = "Error: failed to read configuration config/app.toml: No such file or directory (os error 2)";
+        assert_eq!(directory_of_missing_file(said, &root, &launch).as_deref(), Some("lab"));
+        assert_eq!(directory_of_missing_file("Error: failed to read configuration other/x.toml: No such file or directory", &root, &launch), None);
+        assert_eq!(directory_of_missing_file("listening on 0.0.0.0:3000 config/app.toml", &root, &launch), None, "only a complaint about a missing file moves the program");
+        assert_eq!(directory_of_missing_file("No such file or directory: ../../etc/passwd /etc/hosts", &root, &launch), None);
+        std::fs::create_dir_all(root.join("lab/apps/api/config")).unwrap();
+        std::fs::write(root.join("lab/apps/api/config/app.toml"), "x = 1\n").unwrap();
+        assert_eq!(directory_of_missing_file(said, &root, &launch), None, "a file the package has is not why it failed");
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn a_program_that_serves_through_a_subcommand_is_started_with_it() {
