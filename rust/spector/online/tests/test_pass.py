@@ -329,6 +329,16 @@ class PassTests(unittest.TestCase):
         self.assertEqual(finished, {"o/shop": "synced"})
         self.assertEqual(state.StateDir(self.directory / "state").unsettled(), [])
 
+    def test_a_benchmark_run_skips_nothing_for_what_a_repository_looks_like(self):
+        # `o/cli` uses no supported framework; a normal pass settles it without a clone.
+        code, events, backend, _reviewer, _lines = self.run_pass(benchmark=True, satori_sync=False, analyze_uncontactable=True,
+                                                                 analyze_reported=True, verify_intentionally_vulnerable=True)
+        self.assertEqual(code, 0)
+        finished = {event["repository"]: event["outcome"] for event in events if event["type"] == "repo_finished"}
+        self.assertEqual(finished, {"o/shop": "verified", "o/clean": "no-candidates", "o/cli": "no-candidates"})
+        logs = list((self.directory / "state" / "runs").rglob("o__shop.static.log"))
+        self.assertIn("--codeql-query-test", logs[0].read_text(encoding="utf-8"))
+
     def test_without_the_sync_the_approved_findings_stay_on_disk(self):
         code, events, backend, _reviewer, _lines = self.run_pass(satori_sync=False)
         self.assertEqual(code, 0)

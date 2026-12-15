@@ -200,6 +200,10 @@ struct ScanArgs {
     /// State that a GitHub Advanced Security license covers this codebase
     #[arg(long, env = "RUSTSPECTOR_CODEQL_LICENSED", value_parser = clap::builder::FalseyValueParser::new())]
     codeql_licensed: bool,
+    /// State that this run tests CodeQL queries released under an OSI-approved license against
+    /// a known-vulnerable benchmark application (a use the CodeQL terms allow on any codebase)
+    #[arg(long, env = "RUSTSPECTOR_CODEQL_QUERY_TEST", value_parser = clap::builder::FalseyValueParser::new())]
+    codeql_query_test: bool,
     /// A query suite or pack to run instead of the Rust security-extended suite
     #[arg(long)]
     suite: Option<String>,
@@ -439,6 +443,9 @@ fn scan(args: ScanArgs) -> Result<u8> {
                 }
                 _ if args.codeql_licensed => {
                     notes.push("no OSI-approved license was found; CodeQL ran because the operator stated that a GitHub Advanced Security license covers this codebase".to_string());
+                }
+                _ if args.codeql_query_test => {
+                    notes.push("no OSI-approved license was found; CodeQL ran because the operator stated that this run tests CodeQL queries released under an OSI-approved license against a known-vulnerable benchmark application".to_string());
                 }
                 _ => return Err(Usage(license::refusal(&found)).into()),
             }

@@ -158,7 +158,10 @@ repository's license before it runs the engine, and refuses when it finds no OSI
 unless `--codeql-licensed` (or `RUSTSPECTOR_CODEQL_LICENSED=1`) states that a license covers
 the codebase. Read the
 [terms](https://github.com/github/codeql-cli-binaries/blob/main/LICENSE.md) before running it
-on anything that is not open source.
+on anything that is not open source. The terms also allow testing queries that are released
+under an OSI-approved license, to confirm that they find the right vulnerabilities, on any
+codebase: `--codeql-query-test` states that a run against a known-vulnerable benchmark
+application is that, and the report records the statement.
 
 ## Usage
 
@@ -293,7 +296,16 @@ rustspector online --watch  --out STATE     # the dashboard of that pass, from a
 rustspector online --status --out STATE     # the same numbers as text (--scope 1h, --json)
 rustspector online --stop   --out STATE     # a graceful stop: work in flight drains
 rustspector online --repos FILE --once      # these repositories instead of a search
+rustspector online --repos FILE --benchmark # measure the tool on known-vulnerable applications
 ```
+
+`--benchmark` is for applications that are vulnerable on purpose and say which flaws they
+hold: it walks the named repositories once and skips nothing for what a repository looks
+like (no supported framework, vulnerable on purpose, no contact channel, already reported),
+with a budget of 40 findings each, so the reports show everything the tool does with them.
+CodeQL then runs as a test of its queries, a use its terms allow on any codebase
+(`scan --codeql-query-test`), and the report says so. Nothing in the tool knows a benchmark:
+what a run shows is missing is added as a rule that holds for any code.
 
 `--status` is written to answer one question, where findings are lost: which stage stopped
 how many repositories and why, which classes CodeQL reports that the adapter has no oracle

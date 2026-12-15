@@ -1,7 +1,12 @@
 //! The CodeQL CLI's terms allow analyzing a codebase only when it is released under an
-//! OSI-approved license (or under a GitHub Advanced Security license). The adapter therefore
+//! OSI-approved license, or under a GitHub Advanced Security license. The adapter therefore
 //! looks for the repository's license before it runs the engine, and refuses when it finds
-//! none unless the operator states that they hold a license that covers the codebase.
+//! none unless the operator states the basis of the run.
+//!
+//! The terms also allow, on any codebase, testing CodeQL queries that are released under an
+//! OSI-approved license to confirm that they find the right vulnerabilities. That is what a
+//! run against a known-vulnerable benchmark application is, and the operator can say so
+//! (`--codeql-query-test`). The statement is recorded in the report; it is the operator's.
 
 use std::path::Path;
 
@@ -113,7 +118,8 @@ pub fn refusal(finding: &Finding) -> String {
     format!(
         "CodeQL was not run on this repository: {found}.\n\
          The CodeQL CLI's terms allow analyzing only codebases released under an OSI-approved license, unless you hold a GitHub Advanced Security license that covers the codebase.\n\
-         If you hold such a license, pass --codeql-licensed (or set RUSTSPECTOR_CODEQL_LICENSED=1)."
+         If you hold such a license, pass --codeql-licensed (or set RUSTSPECTOR_CODEQL_LICENSED=1).\n\
+         If this run tests the queries against a known-vulnerable benchmark application, which the terms allow on any codebase, pass --codeql-query-test."
     )
 }
 

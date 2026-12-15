@@ -60,6 +60,14 @@ class Controller:
         self.options = options
         self.say = say or (lambda line: print(line, file=sys.stderr, flush=True))
         self.store = state.StateDir(options.out)
+        reopened = set()
+        if options.analyze_uncontactable:
+            reopened.add("no-contact-channel")
+        if options.verify_intentionally_vulnerable:
+            reopened.add("intentionally-vulnerable")
+        if options.analyze_reported:
+            reopened.add("already-reported")
+        self.store.reopened = frozenset(reopened)
         if client is None:
             tokens = github.load_tokens()
             # A wait for GitHub's budget ends when the pass is asked to stop.

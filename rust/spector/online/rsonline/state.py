@@ -78,6 +78,10 @@ class StateDir:
         self._events_handle: Optional[Any] = None
         self._ledger_lock = threading.Lock()
         self._done: Optional[Dict[str, Dict[str, Any]]] = None
+        #: Outcomes that no longer settle a repository, because the pass was told not to stop
+        #: for them (it analyzes repositories without a contact channel, say). What an earlier
+        #: pass settled that way is analyzed now.
+        self.reopened: frozenset = frozenset()
 
     # -- paths ------------------------------------------------------------------------
     def path(self, name: str) -> Path:
@@ -209,7 +213,7 @@ class StateDir:
             if self._done is None:
                 self._done = self._load_ledger()
             entry = self._done.get(repository.casefold())
-        if entry is None or entry.get("outcome") in RETRY_OUTCOMES:
+        if entry is None or entry.get("outcome") in RETRY_OUTCOMES or entry.get("outcome") in self.reopened:
             return False
         outcome = entry.get("outcome")
         if outcome in CLOSED_OUTCOMES:

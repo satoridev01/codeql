@@ -137,6 +137,22 @@ class StateTests(unittest.TestCase):
             self.assertTrue(again.completed("o/scanned", old))
             self.assertEqual(again.ledger_size(), 4)
 
+    def test_an_outcome_the_pass_no_longer_stops_for_is_reopened(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = state.StateDir(directory)
+            store.acquire()
+            store.note_handed({"full_name": "o/unreachable", "pushed_at": "2026-12-10T00:00:00Z"})
+            store.record("o/unreachable", "no-contact-channel", pushed_at="2026-12-10T00:00:00Z")
+            store.record("o/scanned", "no-candidates", pushed_at="2026-12-10T00:00:00Z")
+            self.assertTrue(store.completed("o/unreachable", "2026-12-10T00:00:00Z"))
+            self.assertEqual(store.unsettled(), [])
+            store.note_handed({"full_name": "o/unreachable", "pushed_at": "2026-12-10T00:00:00Z"})
+            store.reopened = frozenset({"no-contact-channel"})
+            self.assertFalse(store.completed("o/unreachable", "2026-12-10T00:00:00Z"))
+            self.assertTrue(store.completed("o/scanned", "2026-12-10T00:00:00Z"))
+            self.assertEqual([entry["full_name"] for entry in store.unsettled()], ["o/unreachable"])
+            store.release()
+
     def test_what_was_handed_over_and_not_settled_comes_back(self):
         with tempfile.TemporaryDirectory() as directory:
             store = state.StateDir(directory)

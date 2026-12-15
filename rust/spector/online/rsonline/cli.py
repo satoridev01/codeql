@@ -62,6 +62,10 @@ def parser() -> argparse.ArgumentParser:
     found.add_argument("--max-repo-size-mb", type=int, default=100, help="skip larger repositories (default %(default)s)")
     found.add_argument("--limit", type=int, default=0, help="stop discovery after this many repositories (0: no limit)")
     found.add_argument("--repos", default=None, metavar="FILE", help="analyze these instead of searching: one owner/repo or GitHub URL per line")
+    found.add_argument("--benchmark", action="store_true",
+                       help="measure the tool against the known-vulnerable applications named with --repos: one walk, nothing skipped for "
+                            "what it looks like (no supported framework, vulnerable on purpose, no contact, already reported), a "
+                            "budget of 40 findings per repository, and CodeQL run as a test of its queries")
     found.add_argument("--analyze-uncontactable", action="store_true", help="also analyze repositories whose maintainers publish no contact channel")
     found.add_argument("--analyze-reported", action="store_true", help="also analyze repositories Satori already holds an issue or advisory for")
     found.add_argument("--verify-intentionally-vulnerable", action="store_true", help="also analyze training applications and CTFs")
@@ -84,7 +88,7 @@ def parser() -> argparse.ArgumentParser:
     stages = p.add_argument_group("stages")
     stages.add_argument("--packs", default=os.environ.get("RUSTSPECTOR_PACKS"), help="query packs built with scripts/build-packs.sh (RUSTSPECTOR_PACKS)")
     stages.add_argument("--min-severity", default="medium", choices=SEVERITIES, help="leave out findings below this (default %(default)s)")
-    stages.add_argument("--max-candidates", type=int, default=6, help="findings driven per repository (default %(default)s)")
+    stages.add_argument("--max-candidates", type=int, default=None, help="findings driven per repository (default 6; 40 with --benchmark)")
     stages.add_argument("--clone-timeout", type=int, default=300)
     stages.add_argument("--static-timeout", type=int, default=1800)
     stages.add_argument("--verify-timeout", type=int, default=2700)
@@ -111,6 +115,10 @@ def options_from(args: argparse.Namespace) -> Options:
     licenses = tuple(word.strip().lower() for word in (args.licenses or "").replace(",", " ").split() if word.strip())
     if args.satori_sync and args.no_peer_review:
         raise ValueError("--satori-sync needs the peer review: nothing unreviewed is published")
+    if args.benchmark and not args.repos:
+        raise ValueError("--benchmark measures named repositories: give them with --repos")
+    if args.max_candidates is None:
+        args.max_candidates = 40 if args.benchmark else 6
     for name in ("parallel_static", "parallel_verify", "static_threads", "build_jobs", "max_candidates", "pool"):
         if getattr(args, name) < 1:
             raise ValueError("--%s must be at least 1" % name.replace("_", "-"))
@@ -128,7 +136,7 @@ def options_from(args: argparse.Namespace) -> Options:
                 raise ValueError("%s names no repository" % args.repos)
     return Options(
         scanner=args.scanner, out=Path(args.out).expanduser(), language=args.language, since=args.since, until=args.until,
-        terms=terms, licenses=licenses, sweep=not args.no_sweep, once=args.once, min_stars=max(0, args.min_stars),
+        terms=terms, licenses=licenses, sweep=not args.no_sweep, once=args.once or args.benchmark, benchmark=args.benchmark, min_stars=max(0, args.min_stars),
         max_size_kb=max(1, args.max_repo_size_mb) * 1024, limit=max(0, args.limit), repos_file=args.repos,
         min_severity=args.min_severity, static_slots=args.parallel_static, verify_slots=args.parallel_verify,
         static_threads=args.static_threads, static_ram_mb=args.static_ram_mb, build_jobs=args.build_jobs,
@@ -140,8 +148,9 @@ def options_from(args: argparse.Namespace) -> Options:
         fix_timeout=args.fix_timeout, fix_model=args.fix_model, peer_review=not args.no_peer_review,
         review_model=args.peer_review_model, review_effort=args.peer_review_reasoning,
         review_timeout=args.peer_review_timeout, satori_sync=args.satori_sync, satori_profile=args.satori_profile,
-        satori_cli=args.satori_cli, analyze_uncontactable=args.analyze_uncontactable,
-        analyze_reported=args.analyze_reported, verify_intentionally_vulnerable=args.verify_intentionally_vulnerable,
+        satori_cli=args.satori_cli, analyze_uncontactable=args.analyze_uncontactable or args.benchmark,
+        analyze_reported=args.analyze_reported or args.benchmark,
+        verify_intentionally_vulnerable=args.verify_intentionally_vulnerable or args.benchmark,
         packs=str(Path(args.packs).expanduser().resolve()) if args.packs else None, min_free_gb=args.min_free_gb,
         run_minutes=args.run_minutes, drain_minutes=args.run_drain_minutes, skip_preflight=args.skip_preflight)
 

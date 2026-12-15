@@ -91,6 +91,9 @@ class Options:
     analyze_uncontactable: bool = False
     analyze_reported: bool = False
     verify_intentionally_vulnerable: bool = False
+    #: A measuring run against named, known-vulnerable applications: nothing is skipped for
+    #: what it looks like, so the report shows everything the tool does with them.
+    benchmark: bool = False
     packs: Optional[str] = None
     min_free_gb: float = 40.0
     run_minutes: Optional[float] = None
@@ -105,6 +108,7 @@ class Options:
             "peer_review": self.peer_review, "satori_sync": self.satori_sync, "satori_profile": self.satori_profile,
             "fix": self.fix, "models": {"fix": self.fix_model, "review": self.review_model},
             "run_minutes": self.run_minutes, "min_severity": self.min_severity, "packs": bool(self.packs),
+            "benchmark": self.benchmark or None,
         }
 
 
@@ -310,7 +314,7 @@ class Pipeline:
             self.emit("repo_skipped", repository=job.name, stage="precheck", reason="rate-limited")
             return False
         reason = prefilter.skip_reason(job.manifests)
-        if reason:
+        if reason and not self.options.benchmark:
             self.skip(job, "precheck", reason, detail=",".join(job.manifests.frameworks) or None)
             return False
         return True
@@ -341,7 +345,7 @@ class Pipeline:
             return False
         job.manifests = prefilter.probe_checkout(destination)
         reason = prefilter.skip_reason(job.manifests)
-        if reason:
+        if reason and not options.benchmark:
             self.skip(job, "clone", reason, detail=",".join(job.manifests.frameworks) or None)
             return False
         if not options.verify_intentionally_vulnerable:
@@ -351,7 +355,7 @@ class Pipeline:
                 return False
         job.screened = screen.screen(destination)
         reason = screen.skip_reason(job.screened)
-        if reason:
+        if reason and not options.benchmark:
             self.skip(job, "clone", reason)
             return False
         if not options.analyze_uncontactable:
@@ -385,6 +389,9 @@ class Pipeline:
                 "--ram", str(options.static_ram_mb), "--scan-timeout", str(options.static_timeout)]
         if options.packs:
             argv += ["--packs", options.packs]
+        if options.benchmark:
+            # The operator's statement of what this run is; the adapter records it.
+            argv.append("--codeql-query-test")
         finished = util.run(argv, timeout=options.static_timeout + 300, env=self.scanner_env(job), stop=self.hard_stop)
         self._write_log(job, "static", argv, finished)
         resources.docker_cleanup(job.label)
