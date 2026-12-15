@@ -439,6 +439,65 @@ fn looks_textual(ty: &str) -> bool {
     ["String", "str", "PathBuf", "Path", "Url", "Uri", "OsString", "Cow"].iter().any(|name| ty.contains(name))
 }
 
+/// Whether a value of this type, as the extractor deserializes it, can be nothing but a
+/// number, a truth value or an identifier of fixed shape. Such an input cannot carry a path,
+/// a command, a query or a URL, whatever the analysis says flows from it: CodeQL follows the
+/// value, not what it can hold. A type that is not recognized is assumed to hold text.
+fn cannot_hold_text(ty: &str) -> bool {
+    let mut name = ty.trim();
+    // `Option<T>` and references deserialize from the same text as `T`.
+    loop {
+        let stripped = name.trim_start_matches('&').trim();
+        let inner = ["Option<", "std::option::Option<", "core::option::Option<"]
+            .iter()
+            .find_map(|wrapper| stripped.strip_prefix(wrapper).and_then(|rest| rest.strip_suffix('>')));
+        match inner {
+            Some(inner) => name = inner.trim(),
+            None => {
+                name = stripped;
+                break;
+            }
+        }
+    }
+    let last = name.rsplit("::").next().unwrap_or(name);
+    matches!(
+        last,
+        "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "f32" | "f64"
+            | "bool" | "Uuid" | "Ulid" | "ObjectId" | "IpAddr" | "Ipv4Addr" | "Ipv6Addr" | "SocketAddr"
+    ) || last.starts_with("NonZero")
+}
+
+/// The element types of a tuple type as written (`(String, u32)`), split at its top level.
+fn tuple_elements(ty: &str) -> Vec<String> {
+    let Some(inner) = ty.trim().strip_prefix('(').and_then(|rest| rest.strip_suffix(')')) else {
+        return Vec::new();
+    };
+    let mut elements = Vec::new();
+    let mut depth = 0i32;
+    let mut current = String::new();
+    for character in inner.chars() {
+        match character {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                elements.push(current.trim().to_string());
+                current.clear();
+                continue;
+            }
+            _ => {}
+        }
+        current.push(character);
+    }
+    if !current.trim().is_empty() {
+        elements.push(current.trim().to_string());
+    }
+    elements
+}
+
+fn not_text(ty: &str) -> String {
+    format!("the tainted request input is typed `{ty}`, which cannot carry a path, a command, a query or a URL")
+}
+
 /// Works out where the attacker's value goes: the extractor gives the part of the request,
 /// and the trace gives the field.
 fn plan_input(site: &SourceSite, steps: &[Step], sources: &mut Sources) -> Result<InputPlan, String> {
@@ -477,6 +536,14 @@ fn plan_input(site: &SourceSite, steps: &[Step], sources: &mut Sources) -> Resul
                 push(&field.name, &mut names);
             }
         }
+        // Fields that can only hold a number are not where the attacker's text goes.
+        let typed = |name: &str| param.fields.iter().find(|field| field.name == name).map(|field| field.ty.as_str());
+        if let Some(first) = names.first().cloned() {
+            names.retain(|name| !typed(name).is_some_and(cannot_hold_text));
+            if names.is_empty() {
+                return Err(not_text(typed(&first).unwrap_or_default()));
+            }
+        }
     } else if param.inner_type.contains("Map") {
         // `Query<HashMap<String, String>>`: the keys are whatever the handler looks up.
         for key in string_arguments(&body, ".get(") {
@@ -494,6 +561,13 @@ fn plan_input(site: &SourceSite, steps: &[Step], sources: &mut Sources) -> Resul
             .position(|binding| snippets.iter().any(|text| contains_identifier(text, binding)))
             .unwrap_or(0);
         position = Some(if param.tuple_arity.is_some() { used } else { 0 });
+        let element = match param.tuple_arity {
+            Some(_) => tuple_elements(&param.inner_type).get(used).cloned().unwrap_or_default(),
+            None => param.inner_type.clone(),
+        };
+        if cannot_hold_text(&element) {
+            return Err(not_text(&element));
+        }
     } else if location == InputLocation::Query || location == InputLocation::Form {
         return Err(format!(
             "the handler takes `{}` and its field names could not be recovered",
@@ -655,6 +729,62 @@ pub fn benign_value(ty: &str) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_number_cannot_carry_a_payload_and_an_unknown_type_might() {
+        for ty in ["i64", "u32", "Option<u64>", "&usize", "uuid::Uuid", "Uuid", "bool", "std::num::NonZeroU32", "f64", "Option<Option<i32>>"] {
+            assert!(cannot_hold_text(ty), "{ty}");
+        }
+        for ty in ["String", "Option<String>", "PathBuf", "UserId", "Vec<u8>", "serde_json::Value", "", "u8x"] {
+            assert!(!cannot_hold_text(ty), "{ty}");
+        }
+        assert_eq!(tuple_elements("(String, u32)"), ["String", "u32"]);
+        assert_eq!(tuple_elements("(HashMap<String, u8>, (i8, i8), Uuid)"), ["HashMap<String, u8>", "(i8, i8)", "Uuid"]);
+        assert!(tuple_elements("i64").is_empty());
+    }
+
+    /// `plan_input` for the parameter at `needle` in a one-file project.
+    fn plan_at(source: &str, needle: &str) -> Result<InputPlan, String> {
+        let directory = util::temp_dir("rustspector-plan").unwrap();
+        std::fs::create_dir_all(directory.join("src")).unwrap();
+        std::fs::write(directory.join("src/main.rs"), source).unwrap();
+        let project = crate::routes::Project::from_sources(vec![("src/main.rs".to_string(), source.to_string())]);
+        let offset = source.find(needle).expect("the needle is in the source");
+        let line = source[..offset].matches('\n').count() + 1;
+        let col = offset - source[..offset].rfind('\n').map_or(0, |at| at + 1) + 1;
+        let site = project.site_at("src/main.rs", line, col).expect("a handler encloses the position");
+        let mut sources = Sources { root: &directory, cache: HashMap::new() };
+        let location = Location {
+            file: "src/main.rs".to_string(),
+            in_source_root: true,
+            line,
+            col,
+            end_line: line,
+            end_col: col + needle.len(),
+        };
+        let planned = plan_input(&site, &[Step { location, message: String::new() }], &mut sources);
+        let _ = std::fs::remove_dir_all(&directory);
+        planned
+    }
+
+    #[test]
+    fn an_input_that_can_only_be_a_number_is_not_driven() {
+        let source = r#"
+use axum::extract::{Path, Query};
+#[derive(serde::Deserialize)]
+struct Page { size: u32, name: String }
+async fn remove(Path(id): Path<i64>) { let _ = std::fs::remove_dir_all(format!("data/{id}")); }
+async fn pair(Path((kind, number)): Path<(String, u64)>) { let _ = std::fs::read(format!("{kind}/{number}")); }
+async fn sized(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/{}", page.size)); }
+async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/{}", page.name)); }
+"#;
+        let refused = plan_at(source, "Path(id)").unwrap_err();
+        assert!(refused.contains("typed `i64`"), "{refused}");
+        assert_eq!(plan_at(source, "Path((kind, number))").unwrap().position, Some(0), "the text element of a tuple is driven");
+        let sized = plan_at(source, "Query(page): Query<Page>) { let _ = std::fs::read(format!(\"pages/{}\", page.size").unwrap();
+        assert_eq!(sized.names, ["name"], "the numeric field is dropped and the text field of the same struct remains");
+        assert_eq!(plan_at(source, "Query(page): Query<Page>) { let _ = std::fs::read(format!(\"pages/{}\", page.name").unwrap().names, ["name"]);
+    }
 
     /// Candidates from a real CodeQL run over one of the fixture applications.
     fn fixture(app: &str) -> Vec<Candidate> {

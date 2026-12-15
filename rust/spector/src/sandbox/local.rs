@@ -168,7 +168,10 @@ impl Sandbox for LocalSandbox {
             )));
         }
         if !built.ok() {
-            return Err(StageError::Build(format!("the project does not compile:\n{}", util::tail(&built.combined(), 60))));
+            return Err(StageError::Build(format!(
+                "the project does not compile:\n{}",
+                crate::sandbox::build_failure(&built.combined(), built.code)
+            )));
         }
         let binary = target_dir.join("debug").join(&launch.bin);
         std::fs::copy(&binary, self.work.join("bin").join(variant))
@@ -201,6 +204,7 @@ impl Sandbox for LocalSandbox {
             .map_err(|error| StageError::Infrastructure(format!("could not create the log file: {error}")))?;
         let mut command = Command::new(self.work.join("bin").join(variant));
         command
+            .args(&self.target.args)
             .current_dir(self.package_dir(&app))
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -265,6 +269,10 @@ impl Sandbox for LocalSandbox {
     fn set_env(&mut self, key: &str, value: &str) {
         self.target.env.retain(|(known, _)| known != key);
         self.target.env.push((key.to_string(), value.to_string()));
+    }
+
+    fn set_args(&mut self, args: Vec<String>) {
+        self.target.args = args;
     }
 
     fn alive(&mut self) -> bool {

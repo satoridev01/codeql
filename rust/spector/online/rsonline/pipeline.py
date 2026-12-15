@@ -148,6 +148,10 @@ def is_drivable(candidate: Mapping[str, Any], minimum: str) -> Optional[str]:
         return "below-severity:%s" % family
     if family not in DRIVEN_CLASSES:
         return "no-oracle:%s" % family
+    if candidate.get("undrivable"):
+        # The adapter's own reason (an input that can only be a number, a sink in a
+        # dependency, a source that is not a handler parameter).
+        return "undrivable:%s:%s" % (family, reason_tag(candidate["undrivable"]))
     entry = candidate.get("entry")
     if not isinstance(entry, Mapping) or entry.get("kind") != "http" or not entry.get("route"):
         source = candidate.get("source") if isinstance(candidate.get("source"), Mapping) else {}
@@ -163,6 +167,21 @@ def reason_tag(text: Any) -> str:
     line = re.sub(r"`[^`]{0,200}`", "`…`", line)
     line = re.sub(r"\b\d+(?:\.\d+)?\b", "N", line)
     return util.clip(line, 140)
+
+
+def build_error(reason: Any) -> Optional[str]:
+    """The compiler's first complaint in a "does not compile" reason, without the names that
+    differ per project, so the same cause counts together across repositories."""
+    text = str(reason or "")
+    if "does not compile" not in text and "could not be downloaded" not in text:
+        return None
+    for line in text.splitlines()[1:]:
+        line = line.strip()
+        if line.startswith(("error", "the build was killed", "cargo ended")):
+            line = re.sub(r"`[^`]{0,200}`", "`…`", line)
+            line = re.sub(r"\bv?\d+(?:\.\d+)+\b", "N", line)
+            return util.clip(line, 150)
+    return "no compiler error in the output"
 
 
 def build_state(findings: Sequence[Mapping[str, Any]]) -> str:
@@ -478,6 +497,9 @@ class Pipeline:
         outcomes: Counter = Counter()
         reasons: Counter = Counter()
         fixes: Counter = Counter()
+        build_errors = sorted({error for error in (
+            build_error((item.get("exploitation") or {}).get("reason")) for item in driven if isinstance(item.get("exploitation"), dict))
+            if error})
         for item in driven:
             exploitation = item.get("exploitation") if isinstance(item.get("exploitation"), dict) else {}
             outcome = str(exploitation.get("outcome") or "skipped")
@@ -501,7 +523,7 @@ class Pipeline:
         self.emit("stage_finished", repository=job.name, stage="verify", ok=True, seconds=seconds,
                   verified=outcomes["verified"], not_reproduced=outcomes["not-reproduced"], skipped=outcomes["skipped"],
                   fixes_proven=fixes["proven"], fixes_unproven=sum(fixes.values()) - fixes["proven"],
-                  reasons=dict(reasons), build=build)
+                  reasons=dict(reasons), build=build, build_errors=build_errors[:3] or None)
         if job.verified:
             return None
         if build == "failed" or build == "fetch" or build == "timeout":

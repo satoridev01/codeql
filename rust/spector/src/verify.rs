@@ -89,8 +89,20 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
         drivable = wanted;
         drivable.sort_by_key(|index| options.only.iter().position(|wanted| wanted == &file.candidates[*index].fingerprint));
     } else {
-        // Higher severity first; the candidate file is already in that order.
-        drivable.sort_by(|a, b| file.candidates[*b].severity.cmp(&file.candidates[*a].severity).then(a.cmp(b)));
+        // Higher severity first (the candidate file is already in that order), and every
+        // entry point once before any of them twice: a handler often reaches several sinks
+        // with the same input, and the budget is better spent across handlers.
+        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+        let mut turn: BTreeMap<usize, usize> = BTreeMap::new();
+        for index in &drivable {
+            let entry = file.candidates[*index].entry.label().unwrap_or_default();
+            let count = seen.entry(entry).or_insert(0);
+            turn.insert(*index, *count);
+            *count += 1;
+        }
+        drivable.sort_by(|a, b| {
+            file.candidates[*b].severity.cmp(&file.candidates[*a].severity).then(turn[a].cmp(&turn[b])).then(a.cmp(b))
+        });
     }
     for index in drivable.split_off(drivable.len().min(options.max_candidates)) {
         verdicts.insert(
@@ -299,7 +311,12 @@ fn run_group(
         return verdicts;
     }
 
-    let target = Target { source: work.clone(), launch: launch.clone(), env: project::example_env(root, &launch.package_dir) };
+    let target = Target {
+        source: work.clone(),
+        launch: launch.clone(),
+        env: project::example_env(root, &launch.package_dir),
+        args: Vec::new(),
+    };
     let created: Result<Box<dyn Sandbox>, StageError> = match runtime {
         Runtime::Local => LocalSandbox::new(target, options.sandbox.clone()).map(|sandbox| Box::new(sandbox) as Box<dyn Sandbox>),
         _ => DockerSandbox::new(target, options.sandbox.clone()).map(|sandbox| Box::new(sandbox) as Box<dyn Sandbox>),
@@ -318,7 +335,12 @@ fn run_group(
     if let Err(error) = sandbox.build("original") {
         progress.event("runtime_finished", None, Some("failed"), Some(build_started.elapsed()));
         notes.push(format!("`{}` could not be built: {}", launch.package, util::clip(&util::tail(error.message(), 12), 1500)));
-        skip_all(format!("the application could not be built: {}", util::clip(error.message(), 700)), &mut verdicts);
+        // A failure of the sandbox says nothing about the project.
+        let reason = match &error {
+            StageError::Infrastructure(message) => format!("the sandbox could not be prepared: {}", util::clip(message, 700)),
+            _ => format!("the application could not be built: {}", util::clip(error.message(), 1200)),
+        };
+        skip_all(reason, &mut verdicts);
         sandbox.teardown();
         return verdicts;
     }
@@ -326,6 +348,7 @@ fn run_group(
 
     let mut start_failure: Option<String> = None;
     let mut remedies = 0;
+    let mut serving = false;
     let mut stopped_after_first = false;
     for index in &active {
         let candidate = &file.candidates[*index];
@@ -344,6 +367,17 @@ fn run_group(
         // another's verdict.
         let mut started = sandbox.start("original");
         while let Err(StageError::Start(message)) = &started {
+            if !serving {
+                // A program that serves through a subcommand prints its usage and exits.
+                if let Some(subcommand) = serving_subcommand(message) {
+                    serving = true;
+                    progress.debug(format!("start remedy: running the `{subcommand}` subcommand"));
+                    notes.push(format!("`{}` was started with its `{subcommand}` subcommand", launch.bin));
+                    sandbox.set_args(vec![subcommand]);
+                    started = sandbox.start("original");
+                    continue;
+                }
+            }
             let Some((key, value)) = start_remedy(message, remedies) else { break };
             remedies += 1;
             progress.debug(format!("start remedy: setting {key} and trying again"));
@@ -410,6 +444,41 @@ fn start_remedy(message: &str, used: usize) -> Option<(String, String)> {
     Some((name, value))
 }
 
+/// Subcommands that start a server, most specific first.
+const SERVING_SUBCOMMANDS: &[&str] =
+    &["serve", "server", "run-server", "serve-http", "webserver", "web", "api", "http", "daemon", "start", "run", "up", "listen"];
+
+/// The subcommand that serves, when the program's output is the usage text of a command line
+/// that requires one: the names under `Commands:` (clap's help) or in `[subcommands: …]`
+/// (clap's error). `None` when the output is anything else, or lists no serving subcommand.
+fn serving_subcommand(output: &str) -> Option<String> {
+    let mut listed: Vec<String> = Vec::new();
+    let mut in_commands = false;
+    for line in output.lines() {
+        if let Some(rest) = line.split("[subcommands:").nth(1) {
+            listed.extend(rest.trim_end_matches(']').split(',').map(|name| name.trim().trim_end_matches(']').to_string()));
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("commands:") || trimmed.eq_ignore_ascii_case("subcommands:") {
+            in_commands = true;
+            continue;
+        }
+        if in_commands {
+            if trimmed.is_empty() || !line.starts_with(' ') {
+                in_commands = false;
+                continue;
+            }
+            if let Some(name) = trimmed.split_whitespace().next() {
+                listed.push(name.trim_end_matches(',').to_string());
+            }
+        }
+    }
+    let usable = |name: &&String| !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+    let listed: Vec<&String> = listed.iter().filter(usable).collect();
+    SERVING_SUBCOMMANDS.iter().find_map(|wanted| listed.iter().find(|name| name.as_str() == *wanted).map(|name| (*name).clone()))
+}
+
 struct RemoveOnDrop(PathBuf);
 
 impl Drop for RemoveOnDrop {
@@ -453,6 +522,17 @@ pub fn read_candidates(path: &Path) -> Result<CandidateFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_that_serves_through_a_subcommand_is_started_with_it() {
+        let help = "Cooklang recipe server\n\nUsage: original [OPTIONS] <COMMAND>\n\nCommands:\n  validate  Parse and check files\n  serve     Run the HTTP server\n  list      Print all\n  help      Print this message\n\nOptions:\n      --recipes-dir <RECIPES_DIR>  D\n";
+        assert_eq!(serving_subcommand(help).as_deref(), Some("serve"));
+        let error = "error: 'original' requires a subcommand but one was not provided\n  [subcommands: deploy, build, start, run, logs, help]\n\nUsage: original [OPTIONS] <COMMAND>\n";
+        assert_eq!(serving_subcommand(error).as_deref(), Some("start"), "the most specific name wins, not the first listed");
+        assert_eq!(serving_subcommand("Commands:\n  migrate  Apply migrations\n  export   Write a dump\n"), None);
+        assert_eq!(serving_subcommand("thread 'main' panicked: could not connect to the database"), None);
+        assert_eq!(serving_subcommand("Commands:\n  serve;rm  x\n"), None, "only a plain name is ever passed");
+    }
 
     #[test]
     fn remedies_only_a_named_missing_variable() {

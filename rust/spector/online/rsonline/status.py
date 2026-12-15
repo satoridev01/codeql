@@ -86,6 +86,7 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
     sync = {"executions": 0, "issues": 0, "failed": 0, "duplicates": 0}
     counters: Counter = Counter()
     lacking: Counter = Counter()
+    build_errors: Counter = Counter()
     run: Dict[str, Any] = {}
     latest_resources: Dict[str, Any] = {}
     incomplete = 0
@@ -153,6 +154,8 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
                 if event.get("ok"):
                     counters["verify_runs"] += 1
                     builds[str(event.get("build"))] += 1
+                    for error in event.get("build_errors") or []:
+                        build_errors[str(error)] += 1
                     for name in queued_databases.get(repository) or ["none"]:
                         build_by_database[name][str(event.get("build"))] += 1
                     if event.get("verified"):
@@ -216,6 +219,7 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
         "findings": {family: dict(table) for family, table in sorted(finding_table.items())},
         "reasons": [[family, reason, count] for (family, reason), count in reasons.most_common(25)],
         "builds": dict(builds.most_common()),
+        "build_errors": [[error, count] for error, count in build_errors.most_common(15)],
         "builds_by_database": {name: dict(table) for name, table in sorted(build_by_database.items())},
         "decisions": dict(decisions),
         "sync": sync,
@@ -299,6 +303,9 @@ def render(summary: Dict[str, Any]) -> str:
     lines.append("BUILDS: %s" % (summary.get("builds") or {}))
     if summary.get("builds_by_database"):
         lines.append("  by declared database: %s" % summary["builds_by_database"])
+    if summary.get("build_errors"):
+        lines.append("WHY BUILDS FAILED (first compiler error, repositories)")
+        lines += _table(summary["build_errors"])
     lines.append("REVIEW DECISIONS: %s" % (summary.get("decisions") or {}))
     lines.append("SATORI: %s" % (summary.get("sync") or {}))
     queued = summary.get("queued", {})

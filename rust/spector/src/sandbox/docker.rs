@@ -69,6 +69,9 @@ pub(super) fn docker_owned(args: &[String], stdin: Option<&[u8]>, timeout: Durat
 }
 
 pub(super) const QUICK: Duration = Duration::from_secs(60);
+/// For creating and starting a container: a daemon that is busy building for other work
+/// can take minutes to do it.
+const SLOW: Duration = Duration::from_secs(240);
 
 impl DockerSandbox {
     pub fn new(target: Target, options: Options) -> Result<DockerSandbox, StageError> {
@@ -180,7 +183,12 @@ impl DockerSandbox {
             .iter()
             .map(|arg| (*arg).to_string()),
         );
-        let started = docker_owned(&args, None, QUICK);
+        let mut started = docker_owned(&args, None, SLOW);
+        if !started.ok() {
+            // Once more, after removing whatever the first attempt left under that name.
+            let _ = docker(&["rm", "-f", "-v", &self.name("marker")], None, QUICK);
+            started = docker_owned(&args, None, SLOW);
+        }
         if !started.ok() {
             return Err(StageError::Infrastructure(format!("could not start the marker service: {}", started.combined())));
         }
@@ -373,7 +381,10 @@ impl Sandbox for DockerSandbox {
                 self.options.build_timeout.as_secs()
             )));
         }
-        Err(StageError::Build(format!("the project does not compile:\n{}", util::tail(&built.combined(), 60))))
+        Err(StageError::Build(format!(
+            "the project does not compile:\n{}",
+            crate::sandbox::build_failure(&built.combined(), built.code)
+        )))
     }
 
     fn update_source(&mut self, file: &str, content: &str) -> Result<(), StageError> {
@@ -436,11 +447,12 @@ impl Sandbox for DockerSandbox {
         }
         args.push(self.image.clone());
         args.extend(["sh".to_string(), "-c".to_string()]);
+        let arguments: String = self.target.args.iter().map(|arg| format!(" {}", util::shell_quote(arg))).collect();
         args.push(format!(
-            "cp -a /src/. /app/ && cd {} && exec /spector-bin/{variant}",
+            "cp -a /src/. /app/ && cd {} && exec /spector-bin/{variant}{arguments}",
             util::shell_quote(&self.package_dir("/app"))
         ));
-        let started = docker_owned(&args, None, QUICK);
+        let started = docker_owned(&args, None, SLOW);
         if !started.ok() {
             return Err(StageError::Infrastructure(format!("could not start the application container: {}", started.combined())));
         }
@@ -484,6 +496,10 @@ impl Sandbox for DockerSandbox {
     fn set_env(&mut self, key: &str, value: &str) {
         self.target.env.retain(|(known, _)| known != key);
         self.target.env.push((key.to_string(), value.to_string()));
+    }
+
+    fn set_args(&mut self, args: Vec<String>) {
+        self.target.args = args;
     }
 
     fn alive(&mut self) -> bool {

@@ -242,6 +242,19 @@ class PipelineHelperTests(unittest.TestCase):
         self.assertEqual(pipeline.is_drivable(dict(base, entry=None, source={"kind": "commandargs"}), "medium"),
                          "no-entry-point:path-traversal:commandargs")
 
+    def test_the_adapter_own_refusal_keeps_a_candidate_out_of_the_build(self):
+        refused = {"class": "path-traversal", "severity": "high", "entry": {"kind": "http", "method": "DELETE", "route": "/x/{id}"},
+                   "undrivable": "the tainted request input is typed `i64`, which cannot carry a path, a command, a query or a URL"}
+        self.assertEqual(pipeline.is_drivable(refused, "medium"),
+                         "undrivable:path-traversal:the tainted request input is typed `…`, which cannot carry a path, a command, a query or a URL")
+
+    def test_build_failures_are_named_by_the_compiler_error(self):
+        reason = ("the application could not be built: the project does not compile:\n"
+                  "error: failed to run custom build command for `openssl-sys v0.9.104`\n  Caused by: …")
+        self.assertEqual(pipeline.build_error(reason), "error: failed to run custom build command for `…`")
+        self.assertEqual(pipeline.build_error("the project does not compile:\n   Compiling x v1.0.0"), "no compiler error in the output")
+        self.assertIsNone(pipeline.build_error("the program did not listen within 90 s"))
+
     def test_reasons_count_together_across_repositories(self):
         one = pipeline.reason_tag("the project does not compile:\nerror[E0432]: unresolved import `foo::bar`\n --> src/a.rs:3:5")
         two = pipeline.reason_tag("the project does not compile:\nerror: could not find `x`")

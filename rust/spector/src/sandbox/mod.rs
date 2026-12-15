@@ -93,6 +93,8 @@ pub struct Target {
     pub launch: Launch,
     /// Environment for the program, from the repository's example env file.
     pub env: Vec<(String, String)>,
+    /// Arguments the program is started with.
+    pub args: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +130,10 @@ pub trait Sandbox {
 
     /// Adds or replaces an environment variable for the next start.
     fn set_env(&mut self, key: &str, value: &str);
+
+    /// Sets the arguments the program is started with from the next start on (a serving
+    /// subcommand). None by default.
+    fn set_args(&mut self, args: Vec<String>);
 
     /// Whether the started program is still running.
     fn alive(&mut self) -> bool;
@@ -171,6 +177,44 @@ pub trait Sandbox {
     fn logs(&mut self) -> String;
 
     fn teardown(&mut self);
+}
+
+/// Why a build failed, from everything cargo printed: the compiler's own error blocks, which
+/// are rarely at the end (cargo keeps printing the crates that were still compiling), or the
+/// fact that the build was killed. The end of the output is the fallback.
+pub fn build_failure(output: &str, exit_code: Option<i32>) -> String {
+    let lines: Vec<&str> = output.lines().collect();
+    let mut blocks: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < lines.len() && blocks.len() < 4 {
+        let line = lines[index];
+        let starts = line.starts_with("error") && !line.starts_with("error: could not compile") && !line.starts_with("error: aborting");
+        if !starts {
+            index += 1;
+            continue;
+        }
+        let mut block = vec![line];
+        index += 1;
+        while index < lines.len() && block.len() < 10 && !lines[index].trim().is_empty() && !lines[index].starts_with("error") {
+            block.push(lines[index]);
+            index += 1;
+        }
+        blocks.push(block.join("\n"));
+    }
+    let killed = exit_code == Some(137) || output.contains("signal: 9") || output.contains("SIGKILL");
+    let mut text = String::new();
+    if killed {
+        text.push_str("the build was killed, most likely at its memory limit\n");
+    }
+    if blocks.is_empty() {
+        if !killed {
+            text.push_str(&format!("cargo ended with status {} and no compiler error\n", exit_code.map_or("unknown".to_string(), |code| code.to_string())));
+        }
+        text.push_str(&crate::util::tail(output, 25));
+    } else {
+        text.push_str(&blocks.join("\n"));
+    }
+    text
 }
 
 /// Ports with a listening TCP socket, from `/proc/net/tcp` and `/proc/net/tcp6`. Docker's
@@ -233,6 +277,18 @@ mod tests {
             assert_eq!(env_memory("RUSTSPECTOR_TEST_MEMORY"), None, "{bad}");
         }
         std::env::remove_var("RUSTSPECTOR_TEST_MEMORY");
+    }
+
+    #[test]
+    fn a_build_failure_names_the_compiler_error_not_the_last_crate() {
+        let output = "   Compiling a v1.0.0\nerror[E0432]: unresolved import `sqlx::query`\n --> src/db.rs:3:5\n  |\n3 | use sqlx::query;\n\n   Compiling b v1.0.0\n   Compiling c v1.0.0\nerror: could not compile `app` (bin \"app\") due to 1 previous error\n";
+        let said = build_failure(output, Some(101));
+        assert!(said.starts_with("error[E0432]: unresolved import `sqlx::query`"), "{said}");
+        assert!(said.contains("src/db.rs:3:5") && !said.contains("Compiling c"), "{said}");
+        let killed = build_failure("   Compiling big v1.0.0\n", Some(137));
+        assert!(killed.starts_with("the build was killed"), "{killed}");
+        let silent = build_failure("   Compiling x v1.0.0\n", Some(101));
+        assert!(silent.contains("status 101") && silent.contains("Compiling x"), "{silent}");
     }
 
     #[test]
