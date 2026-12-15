@@ -43,8 +43,8 @@ install:
       tar -xJf "${RUSTSPECTOR_TMP}/${RUSTSPECTOR_ARCHIVE}" -C "$RUSTSPECTOR_TMP"
       mkdir -p "$HOME/.rustspector/bin"
       install -m 0755 "${RUSTSPECTOR_TMP}/rustspector-${RUSTSPECTOR_TARGET}/rustspector" "$HOME/.rustspector/bin/rustspector"
-      # The pinned CodeQL bundle, from GitHub's own release, checked against the sha256
-      # compiled into the binary.
+      # The pinned CodeQL bundle, downloaded from the GitHub release and checked against the
+      # sha256 compiled into the binary.
       "$HOME/.rustspector/bin/rustspector" install-codeql
 
 test:
