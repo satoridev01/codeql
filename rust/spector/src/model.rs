@@ -1,0 +1,404 @@
+//! The data that crosses the adapter's boundaries.
+//!
+//! `Candidate` is the spector candidate contract (one static source-to-sink flow with enough
+//! structure to plan an exploit). `Finding` is a candidate plus what verification and fixing
+//! established, and `Report` is what a run hands to Satori.
+
+use serde::{Deserialize, Serialize};
+
+pub const TOOL_NAME: &str = "rustspector";
+pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const ADAPTER_NAME: &str = "codeql-rust";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl Severity {
+    /// CodeQL's `security-severity` is a CVSS-style score.
+    pub fn from_score(score: f64) -> Severity {
+        if score >= 9.0 {
+            Severity::Critical
+        } else if score >= 7.0 {
+            Severity::High
+        } else if score >= 4.0 {
+            Severity::Medium
+        } else {
+            Severity::Low
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Severity::Low => "low",
+            Severity::Medium => "medium",
+            Severity::High => "high",
+            Severity::Critical => "critical",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Severity> {
+        match text.to_ascii_lowercase().as_str() {
+            "low" => Some(Severity::Low),
+            "medium" => Some(Severity::Medium),
+            "high" => Some(Severity::High),
+            "critical" => Some(Severity::Critical),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Analyzer {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub rule: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Source {
+    /// http, cli, stdin, file, env, socket, library.
+    pub kind: String,
+    pub expr: String,
+    /// The resolved input name when the expression is coarse (a whole query or body object).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub file: String,
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Sink {
+    pub file: String,
+    pub api: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arg: Option<String>,
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Entry {
+    /// http, cli, stdin, file, socket, library, unknown.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+}
+
+impl Entry {
+    pub fn unknown() -> Entry {
+        Entry { kind: "unknown".to_string(), ..Entry::default() }
+    }
+
+    /// `GET /files`, the form a person reads.
+    pub fn label(&self) -> Option<String> {
+        match (&self.method, &self.route) {
+            (Some(method), Some(route)) => Some(format!("{method} {route}")),
+            (None, Some(route)) => Some(route.clone()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceStep {
+    pub file: String,
+    pub line: usize,
+    #[serde(default)]
+    pub col: usize,
+    pub step: String,
+}
+
+/// Where a request carries the attacker's value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InputLocation {
+    Query,
+    Path,
+    Json,
+    Form,
+    Body,
+    Header,
+}
+
+/// A value another input of the same request needs so the handler accepts it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sibling {
+    pub location: InputLocation,
+    pub name: String,
+    /// The Rust type as written, used to pick a value the extractor will deserialize.
+    pub ty: String,
+}
+
+/// How the tainted value is delivered. This is the adapter's own planning data; it travels
+/// with the candidate so `verify` does not need to parse the project again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputPlan {
+    pub location: InputLocation,
+    /// Field, parameter or header names worth trying, most likely first.
+    pub names: Vec<String>,
+    /// For a path input taken by position (`Path<(String, u32)>`), the placeholder index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub siblings: Vec<Sibling>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Candidate {
+    pub class: String,
+    pub cwe: String,
+    pub severity: Severity,
+    /// `proven-flow` when the analyzer resolved every step, `heuristic` otherwise.
+    pub confidence: String,
+    pub analyzer: Analyzer,
+    /// The sink's file, relative to the repository root.
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+    pub source: Source,
+    pub sink: Sink,
+    pub entry: Entry,
+    pub auth: String,
+    #[serde(default)]
+    pub trace: Vec<TraceStep>,
+    pub fingerprint: String,
+    pub title: String,
+    pub description: String,
+    pub remediation: String,
+    /// Other routes that reach the same handler.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entry_alternatives: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<InputPlan>,
+    /// Why this candidate cannot be driven from outside, when it cannot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undrivable: Option<String>,
+    /// The analyzer's own score, when it gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_severity: Option<f64>,
+}
+
+/// The file `scan` writes and `verify` reads.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CandidateFile {
+    pub tool: Tool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<Git>,
+    /// False when the analyzer did not extract every file, so flows may be missing.
+    pub complete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    pub candidates: Vec<Candidate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Tool {
+    pub name: String,
+    pub version: String,
+    pub adapter: String,
+}
+
+impl Tool {
+    pub fn current() -> Tool {
+        Tool {
+            name: TOOL_NAME.to_string(),
+            version: TOOL_VERSION.to_string(),
+            adapter: ADAPTER_NAME.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Git {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub dirty: bool,
+}
+
+/// One request sent as a control, and what it showed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Control {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub observed: String,
+    pub passed: bool,
+}
+
+/// The exact reproduction of a verified exploit.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Poc {
+    /// A copyable command with the host parameterized as `TARGET_HOST`.
+    pub command: String,
+    pub method: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// The response excerpt that carries the proof, or the transcript of the request whose
+    /// effect was observed elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<String>,
+    pub evidence: String,
+    /// `oracle-proof`: the response itself shows the oracle. `sink-bound-transcript`: the
+    /// oracle was a state change or a callback, and this request executed the planned sink.
+    pub output_safety: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controls: Vec<Control>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Exploitation {
+    /// verified, not-reproduced, skipped.
+    pub outcome: String,
+    /// Why it was skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// How it was verified, in one sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub how: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tried: Option<usize>,
+    /// The signal that proved it: canary-file-read, canary-file-written, command-effect,
+    /// computed-query-value, query-differential, marker-hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oracle: Option<String>,
+    /// unique_per_run, distinctive_system, state_differential. Never `generic`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oracle_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poc: Option<Poc>,
+}
+
+impl Exploitation {
+    pub fn skipped(reason: impl Into<String>) -> Exploitation {
+        Exploitation {
+            outcome: "skipped".to_string(),
+            reason: Some(reason.into()),
+            how: None,
+            tried: None,
+            oracle: None,
+            oracle_kind: None,
+            strategy: None,
+            runtime: None,
+            poc: None,
+        }
+    }
+
+    pub fn not_reproduced(tried: usize) -> Exploitation {
+        Exploitation { outcome: "not-reproduced".to_string(), tried: Some(tried), ..Exploitation::skipped("") }
+            .without_reason()
+    }
+
+    fn without_reason(mut self) -> Exploitation {
+        self.reason = None;
+        self
+    }
+
+    pub fn is_verified(&self) -> bool {
+        self.outcome == "verified"
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Rejected {
+    pub strategy: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Fix {
+    /// proven, unproven, unsupported.
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// llm, replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// sha256 of the file the diff applies to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_fingerprint: Option<String>,
+    /// Unified diff, relative to the repository root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub benign_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proof_controls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<Rejected>,
+}
+
+impl Fix {
+    pub fn unsupported(reason: impl Into<String>) -> Fix {
+        Fix { outcome: "unsupported".to_string(), reason: Some(reason.into()), ..Fix::default() }
+    }
+
+    pub fn unproven(reason: impl Into<String>, attempts: usize, rejected: Vec<Rejected>) -> Fix {
+        Fix {
+            outcome: "unproven".to_string(),
+            reason: Some(reason.into()),
+            attempts: Some(attempts),
+            rejected,
+            ..Fix::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Finding {
+    #[serde(flatten)]
+    pub candidate: Candidate,
+    /// Sink `file:line`.
+    pub resource: String,
+    /// The annotated code excerpt, Markdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affected: Option<String>,
+    /// CVSS 4.0, for verified findings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cvss_vector: Option<String>,
+    pub exploitation: Exploitation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<Fix>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Report {
+    pub tool: Tool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<Git>,
+    pub complete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    pub findings: Vec<Finding>,
+}

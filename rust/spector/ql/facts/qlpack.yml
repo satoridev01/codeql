@@ -1,0 +1,9 @@
+name: satori/rust-spector-facts
+version: 0.1.0
+groups:
+  - rust
+  - queries
+extractor: rust
+dependencies:
+  codeql/rust-all: "*"
+warnOnImplicitThis: true

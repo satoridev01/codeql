@@ -1,0 +1,220 @@
+//! Sink binding for a compiled language: before the target is built, a marker statement is
+//! placed in front of the statement that holds each planned sink. When that statement runs,
+//! the marker appends the sink's identifier to the file named by `SPECTOR_SINK_LOG`. The
+//! verifier clears that file before a request and reads it after, which ties an observed
+//! effect to the analyzed flow instead of to some other code path.
+//!
+//! The marker goes on the same line as the statement it precedes, so no line number in the
+//! file changes, and it uses only absolute `::std` paths, so it compiles in any module.
+
+use proc_macro2::LineColumn;
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
+
+pub const SINK_LOG_ENV: &str = "SPECTOR_SINK_LOG";
+
+/// A planned sink: 1-based line and 1-based UTF-16 column, as the analyzer reports them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SinkSite {
+    pub line: usize,
+    pub col: usize,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Instrumented {
+    pub text: String,
+    /// Identifiers whose marker was placed.
+    pub placed: Vec<String>,
+    /// Identifiers that could not be placed, with the reason.
+    pub failed: Vec<(String, String)>,
+}
+
+/// The statement that records one execution of sink `id`.
+pub fn marker(id: &str) -> String {
+    let id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect();
+    format!(
+        "{{ use ::std::io::Write as _; if let ::std::option::Option::Some(__spector_log) = ::std::env::var_os(\"{SINK_LOG_ENV}\") {{ if let ::std::result::Result::Ok(mut __spector_file) = ::std::fs::OpenOptions::new().create(true).append(true).open(__spector_log) {{ let _ = ::std::writeln!(__spector_file, \"{id}\"); }} }} }}; "
+    )
+}
+
+/// Places a marker for every site. A site that cannot be placed is listed in `failed` and
+/// the others are still instrumented.
+pub fn instrument(source: &str, sites: &[SinkSite]) -> Instrumented {
+    let mut result = Instrumented { text: source.to_string(), ..Instrumented::default() };
+    let file = match syn::parse_file(source) {
+        Ok(file) => file,
+        Err(error) => {
+            result.failed =
+                sites.iter().map(|site| (site.id.clone(), format!("the file does not parse: {error}"))).collect();
+            return result;
+        }
+    };
+    let lines: Vec<&str> = source.split('\n').collect();
+    let positions: Vec<Option<(usize, usize)>> = sites
+        .iter()
+        .map(|site| {
+            let line = lines.get(site.line.checked_sub(1)?)?;
+            Some((site.line, char_column(line, site.col)))
+        })
+        .collect();
+    let mut finder = Finder { positions: &positions, found: vec![Found::None; sites.len()] };
+    finder.visit_file(&file);
+
+    // (line, char column, markers) of every insertion point.
+    let mut insertions: Vec<(usize, usize, String)> = Vec::new();
+    for (site, found) in sites.iter().zip(&finder.found) {
+        match found {
+            Found::Statement(start) => {
+                match insertions.iter_mut().find(|(line, column, _)| (*line, *column) == (start.line, start.column)) {
+                    Some((_, _, markers)) => markers.push_str(&marker(&site.id)),
+                    None => insertions.push((start.line, start.column, marker(&site.id))),
+                }
+                result.placed.push(site.id.clone());
+            }
+            Found::ConstantItem => result
+                .failed
+                .push((site.id.clone(), "the sink is in a constant or static initializer".to_string())),
+            Found::None => result
+                .failed
+                .push((site.id.clone(), "no statement in a function body contains the sink position".to_string())),
+        }
+    }
+    // Later positions first, so earlier offsets stay valid.
+    insertions.sort_by_key(|insertion| std::cmp::Reverse((insertion.0, insertion.1)));
+    let mut edited: Vec<String> = lines.iter().map(|line| (*line).to_string()).collect();
+    for (line, column, markers) in insertions {
+        if let Some(text) = edited.get_mut(line - 1) {
+            let offset = text.char_indices().nth(column).map(|(offset, _)| offset).unwrap_or(text.len());
+            text.insert_str(offset, &markers);
+        }
+    }
+    result.text = edited.join("\n");
+    result
+}
+
+/// Converts a 1-based UTF-16 column to a 0-based character column.
+fn char_column(line: &str, col: usize) -> usize {
+    let mut units = 1;
+    for (index, character) in line.chars().enumerate() {
+        if units >= col {
+            return index;
+        }
+        units += character.len_utf16();
+    }
+    line.chars().count()
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Found {
+    None,
+    Statement(LineColumn),
+    ConstantItem,
+}
+
+struct Finder<'a> {
+    positions: &'a [Option<(usize, usize)>],
+    found: Vec<Found>,
+}
+
+fn contains(span: proc_macro2::Span, position: (usize, usize)) -> bool {
+    let (start, end) = (span.start(), span.end());
+    (start.line, start.column) <= position && position < (end.line, end.column)
+}
+
+impl<'ast> Visit<'ast> for Finder<'_> {
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        for statement in &block.stmts {
+            let span = statement.span();
+            let constant = matches!(statement, syn::Stmt::Item(syn::Item::Const(_) | syn::Item::Static(_)));
+            for (index, position) in self.positions.iter().enumerate() {
+                if position.is_some_and(|position| contains(span, position)) {
+                    // Nested blocks are visited after this loop, so the innermost wins.
+                    self.found[index] = if constant { Found::ConstantItem } else { Found::Statement(span.start()) };
+                }
+            }
+        }
+        visit::visit_block(self, block);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn site(line: usize, col: usize, id: &str) -> SinkSite {
+        SinkSite { line, col, id: id.to_string() }
+    }
+
+    const SOURCE: &str = "use std::fs;\n\nfn read(name: String) -> String {\n    let path = format!(\"public/{name}\");\n    let text = fs::read_to_string(path).unwrap_or_default();\n    text\n}\n\nfn tail(name: String) -> std::io::Result<String> {\n    if name.is_empty() {\n        return Ok(String::new());\n    }\n    fs::read_to_string(name)\n}\n";
+
+    #[test]
+    fn places_the_marker_before_the_statement_and_keeps_line_numbers() {
+        let result = instrument(SOURCE, &[site(5, 35, "sink-a")]);
+        assert_eq!(result.placed, vec!["sink-a"]);
+        assert!(result.failed.is_empty());
+        assert_eq!(result.text.lines().count(), SOURCE.lines().count());
+        let line = result.text.lines().nth(4).unwrap();
+        assert!(line.starts_with("    { use ::std::io::Write as _;"), "{line}");
+        assert!(line.ends_with("let text = fs::read_to_string(path).unwrap_or_default();"), "{line}");
+        assert!(line.contains("\"sink-a\""));
+        syn::parse_file(&result.text).expect("the instrumented file still parses");
+    }
+
+    #[test]
+    fn handles_a_tail_expression_and_two_sinks() {
+        let result = instrument(SOURCE, &[site(13, 24, "tail"), site(5, 35, "first")]);
+        assert_eq!(result.placed.len(), 2);
+        let tail_line = result.text.lines().nth(12).unwrap();
+        assert!(tail_line.trim_end().ends_with("fs::read_to_string(name)"), "{tail_line}");
+        assert!(tail_line.contains("\"tail\""));
+        assert!(result.text.lines().nth(4).unwrap().contains("\"first\""));
+        syn::parse_file(&result.text).expect("parses");
+    }
+
+    #[test]
+    fn picks_the_innermost_statement() {
+        let source = "fn f(flag: bool, p: String) -> Vec<u8> {\n    let data = if flag {\n        std::fs::read(p).unwrap()\n    } else {\n        Vec::new()\n    };\n    data\n}\n";
+        let result = instrument(source, &[site(3, 23, "inner")]);
+        assert_eq!(result.placed, vec!["inner"]);
+        assert!(result.text.lines().nth(2).unwrap().contains("\"inner\""));
+        assert!(!result.text.lines().nth(1).unwrap().contains("spector"));
+        syn::parse_file(&result.text).expect("parses");
+    }
+
+    #[test]
+    fn two_sinks_in_one_statement_share_the_insertion_point() {
+        let source = "fn f(a: String, b: String) {\n    std::fs::copy(a, b).ok();\n}\n";
+        let result = instrument(source, &[site(2, 19, "from"), site(2, 22, "to")]);
+        assert_eq!(result.placed.len(), 2);
+        let line = result.text.lines().nth(1).unwrap();
+        assert!(line.contains("\"from\"") && line.contains("\"to\""));
+        syn::parse_file(&result.text).expect("parses");
+    }
+
+    #[test]
+    fn reports_what_it_cannot_place() {
+        let outside = instrument(SOURCE, &[site(1, 5, "import")]);
+        assert_eq!(outside.failed.len(), 1);
+        assert_eq!(outside.text, SOURCE);
+        let broken = instrument("fn broken( {", &[site(1, 1, "x")]);
+        assert!(broken.failed[0].1.contains("does not parse"));
+        let constant = instrument("fn f() {\n    const P: usize = std::mem::size_of::<u8>();\n}\n", &[site(2, 30, "c")]);
+        assert!(constant.failed[0].1.contains("constant"));
+    }
+
+    #[test]
+    fn marker_identifiers_cannot_break_out_of_the_literal() {
+        let text = marker("a\"); std::process::exit(1); (\"");
+        assert!(!text.contains("exit(1); (\""));
+        assert!(text.contains("\"astdprocessexit1\""));
+    }
+
+    #[test]
+    fn counts_columns_in_utf16_units() {
+        let source = "fn f(p: String) {\n    let é = 1; std::fs::read(p).ok();\n}\n";
+        let result = instrument(source, &[site(2, 30, "wide")]);
+        let line = result.text.lines().nth(1).unwrap();
+        assert!(line.starts_with("    let é = 1; { use"), "{line}");
+    }
+}

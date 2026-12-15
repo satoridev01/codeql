@@ -1,0 +1,34 @@
+# Satori self-test of RustSpector (rust/spector): unit tests, then both fixture applications
+# through the whole build, exploit and verify pipeline in the local runtime.
+#
+# CodeQL itself is not run here: the fixtures' real CodeQL results are checked in
+# (rust/spector/tests/fixtures/sarif), so this job needs no engine and no Docker daemon.
+settings:
+  name: RustSpector
+  description: "Builds, exploits and fixes what CodeQL reports in Rust code."
+  image: rust:1-bookworm
+  cpu: 8192
+  memory: 16384
+  timeout: 3600
+
+install:
+  assertReturnCode: 0
+  run:
+    - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl jq build-essential pkg-config
+
+unit:
+  assertReturnCode: 0
+  run:
+    - cargo test --locked --manifest-path rust/spector/Cargo.toml
+
+fixtures:
+  setShell: true
+  assertReturnCode: 0
+  assertStdoutContains: "all checks passed"
+  run:
+    - |
+      set -eu
+      # A Satori job is a throwaway container, so the fixtures may run right here.
+      export SPECTOR_DISPOSABLE=1
+      cargo build --locked --manifest-path rust/spector/Cargo.toml
+      E2E_RUNTIME=local rust/spector/scripts/e2e.sh

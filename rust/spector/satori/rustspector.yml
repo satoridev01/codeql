@@ -1,0 +1,70 @@
+# Draft of satori://code/rust/rustspector.yml. Copy it to the playbooks repository once the
+# first release exists and fill in the two checksums from that release.
+#
+# CodeQL's terms: the engine may analyze only repositories released under an OSI-approved
+# license. RustSpector refuses any other repository unless RUSTSPECTOR_CODEQL_LICENSED=1
+# states that a GitHub Advanced Security license covers it. Do not set that here.
+settings:
+  image: rust:1-bookworm
+  name: RustSpector
+  description: "Security analyzer for Rust on top of CodeQL. It builds the program and proves each reported flow with a real exploit, then proves a fix."
+  cpu: 16384
+  memory: 32768
+  timeout: 3600
+
+install:
+  setShell: true
+  setShellQuoteInputs: true
+  run:
+    - command -v curl >/dev/null 2>&1 && command -v zstd >/dev/null 2>&1 && command -v cc >/dev/null 2>&1 || { export DEBIAN_FRONTEND=noninteractive DEBCONF_NOWARNINGS=yes; apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl xz-utils zstd patch build-essential pkg-config libssl-dev libsqlite3-dev libpq-dev; }
+    - |
+      set -eu
+      RUSTSPECTOR_VERSION=0.1.0
+      case "$(uname -m)" in
+        x86_64|amd64)
+          RUSTSPECTOR_TARGET=x86_64-unknown-linux-gnu
+          RUSTSPECTOR_SHA256=REPLACE_WITH_THE_RELEASE_SHA256_FOR_X86_64
+          ;;
+        aarch64|arm64)
+          RUSTSPECTOR_TARGET=aarch64-unknown-linux-gnu
+          RUSTSPECTOR_SHA256=REPLACE_WITH_THE_RELEASE_SHA256_FOR_AARCH64
+          ;;
+        *)
+          echo "unsupported RustSpector architecture: $(uname -m)" >&2
+          exit 2
+          ;;
+      esac
+      RUSTSPECTOR_ARCHIVE="rustspector-${RUSTSPECTOR_TARGET}.tar.xz"
+      RUSTSPECTOR_TMP="$(mktemp -d)"
+      curl --proto '=https' --tlsv1.2 -fsSL \
+        "https://github.com/satoridev01/codeql/releases/download/rustspector-v${RUSTSPECTOR_VERSION}/${RUSTSPECTOR_ARCHIVE}" \
+        -o "${RUSTSPECTOR_TMP}/${RUSTSPECTOR_ARCHIVE}"
+      printf '%s  %s\n' "$RUSTSPECTOR_SHA256" "${RUSTSPECTOR_TMP}/${RUSTSPECTOR_ARCHIVE}" | sha256sum -c -
+      tar -xJf "${RUSTSPECTOR_TMP}/${RUSTSPECTOR_ARCHIVE}" -C "$RUSTSPECTOR_TMP"
+      mkdir -p "$HOME/.rustspector/bin"
+      install -m 0755 "${RUSTSPECTOR_TMP}/rustspector-${RUSTSPECTOR_TARGET}/rustspector" "$HOME/.rustspector/bin/rustspector"
+      # The pinned CodeQL bundle, from GitHub's own release, checked against the sha256
+      # compiled into the binary.
+      "$HOME/.rustspector/bin/rustspector" install-codeql
+
+test:
+  setShell: true
+  assertReturnCode: 0
+  run:
+    - |
+      export PATH="$HOME/.rustspector/bin:$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
+      rustspector --version
+      # On Satori this runs in a throwaway container, so RustSpector may run the program right here
+      if [ "${SATORI_CONTAINER:-}" = "True" ]; then export SPECTOR_DISPOSABLE=1; fi
+      VERIFY_LOCAL=""
+      if ! docker info >/dev/null 2>&1; then
+        if [ -f /.dockerenv ] || [ "${SPECTOR_DISPOSABLE:-}" = "1" ]; then
+          export SPECTOR_DISPOSABLE=1
+          VERIFY_LOCAL="--local"
+        else
+          echo "RustSpector refuses to run untrusted repository code on the host; start Docker" >&2
+          exit 2
+        fi
+      fi
+      export SPECTOR_PROGRESS=1
+      rustspector scan . --verify=strict $VERIFY_LOCAL --fix --no-fix-llm --allow-incomplete --format json

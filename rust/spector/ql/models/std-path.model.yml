@@ -1,0 +1,13 @@
+# Flow steps the upstream standard-library models do not have yet.
+#
+# Each row closes a gap that made a real source-to-sink flow invisible. A row belongs here
+# only with a fixture under tests/fixtures/apps that is reported with the row and missed
+# without it.
+extensions:
+  - addsTo:
+      pack: codeql/rust-all
+      extensible: summaryModel
+    data:
+      # `base.join(&name)`: upstream models `join` for an owned argument only, so a borrowed
+      # `String` (the common spelling) lost its taint at the join.
+      - ["<std::path::Path>::join", "Argument[0].Reference", "ReturnValue", "taint", "manual"]

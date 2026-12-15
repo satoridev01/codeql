@@ -1,0 +1,351 @@
+//! Reads a Cargo project well enough to build and start it: which package a file belongs
+//! to, which binary to run, where the workspace root is, and a digest of the dependency set
+//! for caching the compiled dependencies.
+
+use std::path::{Path, PathBuf};
+
+use crate::util;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bin {
+    pub name: String,
+    /// The binary's main file, relative to the repository root.
+    pub path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Package {
+    pub name: String,
+    /// Directory of the manifest, relative to the repository root ("" for the root).
+    pub dir: String,
+    pub bins: Vec<Bin>,
+    pub default_run: Option<String>,
+    /// Names of the dependencies the manifest lists.
+    pub dependencies: Vec<String>,
+}
+
+/// How to build and start the program a finding lives in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launch {
+    pub package: String,
+    pub bin: String,
+    /// Where `cargo build` runs and the program starts, relative to the repository root.
+    pub package_dir: String,
+    /// The workspace root, relative to the repository root.
+    pub workspace_dir: String,
+    /// Digest of the lockfile (or of the manifests when there is none).
+    pub dependency_digest: String,
+    pub has_lockfile: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Workspace {
+    pub packages: Vec<Package>,
+}
+
+fn join(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+fn manifest(root: &Path, dir: &str) -> Option<toml::Value> {
+    let text = std::fs::read_to_string(root.join(dir).join("Cargo.toml")).ok()?;
+    text.parse::<toml::Value>().ok()
+}
+
+impl Workspace {
+    /// Finds every package under `root` (a few levels deep, build output and VCS excluded).
+    pub fn load(root: &Path) -> Workspace {
+        let mut dirs = Vec::new();
+        find_manifests(root, "", 0, &mut dirs);
+        dirs.sort();
+        let packages = dirs.iter().filter_map(|dir| read_package(root, dir)).collect();
+        Workspace { packages }
+    }
+
+    /// The package whose directory is the longest prefix of `file`.
+    pub fn package_of(&self, file: &str) -> Option<&Package> {
+        self.packages
+            .iter()
+            .filter(|package| package.dir.is_empty() || file.starts_with(&format!("{}/", package.dir)))
+            .max_by_key(|package| package.dir.len())
+    }
+
+    /// Chooses the binary that runs the code in `file`: the file's own package when it has
+    /// one, otherwise a package that depends on it, otherwise nothing (a library).
+    pub fn launch_for(&self, root: &Path, file: &str) -> Result<Launch, String> {
+        let owner = self
+            .package_of(file)
+            .ok_or_else(|| format!("no Cargo package contains `{file}`"))?;
+        let runner = if owner.bins.is_empty() {
+            let mut dependents: Vec<&Package> = self
+                .packages
+                .iter()
+                .filter(|package| !package.bins.is_empty() && package.dependencies.contains(&owner.name))
+                .collect();
+            dependents.sort_by_key(|package| package.dir.len());
+            *dependents.first().ok_or_else(|| {
+                format!(
+                    "`{}` is a library and no binary in the repository depends on it, so there is no program to start",
+                    owner.name
+                )
+            })?
+        } else {
+            owner
+        };
+        let bin = choose_bin(root, runner).ok_or_else(|| format!("`{}` declares no binary", runner.name))?;
+        let workspace_dir = workspace_dir_of(root, &runner.dir);
+        let lock = root.join(&workspace_dir).join("Cargo.lock");
+        let (dependency_digest, has_lockfile) = match std::fs::read(&lock) {
+            Ok(bytes) => (util::sha256_hex(&bytes), true),
+            Err(_) => {
+                let mut manifests = String::new();
+                for package in &self.packages {
+                    if let Ok(text) = std::fs::read_to_string(root.join(&package.dir).join("Cargo.toml")) {
+                        manifests.push_str(&text);
+                        manifests.push('\0');
+                    }
+                }
+                (util::sha256_hex(manifests.as_bytes()), false)
+            }
+        };
+        Ok(Launch {
+            package: runner.name.clone(),
+            bin: bin.name,
+            package_dir: runner.dir.clone(),
+            workspace_dir,
+            dependency_digest,
+            has_lockfile,
+        })
+    }
+}
+
+fn find_manifests(root: &Path, dir: &str, depth: usize, found: &mut Vec<String>) {
+    let absolute = root.join(dir);
+    if absolute.join("Cargo.toml").is_file() {
+        found.push(dir.to_string());
+    }
+    if depth >= 5 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&absolute) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+        if !is_dir || name.starts_with('.') || util::is_skipped_dir(&name) || name == "vendor" {
+            continue;
+        }
+        find_manifests(root, &join(dir, &name), depth + 1, found);
+    }
+}
+
+fn read_package(root: &Path, dir: &str) -> Option<Package> {
+    let manifest = manifest(root, dir)?;
+    let package = manifest.get("package")?;
+    let name = package.get("name")?.as_str()?.to_string();
+    let default_run = package.get("default-run").and_then(|value| value.as_str()).map(str::to_string);
+    let mut bins: Vec<Bin> = Vec::new();
+    for bin in manifest.get("bin").and_then(|value| value.as_array()).into_iter().flatten() {
+        let Some(bin_name) = bin.get("name").and_then(|value| value.as_str()) else { continue };
+        let path = bin
+            .get("path")
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("src/bin/{bin_name}.rs"));
+        bins.push(Bin { name: bin_name.to_string(), path: join(dir, &path) });
+    }
+    let autobins = package.get("autobins").and_then(|value| value.as_bool()).unwrap_or(true);
+    if autobins {
+        let base = root.join(dir);
+        if base.join("src/main.rs").is_file() && !bins.iter().any(|bin| bin.name == name) {
+            bins.push(Bin { name: name.clone(), path: join(dir, "src/main.rs") });
+        }
+        if let Ok(entries) = std::fs::read_dir(base.join("src/bin")) {
+            let mut extra = Vec::new();
+            for entry in entries.flatten() {
+                let file_name = entry.file_name().to_string_lossy().into_owned();
+                let path = entry.path();
+                if path.is_file() && file_name.ends_with(".rs") {
+                    let stem = file_name.trim_end_matches(".rs").to_string();
+                    extra.push(Bin { name: stem, path: join(dir, &format!("src/bin/{file_name}")) });
+                } else if path.join("main.rs").is_file() {
+                    extra.push(Bin { name: file_name.clone(), path: join(dir, &format!("src/bin/{file_name}/main.rs")) });
+                }
+            }
+            extra.sort_by(|a, b| a.name.cmp(&b.name));
+            for bin in extra {
+                if !bins.iter().any(|known| known.name == bin.name) {
+                    bins.push(bin);
+                }
+            }
+        }
+    }
+    let mut dependencies = Vec::new();
+    for table in ["dependencies", "build-dependencies"] {
+        if let Some(entries) = manifest.get(table).and_then(|value| value.as_table()) {
+            for (key, value) in entries {
+                // `alias = { package = "real-name" }`
+                let real = value.get("package").and_then(|package| package.as_str()).unwrap_or(key);
+                dependencies.push(real.to_string());
+            }
+        }
+    }
+    Some(Package { name, dir: dir.to_string(), bins, default_run, dependencies })
+}
+
+/// The binary to start: `default-run`, the only one, the one that looks like a server, or
+/// the one named after the package.
+fn choose_bin(root: &Path, package: &Package) -> Option<Bin> {
+    if let Some(wanted) = &package.default_run {
+        if let Some(bin) = package.bins.iter().find(|bin| &bin.name == wanted) {
+            return Some(bin.clone());
+        }
+    }
+    if package.bins.len() <= 1 {
+        return package.bins.first().cloned();
+    }
+    const SERVER_HINTS: &[&str] =
+        &["HttpServer", "axum::serve", "TcpListener", ".bind(", "rocket::build", "warp::serve", ".listen(", "Server::bind"];
+    let serving = package.bins.iter().find(|bin| {
+        std::fs::read_to_string(root.join(&bin.path))
+            .map(|text| SERVER_HINTS.iter().any(|hint| text.contains(hint)))
+            .unwrap_or(false)
+    });
+    serving
+        .or_else(|| package.bins.iter().find(|bin| bin.name == package.name))
+        .or(package.bins.first())
+        .cloned()
+}
+
+/// The highest ancestor of `package_dir` whose manifest declares a `[workspace]`, or the
+/// package's own directory.
+fn workspace_dir_of(root: &Path, package_dir: &str) -> String {
+    let mut best = package_dir.to_string();
+    let mut current = PathBuf::from(package_dir);
+    loop {
+        let dir = current.to_string_lossy().replace('\\', "/");
+        if manifest(root, &dir).is_some_and(|manifest| manifest.get("workspace").is_some()) {
+            best = dir;
+        }
+        if !current.pop() {
+            break;
+        }
+    }
+    best
+}
+
+/// Environment the program is started with, read from the repository's example env files.
+/// Values are taken as written; a secret-looking empty value gets a placeholder so the
+/// program starts.
+pub fn example_env(root: &Path, dir: &str) -> Vec<(String, String)> {
+    let mut variables: Vec<(String, String)> = Vec::new();
+    for name in [".env.example", ".env.sample", ".env.template", ".env.dist", "env.example"] {
+        let Ok(text) = std::fs::read_to_string(root.join(dir).join(name)) else { continue };
+        for line in text.lines() {
+            let line = line.trim().trim_start_matches("export ").trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else { continue };
+            let key = key.trim();
+            if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
+                continue;
+            }
+            if variables.iter().any(|(known, _)| known == key) {
+                continue;
+            }
+            let value = value.trim().trim_matches('"').trim_matches('\'');
+            let value = if value.is_empty() || value.contains("<") || value.to_ascii_lowercase().contains("changeme") {
+                "rustspector-placeholder".to_string()
+            } else {
+                value.to_string()
+            };
+            variables.push((key.to_string(), value));
+        }
+        break;
+    }
+    variables
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(root: &Path, path: &str, text: &str) {
+        let target = root.join(path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(target, text).unwrap();
+    }
+
+    #[test]
+    fn single_package_with_a_main() {
+        let root = util::temp_dir("rustspector-test").unwrap();
+        write(&root, "Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\naxum = \"0.8\"\n");
+        write(&root, "src/main.rs", "fn main() {}\n");
+        write(&root, "Cargo.lock", "# lock\n");
+        let workspace = Workspace::load(&root);
+        let launch = workspace.launch_for(&root, "src/handlers/files.rs").unwrap();
+        assert_eq!((launch.package.as_str(), launch.bin.as_str(), launch.package_dir.as_str()), ("app", "app", ""));
+        assert!(launch.has_lockfile);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn library_member_is_run_through_the_binary_that_depends_on_it() {
+        let root = util::temp_dir("rustspector-test").unwrap();
+        write(&root, "Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+        write(&root, "crates/core/Cargo.toml", "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\n");
+        write(&root, "crates/core/src/lib.rs", "pub fn f() {}\n");
+        write(
+            &root,
+            "crates/server/Cargo.toml",
+            "[package]\nname = \"server\"\nversion = \"0.1.0\"\ndefault-run = \"serve\"\n[dependencies]\ncore-lib = { path = \"../core\" }\n",
+        );
+        write(&root, "crates/server/src/bin/serve.rs", "fn main() {}\n");
+        write(&root, "crates/server/src/bin/admin.rs", "fn main() {}\n");
+        let workspace = Workspace::load(&root);
+        let launch = workspace.launch_for(&root, "crates/core/src/lib.rs").unwrap();
+        assert_eq!(launch.package, "server");
+        assert_eq!(launch.bin, "serve");
+        assert_eq!(launch.package_dir, "crates/server");
+        assert_eq!(launch.workspace_dir, "");
+        assert!(!launch.has_lockfile);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_lone_library_cannot_be_started() {
+        let root = util::temp_dir("rustspector-test").unwrap();
+        write(&root, "Cargo.toml", "[package]\nname = \"only-lib\"\nversion = \"0.1.0\"\n");
+        write(&root, "src/lib.rs", "pub fn f() {}\n");
+        let error = Workspace::load(&root).launch_for(&root, "src/lib.rs").unwrap_err();
+        assert!(error.contains("is a library"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn picks_the_serving_binary_among_several() {
+        let root = util::temp_dir("rustspector-test").unwrap();
+        write(&root, "Cargo.toml", "[package]\nname = \"tools\"\nversion = \"0.1.0\"\n");
+        write(&root, "src/bin/cli.rs", "fn main() { println!(\"cli\"); }\n");
+        write(&root, "src/bin/web.rs", "fn main() { let _ = std::net::TcpListener::bind(\"0.0.0.0:1\"); }\n");
+        let launch = Workspace::load(&root).launch_for(&root, "src/lib.rs").unwrap();
+        assert_eq!(launch.bin, "web");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reads_example_env_files() {
+        let root = util::temp_dir("rustspector-test").unwrap();
+        write(&root, ".env.example", "# comment\nDATABASE_URL=sqlite://data.db\nexport JWT_SECRET=\nAPI_KEY=<your key>\nbad key=1\n");
+        let variables = example_env(&root, "");
+        assert_eq!(variables[0], ("DATABASE_URL".to_string(), "sqlite://data.db".to_string()));
+        assert_eq!(variables[1].1, "rustspector-placeholder");
+        assert_eq!(variables[2].1, "rustspector-placeholder");
+        assert_eq!(variables.len(), 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

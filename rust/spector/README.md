@@ -1,0 +1,235 @@
+# RustSpector
+
+**Static findings in, proven and fixed vulnerabilities out, for Rust.**
+
+RustSpector takes what CodeQL reports in a Rust codebase and, for each reported flow:
+
+1. builds the program and starts it in a disposable sandbox;
+2. exploits it from the outside, with a per-run oracle and negative controls, and binds the
+   effect to the reported sink;
+3. asks a model for a fix;
+4. proves the fix: the exploit is blocked and the route still does its job.
+
+It is the Rust member of the family of [JSSpector](https://github.com/satoridev01/JSSpector)
+(JavaScript/TypeScript) and PySpector (Python), and follows the same adapter contract:
+`scan`, `verify` and `replay` are that contract's three subcommands, and the candidate,
+report and progress formats are its schemas.
+
+This directory is the whole tool. The rest of the repository is upstream
+[github/codeql](https://github.com/github/codeql), tracked on `main` and merged into the
+`satori` branch; see [Updating from upstream](#updating-from-upstream).
+
+## What a result looks like
+
+```text
+$ rustspector scan . --verify=strict --fix
+
+[HIGH] Path traversal in GET /files: `name` reaches `std::fs::read_to_string` (CWE-22)
+  src/main.rs:62  rss1-acd3cc43d7e07b10
+  exploitation: VERIFIED
+    a canary file planted outside the application's directory was returned in the response,
+    and the planned sink ran during that request
+    curl -sS -i --path-as-is --globoff -X GET 'http://TARGET_HOST/files?name=..%2F..%2F…'
+    control: a sibling path that was never planted did not return the canary [held]
+    control: a harmless name did not return the canary [held]
+  fix: proven (llm, 2 attempt(s))
+    --- a/src/main.rs
+    +++ b/src/main.rs
+    …
+```
+
+Every finding ends in one of three outcomes:
+
+| Outcome | Meaning |
+|---|---|
+| `verified` | A request produced an effect only its payload could cause, the reported sink ran during that request, and the negative controls did not show the effect. |
+| `not-reproduced` | Every planned payload was sent and none had an effect. |
+| `skipped` | Nothing can be concluded, and the report says why: no oracle for the class, the entry point was not recovered, the program did not build or start, or a budget ran out. |
+
+A status code, a crash or a model's opinion never verifies anything.
+
+## How it works
+
+```
+scan ─ CodeQL database ─ security queries + fact queries + model rows ─ SARIF
+     └ candidates: class, sink API, entry point, request input
+
+verify ─ instrumented copy ─ build (offline) ─ start ─ exploit ─ controls ─ fix ─ proof
+       └ report
+```
+
+**Scan.** `codeql database create --language=rust`, then one `database analyze` with the
+Rust `security-extended` suite, two fact queries of ours ([`ql/facts`](ql/facts)) and our
+model rows ([`ql/models`](ql/models)). The suite comes from the bundle's precompiled pack, or
+from this checkout's sources with `--ql-root`. The fact queries give the resolved function behind
+every sink (`std::fs::write`, `<rusqlite::Connection>::prepare`) and the threat model of every
+source. The model rows close detection gaps found on the fixtures. The database is deleted
+when the queries are done.
+
+**Entry points.** For a web handler, CodeQL's path starts at the route registration and then
+enters the handler parameter. [`src/routes.rs`](src/routes.rs) parses the project and
+recovers the method and path template (actix-web and rocket attributes, axum and actix call
+routes, `nest`/`scope`/`configure`/`mount` prefixes). The parameter's extractor type says
+which part of the request carries the value (`Query`, `Path`, `Json`, `Form`, body, header),
+and the flow's own steps say which field.
+
+**Build and start.** In the Docker runtime, dependencies are downloaded by `cargo fetch` in a
+container that has network access but runs none of the project's code. The project is then
+compiled with `--offline` in a container with no network, the shared download cache mounted
+read-only, so build scripts and procedural macros run offline. The program runs with no
+capabilities, a read-only root, as an unprivileged user, on an internal network that reaches
+only the marker service. No port is published: requests are sent by `curl` from inside the
+container's network namespace, so a server bound to `127.0.0.1` is driven like any other.
+Each candidate gets a fresh program started from a pristine copy of the tree.
+
+**Sink binding.** Rust is compiled, so the hook goes in before the build:
+[`src/instrument.rs`](src/instrument.rs) places a marker statement in front of the statement
+that holds each reported sink. It appends the finding's fingerprint to a file the verifier
+clears before each request and reads after it. An effect seen without the sink having run is
+reported as `skipped`.
+
+**Oracles.**
+
+| Class | CWE | What proves it | Negative controls |
+|---|---|---|---|
+| `path-traversal` (read) | 22 | A canary file planted outside the tree comes back in the response. Its content is minted per attempt; its path never contains it. | A sibling path that was never planted; a harmless name |
+| `path-traversal` (write) | 22, 73 | A file with a per-attempt name appears in a canary directory outside the tree | A harmless name writes nothing there |
+| `path-traversal` (delete) | 22 | A canary outside the tree disappears while its sibling survives | A harmless name |
+| `command-injection` | 78 | A file holds the product of two numbers minted for the attempt; the product is not in the request. Nine shell contexts and the program position are tried. | A harmless value runs nothing |
+| `sql-injection` | 89 | The response holds a string the database concatenated in an injected `UNION SELECT`; or an always-true condition returns rows that two always-false ones do not | A harmless value |
+| `ssrf` | 918 | The marker service records a token minted for the attempt | A value that is not a URL causes no request |
+
+**Fix.** The model is reached through the `claude` CLI: one turn, no tools, one file. A
+candidate change is accepted only when all of this holds: it compiles and the program starts;
+the verified request, replayed with fresh values, and every other spelling of its matrix have
+no effect; a legitimate request through the same route still gets its result (an in-root file
+is served, an ordinary name is written, an ordinary value gets the same answer, a
+public-looking URL is fetched); with the original source restored the exploit reproduces
+again; with the change applied again it is blocked again. A rejection, compiler errors
+included, goes back to the model for the next attempt. Changes that mention a name of the
+sandbox, delete the call, or touch more than 80 lines are refused before any sandbox time is
+spent.
+
+## Scope
+
+Driven end to end: path traversal (read, write, delete), command injection, SQL injection and
+SSRF, in axum and actix-web handlers.
+
+Reported with the reason they are not driven:
+
+- `xss`: needs a browser oracle.
+- `regex-injection`, `log-injection`, `deserialization`, `uncontrolled-allocation`,
+  `invalid-pointer-access`, `use-after-lifetime`: no oracle yet.
+- The configuration and cryptography queries (cleartext logging, storage and transmission,
+  plain HTTP, weak algorithms and hashes, disabled certificate checks, cookie attributes,
+  hard-coded cryptographic values, `ctor` initialization): static-only by nature.
+- Flows whose source is not a handler parameter (command line, environment, files, client
+  responses, raw sockets): no driver yet.
+
+Not built yet: service sidecars (a program that needs Postgres or Redis to boot will not
+start), authenticated routes, the online controller, and peer review. [`PLAN.txt`](PLAN.txt)
+has the order.
+
+Detection gaps of the analyzer are listed there too. Two are closed on this branch: model
+rows for `Path::join(&value)`, and a taint step in the QL library for a field read through an
+implicit `Deref` (`params.field` on an actix `web::Query<T>`). The library change applies only
+when the queries run from this checkout (`--ql-root`); a release without one uses the
+bundle's precompiled queries until compiled packs ship with it.
+
+## The CodeQL CLI and its license
+
+The queries and libraries in this repository are MIT-licensed. The engine that runs them, the
+CodeQL CLI, is GitHub's proprietary software. RustSpector does not redistribute it:
+`rustspector install-codeql` downloads the pinned bundle from GitHub's release and checks its
+sha256 against the value recorded in [`src/codeql.rs`](src/codeql.rs).
+
+GitHub's terms allow using the CLI to analyze a codebase only when that codebase is released
+under an OSI-approved license, and to generate databases in automated analysis only when it is
+hosted on GitHub.com. Other uses need a GitHub Advanced Security license, and the terms do not
+allow offering the CLI to others as a hosted service. RustSpector therefore looks for the
+repository's license before it runs the engine, and refuses when it finds no OSI-approved one
+unless `--codeql-licensed` (or `RUSTSPECTOR_CODEQL_LICENSED=1`) states that a license covers
+the codebase. Read the
+[terms](https://github.com/github/codeql-cli-binaries/blob/main/LICENSE.md) before running it
+on anything that is not open source.
+
+## Usage
+
+```sh
+cargo build --release --manifest-path rust/spector/Cargo.toml
+rustspector doctor                       # what this host can do
+rustspector install-codeql               # once
+
+rustspector scan PATH                                   # static only
+rustspector scan PATH --verify=strict --fix             # the whole pipeline
+rustspector scan PATH --verify=strict --format json     # what Satori's parser reads
+
+# The adapter contract, in two steps:
+rustspector scan   PATH --out candidates.json
+rustspector verify PATH --candidates candidates.json --out report.json --fix
+rustspector replay PATH --report report.json --fingerprint rss1-…
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--verify[=best-effort\|strict]` | off | Build, exploit and prove. `strict` fails (exit 2) when no sandbox runtime is available. |
+| `--runtime auto\|docker\|local`, `--local` | `auto` | `local` runs the program as a child process and is refused outside a disposable host. |
+| `--fix`, `--no-fix-llm`, `--fix-attempts`, `--fix-timeout`, `--fix-model` | off, –, 3, 1200 s, the CLI's own | The fix stage. `--no-fix-llm` only replays recorded fixes. |
+| `--stage-fixes DIR` | – | Write proven fixes as replayable examples (they hold repository code: keep the directory private). |
+| `--max-candidates N` | 5 | Candidates driven per repository; the rest are `skipped` for budget. |
+| `--verify-fingerprint FP`, `--verify-until-first` | – | Select findings; stop at the first verified one. |
+| `--format text\|json\|spector`, `-o FILE` | `text` | `json` is Satori's shape, `spector` the contract. |
+| `--min-severity`, `--fail-on` | `low`, – | Filter; exit 1 at or above a severity. |
+| `--allow-incomplete` | off | Verify even when CodeQL could not extract every file. |
+| `--threat-model M`, `--suite S`, `--no-models` | – | Passed to the analysis. |
+| `--ql-root DIR` (`RUSTSPECTOR_QL_ROOT`) | – | Compile and run the queries from this checkout instead of the bundle's precompiled pack. |
+
+Exit codes: 0; 1 a finding at or above `--fail-on`; 2 a refusal the caller must resolve (no
+runtime in strict mode, no license); 3 the analysis failed or was incomplete.
+
+Environment, as the adapter contract names it:
+
+| Variable | Meaning |
+|---|---|
+| `SPECTOR_PROGRESS=1` | Print progress events on standard error after `@@SPECTOR_PROGRESS@@` |
+| `SPECTOR_PROBE_BUDGET_S` | Seconds a candidate may probe after `app_ready` without a sink signal. The first signal extends it once, to two budgets. A candidate stopped by it is `skipped`. |
+| `SPECTOR_RUN_LABEL` | Extra label on every container, network and volume |
+| `SPECTOR_IMAGE_CACHE=1` | Keep the compiled dependencies for the next run of the same dependency set |
+| `SPECTOR_DISPOSABLE=1` | This host may run repository code directly (also implied by `/.dockerenv` and `SATORI_CONTAINER=True`) |
+| `SPECTOR_FIX_RECIPES` | Read-only store of recorded fixes |
+| `SPECTOR_FIX_REVIEW_FEEDBACK` | Reviewer feedback for a `retry_fix` run |
+| `SPECTOR_DEBUG=1` | One line per request on standard error |
+| `LLM_API_KEY`, `LLM_BASE_URL` | Endpoint for the fix model (any Anthropic-compatible one) |
+| `RUSTSPECTOR_CODEQL`, `RUSTSPECTOR_CACHE` | A CLI to use; where downloads and caches go |
+
+`rustspector clean` removes what a crashed run left in Docker; `clean --caches` also removes
+the dependency caches and the base image.
+
+## Tests
+
+```sh
+cargo test --manifest-path rust/spector/Cargo.toml      # unit tests, no CodeQL or Docker needed
+rust/spector/scripts/e2e.sh                             # the fixtures through a real runtime
+```
+
+[`tests/fixtures/apps`](tests/fixtures/apps) holds two deliberately vulnerable services, one
+route per class, plus a correct counterpart and a route that is reported statically but cannot
+be exploited (it must come back `not-reproduced`). [`tests/fixtures/sarif`](tests/fixtures/sarif)
+holds CodeQL's real output for them, so candidate building is tested against the analyzer's
+actual shapes without running it.
+
+## Updating from upstream
+
+`main` mirrors `github/codeql`. `satori` is cut from an upstream release tag and adds new
+paths plus one hunk in one upstream file (the taint step in
+`rust/ql/lib/codeql/rust/dataflow/internal/TaintTrackingImpl.qll`), so an upstream merge can
+conflict there at most:
+
+```sh
+rust/spector/scripts/sync-upstream.sh              # fast-forward main, list release tags
+rust/spector/scripts/sync-upstream.sh 2.28.0       # merge codeql-cli/v2.28.0 into satori
+```
+
+Merge at release tags and bump `CODEQL_VERSION` and the bundle checksums in
+[`src/codeql.rs`](src/codeql.rs) in the same commit: the query sources in the tree, the
+pinned CLI and the database schema then stay in step.

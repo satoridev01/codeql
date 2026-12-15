@@ -1,0 +1,641 @@
+//! The Docker runtime.
+//!
+//! Dependencies are downloaded in one container that has network access but runs none of
+//! the project's code (`cargo fetch`). The project is then compiled in a second container
+//! with no network at all, so build scripts and procedural macros run offline, with the
+//! shared download cache mounted read-only. The program finally runs with no capabilities,
+//! a read-only root, as an unprivileged user, on a network that reaches nothing but the
+//! marker service.
+
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use crate::driver::{self, RequestSpec, Response};
+use crate::instrument::SINK_LOG_ENV;
+use crate::marker;
+use crate::sandbox::{base_env, listening_ports, Options, Sandbox, StageError, Target};
+use crate::util::{self, Output};
+
+const DOCKERFILE: &str = r#"FROM rust:1-slim
+RUN apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      build-essential pkg-config cmake clang protobuf-compiler git curl ca-certificates \
+      libssl-dev libpq-dev libsqlite3-dev default-libmysqlclient-dev zlib1g-dev \
+ && rm -rf /var/lib/apt/lists/*
+COPY marker.rs /opt/spector/marker.rs
+RUN rustc -O --edition 2021 -o /usr/local/bin/spector-marker /opt/spector/marker.rs
+RUN groupadd -g 10001 spector && useradd -u 10001 -g 10001 -m -d /home/spector spector \
+ && mkdir -p /cargo-home /target /src /app /spector-bin \
+ && chown 10001:10001 /cargo-home /target /src /app /spector-bin
+ENV CARGO_HOME=/cargo-home
+"#;
+
+const MARKER_SOURCE: &str = include_str!("../marker.rs");
+const USER: &str = "10001:10001";
+const CARGO_VOLUME: &str = "rustspector-cargo-v1";
+const LABEL: &str = "ci.satori.rustspector";
+const APP_PORT: u16 = 8080;
+const MARKER_ALIAS: &str = "spector-marker";
+const PUBLIC_ALIAS: &str = "public.callback.spector.test";
+
+pub struct DockerSandbox {
+    id: String,
+    image: String,
+    target: Target,
+    options: Options,
+    port: Option<u16>,
+    networks_ready: bool,
+    source_loaded: bool,
+    fetched: bool,
+    has_public_network: bool,
+}
+
+/// Whether a Docker daemon answers.
+pub fn available() -> bool {
+    util::run(Command::new("docker").args(["info", "--format", "{{.ServerVersion}}"]), None, Duration::from_secs(20)).ok()
+}
+
+fn docker(args: &[&str], stdin: Option<&[u8]>, timeout: Duration) -> Output {
+    util::run(Command::new("docker").args(args), stdin, timeout)
+}
+
+fn docker_owned(args: &[String], stdin: Option<&[u8]>, timeout: Duration) -> Output {
+    util::run(Command::new("docker").args(args), stdin, timeout)
+}
+
+const QUICK: Duration = Duration::from_secs(60);
+
+impl DockerSandbox {
+    pub fn new(target: Target, options: Options) -> Result<DockerSandbox, StageError> {
+        let image = ensure_base_image()?;
+        Ok(DockerSandbox {
+            id: util::hex(&util::random_bytes(6)),
+            image,
+            target,
+            options,
+            port: None,
+            networks_ready: false,
+            source_loaded: false,
+            fetched: false,
+            has_public_network: false,
+        })
+    }
+
+    fn name(&self, kind: &str) -> String {
+        format!("rustspector-{kind}-{}", self.id)
+    }
+
+    fn target_volume(&self) -> String {
+        if self.options.cache {
+            format!("rustspector-target-{}", &self.target.launch.dependency_digest[..16])
+        } else {
+            self.name("target")
+        }
+    }
+
+    fn labels(&self) -> Vec<String> {
+        let mut labels = vec!["--label".to_string(), format!("{LABEL}.run={}", self.id)];
+        if let Some(label) = &self.options.run_label {
+            labels.push("--label".to_string());
+            labels.push(format!("ci.satori.spector.verify-run={label}"));
+        }
+        labels
+    }
+
+    fn package_dir(&self, root: &str) -> String {
+        if self.target.launch.package_dir.is_empty() {
+            root.to_string()
+        } else {
+            format!("{root}/{}", self.target.launch.package_dir)
+        }
+    }
+
+    fn ensure_networks(&mut self) -> Result<(), StageError> {
+        if self.networks_ready {
+            return Ok(());
+        }
+        let mut create = vec!["network".to_string(), "create".to_string(), "--internal".to_string()];
+        create.extend(self.labels());
+        create.push(self.name("net"));
+        let created = docker_owned(&create, None, QUICK);
+        if !created.ok() {
+            return Err(StageError::Infrastructure(format!("could not create the sandbox network: {}", created.combined())));
+        }
+        // A second internal network in public-looking address space: the destination of the
+        // legitimate request an SSRF fix must keep working.
+        for _ in 0..4 {
+            let subnet = format!(
+                "11.{}.{}.{}/29",
+                util::random_between(1, 250),
+                util::random_between(1, 250),
+                util::random_between(1, 30) * 8
+            );
+            let mut public = vec!["network".to_string(), "create".to_string(), "--internal".to_string()];
+            public.extend(["--subnet".to_string(), subnet]);
+            public.extend(self.labels());
+            public.push(self.name("pub"));
+            if docker_owned(&public, None, QUICK).ok() {
+                self.has_public_network = true;
+                break;
+            }
+        }
+        for volume in [self.name("src"), self.name("bin"), self.target_volume(), CARGO_VOLUME.to_string()] {
+            let mut args = vec!["volume".to_string(), "create".to_string()];
+            // The two caches outlive the run; they carry no run label.
+            if volume.ends_with(&self.id) {
+                args.extend(self.labels());
+            } else {
+                args.extend(["--label".to_string(), format!("{LABEL}.cache=1")]);
+            }
+            args.push(volume);
+            let created = docker_owned(&args, None, QUICK);
+            if !created.ok() {
+                return Err(StageError::Infrastructure(format!("could not create a sandbox volume: {}", created.combined())));
+            }
+        }
+        self.networks_ready = true;
+        self.start_marker()
+    }
+
+    fn start_marker(&mut self) -> Result<(), StageError> {
+        let mut args = vec!["run".to_string(), "-d".to_string(), "--name".to_string(), self.name("marker")];
+        args.extend(self.labels());
+        args.extend(
+            [
+                "--network", &self.name("net"), "--network-alias", MARKER_ALIAS, "--read-only", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges", "--pids-limit", "64", "--memory", "128m", "--cpus", "0.5",
+                "--user", USER, "--sysctl", "net.ipv4.ip_unprivileged_port_start=0", &self.image, "spector-marker",
+                "0.0.0.0:80",
+            ]
+            .iter()
+            .map(|arg| (*arg).to_string()),
+        );
+        let started = docker_owned(&args, None, QUICK);
+        if !started.ok() {
+            return Err(StageError::Infrastructure(format!("could not start the marker service: {}", started.combined())));
+        }
+        if self.has_public_network {
+            let connected = docker(
+                &["network", "connect", "--alias", PUBLIC_ALIAS, &self.name("pub"), &self.name("marker")],
+                None,
+                QUICK,
+            );
+            self.has_public_network = connected.ok();
+        }
+        Ok(())
+    }
+
+    /// Streams the source tree into the source volume as the sandbox user.
+    fn load_source(&mut self) -> Result<(), StageError> {
+        if self.source_loaded {
+            return Ok(());
+        }
+        let archive = util::run(
+            Command::new("tar").arg("-C").arg(&self.target.source).args(["-cf", "-", "."]),
+            None,
+            Duration::from_secs(300),
+        );
+        if !archive.ok() {
+            return Err(StageError::Infrastructure(format!("could not archive the source tree: {}", archive.err())));
+        }
+        let mut args = vec!["run".to_string(), "--rm".to_string(), "-i".to_string()];
+        args.extend(self.labels());
+        args.extend(
+            ["--network", "none", "--user", USER, "--cap-drop", "ALL", "-v", &format!("{}:/src", self.name("src")), &self.image, "tar", "-xf", "-", "-C", "/src"]
+                .iter()
+                .map(|arg| (*arg).to_string()),
+        );
+        let loaded = docker_owned(&args, Some(&archive.stdout), Duration::from_secs(600));
+        if !loaded.ok() {
+            return Err(StageError::Infrastructure(format!("could not copy the source into the sandbox: {}", loaded.combined())));
+        }
+        self.source_loaded = true;
+        Ok(())
+    }
+
+    /// Runs a cargo command in a build container.
+    fn cargo(&self, script: &str, network: bool, cargo_home_writable: bool, timeout: Duration) -> Output {
+        let mut args = vec!["run".to_string(), "--rm".to_string()];
+        args.extend(self.labels());
+        if !network {
+            args.extend(["--network".to_string(), "none".to_string()]);
+        }
+        let cargo_mount = if cargo_home_writable {
+            format!("{CARGO_VOLUME}:/cargo-home")
+        } else {
+            format!("{CARGO_VOLUME}:/cargo-home:ro")
+        };
+        args.extend(
+            [
+                "--user", USER, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "4096",
+                "--memory", &self.options.build_memory, "--cpus", &self.options.build_jobs.to_string(),
+                "--tmpfs", "/tmp:rw,exec,nosuid,size=2g,mode=1777",
+                "-e", "HOME=/tmp", "-e", "CARGO_TARGET_DIR=/target", "-e", "CARGO_TERM_COLOR=never",
+                "-e", &format!("CARGO_BUILD_JOBS={}", self.options.build_jobs),
+                "-v", &format!("{}:/src", self.name("src")),
+                "-v", &cargo_mount,
+                "-v", &format!("{}:/target", self.target_volume()),
+                "-v", &format!("{}:/spector-bin", self.name("bin")),
+                "-w", &self.package_dir("/src"),
+                &self.image, "sh", "-c",
+                // The image's own toolchain is used whatever the project pins: a pinned
+                // toolchain would have to be downloaded, and the build has no network.
+                &format!("export RUSTUP_TOOLCHAIN=\"$RUST_VERSION\"; {script}"),
+            ]
+            .iter()
+            .map(|arg| (*arg).to_string()),
+        );
+        docker_owned(&args, None, timeout)
+    }
+
+    fn exec(&self, args: &[&str], stdin: Option<&[u8]>, timeout: Duration) -> Output {
+        let app = self.name("app");
+        let mut full = vec!["exec"];
+        if stdin.is_some() {
+            full.push("-i");
+        }
+        full.push(&app);
+        full.extend_from_slice(args);
+        docker(&full, stdin, timeout)
+    }
+
+    fn running(&self) -> bool {
+        let state = docker(&["inspect", "-f", "{{.State.Running}}", &self.name("app")], None, QUICK);
+        state.ok() && state.out().trim() == "true"
+    }
+
+    fn remove_app(&self) {
+        let _ = docker(&["rm", "-f", "-v", &self.name("app")], None, QUICK);
+    }
+}
+
+/// Builds the base image once per content of its Dockerfile and helper.
+fn ensure_base_image() -> Result<String, StageError> {
+    let digest = util::sha256_hex(format!("{DOCKERFILE}\0{MARKER_SOURCE}").as_bytes());
+    let tag = format!("rustspector-base:{}", &digest[..12]);
+    if docker(&["image", "inspect", "--format", "{{.Id}}", &tag], None, QUICK).ok() {
+        return Ok(tag);
+    }
+    let context = util::temp_dir("rustspector-image")
+        .map_err(|error| StageError::Infrastructure(format!("could not create the image build directory: {error}")))?;
+    // The Dockerfile lives inside the context: `-f -` and paths outside it are unreliable
+    // under Docker Desktop.
+    let write = std::fs::write(context.join("Dockerfile"), DOCKERFILE)
+        .and_then(|()| std::fs::write(context.join("marker.rs"), MARKER_SOURCE));
+    if let Err(error) = write {
+        return Err(StageError::Infrastructure(format!("could not write the image build context: {error}")));
+    }
+    eprintln!("rustspector: building the sandbox base image {tag} (once)");
+    let dockerfile = context.join("Dockerfile");
+    let built = util::run(
+        Command::new("docker")
+            .args(["build", "-t", &tag, "--label", &format!("{LABEL}.base=1"), "-f"])
+            .arg(&dockerfile)
+            .arg(&context),
+        None,
+        Duration::from_secs(3600),
+    );
+    let _ = std::fs::remove_dir_all(&context);
+    if !built.ok() {
+        return Err(StageError::Infrastructure(format!(
+            "could not build the sandbox base image:\n{}",
+            util::tail(&built.combined(), 30)
+        )));
+    }
+    Ok(tag)
+}
+
+impl Sandbox for DockerSandbox {
+    fn runtime(&self) -> &'static str {
+        "docker"
+    }
+
+    fn build(&mut self, variant: &str) -> Result<(), StageError> {
+        self.ensure_networks()?;
+        self.load_source()?;
+        let started = Instant::now();
+        let budget = self.options.build_timeout;
+        let remaining = |started: Instant| budget.saturating_sub(started.elapsed()).max(Duration::from_secs(30));
+        if !self.fetched {
+            let locked = if self.target.launch.has_lockfile { " --locked" } else { "" };
+            let mut fetched = self.cargo(&format!("cargo fetch{locked}"), true, true, remaining(started));
+            if !fetched.ok() && !locked.is_empty() && !fetched.timed_out {
+                // A lockfile that is behind the manifest is common in repositories under
+                // development; let cargo update it in the sandbox copy.
+                fetched = self.cargo("cargo fetch", true, true, remaining(started));
+            }
+            if !fetched.ok() {
+                return Err(StageError::Build(format!(
+                    "the dependencies could not be downloaded:\n{}",
+                    util::tail(&fetched.combined(), 30)
+                )));
+            }
+            self.fetched = true;
+        }
+        let launch = &self.target.launch;
+        let script = format!(
+            "cargo build --offline -p {package} --bin {bin} && cp \"/target/debug/{bin}\" \"/spector-bin/{variant}\"",
+            package = util::shell_quote(&launch.package),
+            bin = util::shell_quote(&launch.bin),
+        );
+        let mut built = self.cargo(&script, false, false, remaining(started));
+        let text = built.combined();
+        if !built.ok() && !built.timed_out && (text.contains("Read-only file system") || text.contains("failed to open") && text.contains("/cargo-home")) {
+            // Some cargo versions need to write lock files in their home even when offline.
+            built = self.cargo(&script, false, true, remaining(started));
+        }
+        if built.ok() {
+            return Ok(());
+        }
+        if built.timed_out {
+            return Err(StageError::Build(format!(
+                "the build did not finish within {} s",
+                self.options.build_timeout.as_secs()
+            )));
+        }
+        Err(StageError::Build(format!("the project does not compile:\n{}", util::tail(&built.combined(), 60))))
+    }
+
+    fn update_source(&mut self, file: &str, content: &str) -> Result<(), StageError> {
+        self.ensure_networks()?;
+        self.load_source()?;
+        let mut args = vec!["run".to_string(), "--rm".to_string(), "-i".to_string()];
+        args.extend(self.labels());
+        args.extend(
+            ["--network", "none", "--user", USER, "--cap-drop", "ALL", "-v", &format!("{}:/src", self.name("src")), &self.image, "sh", "-c", "cat > \"$1\"", "sh", &format!("/src/{file}")]
+                .iter()
+                .map(|arg| (*arg).to_string()),
+        );
+        let written = docker_owned(&args, Some(content.as_bytes()), QUICK);
+        if written.ok() {
+            Ok(())
+        } else {
+            Err(StageError::Infrastructure(format!("could not update `{file}` in the sandbox: {}", written.combined())))
+        }
+    }
+
+    fn start(&mut self, variant: &str) -> Result<(), StageError> {
+        self.ensure_networks()?;
+        self.remove_app();
+        self.port = None;
+        let mut args = vec!["run".to_string(), "-d".to_string(), "--name".to_string(), self.name("app")];
+        args.extend(self.labels());
+        let tmpfs = |path: &str, size: &str, exec: bool| {
+            format!("{path}:rw,nosuid,{}size={size},uid=10001,gid=10001,mode=0755", if exec { "exec," } else { "" })
+        };
+        args.extend(
+            [
+                "--network", &self.name("net"), "--network-alias", "app", "--read-only",
+                "--tmpfs", "/tmp:rw,exec,nosuid,size=256m,mode=1777",
+                "--tmpfs", &tmpfs("/app", "768m", true),
+                "--tmpfs", &tmpfs("/spector-canary", "16m", true),
+                "--tmpfs", &tmpfs("/spector-out", "16m", false),
+                "--tmpfs", &tmpfs("/spector-sink", "8m", false),
+                "-v", &format!("{}:/src:ro", self.name("src")),
+                "-v", &format!("{}:/spector-bin:ro", self.name("bin")),
+                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                "--pids-limit", &self.options.pids.to_string(),
+                "--memory", &self.options.memory, "--memory-swap", &self.options.memory,
+                "--cpus", &self.options.cpus, "--user", USER, "--init", "--workdir", "/app",
+                "--log-driver", "json-file", "--log-opt", "max-size=5m", "--log-opt", "max-file=1",
+                "-e", "HOME=/tmp", "-e", &format!("{SINK_LOG_ENV}=/spector-sink/hits"),
+            ]
+            .iter()
+            .map(|arg| (*arg).to_string()),
+        );
+        let mut environment = base_env(APP_PORT, "0.0.0.0");
+        for (key, value) in &self.target.env {
+            if !environment.iter().any(|(known, _)| known == key) {
+                environment.push((key.clone(), value.clone()));
+            }
+        }
+        for (key, value) in environment {
+            args.push("-e".to_string());
+            args.push(format!("{key}={value}"));
+        }
+        args.push(self.image.clone());
+        args.extend(["sh".to_string(), "-c".to_string()]);
+        args.push(format!(
+            "cp -a /src/. /app/ && cd {} && exec /spector-bin/{variant}",
+            util::shell_quote(&self.package_dir("/app"))
+        ));
+        let started = docker_owned(&args, None, QUICK);
+        if !started.ok() {
+            return Err(StageError::Infrastructure(format!("could not start the application container: {}", started.combined())));
+        }
+        if self.has_public_network {
+            let _ = docker(&["network", "connect", &self.name("pub"), &self.name("app")], None, QUICK);
+        }
+
+        let deadline = Instant::now() + self.options.start_timeout;
+        let mut listening: Vec<u16>;
+        loop {
+            if !self.running() {
+                return Err(StageError::Start(format!(
+                    "the program exited before it listened:\n{}",
+                    util::tail(&self.logs(), 40)
+                )));
+            }
+            let table = self.exec(&["sh", "-c", "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null"], None, QUICK);
+            listening = listening_ports(&table.out());
+            // The port the program was asked to use first, then any other listener.
+            listening.sort_by_key(|port| *port != APP_PORT);
+            for port in &listening {
+                self.port = Some(*port);
+                if self.send(&RequestSpec::get("/")).answered() {
+                    return Ok(());
+                }
+            }
+            self.port = None;
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let seconds = self.options.start_timeout.as_secs();
+        Err(StageError::Start(if listening.is_empty() {
+            format!("the program did not listen within {seconds} s:\n{}", util::tail(&self.logs(), 40))
+        } else {
+            format!("the program listens on port(s) {listening:?} but did not answer HTTP within {seconds} s")
+        }))
+    }
+
+    fn set_env(&mut self, key: &str, value: &str) {
+        self.target.env.retain(|(known, _)| known != key);
+        self.target.env.push((key.to_string(), value.to_string()));
+    }
+
+    fn alive(&mut self) -> bool {
+        self.port.is_some() && self.running()
+    }
+
+    fn send(&mut self, spec: &RequestSpec) -> Response {
+        let Some(port) = self.port else {
+            return Response { error: Some("the program is not running".to_string()), ..Response::default() };
+        };
+        let mut args = vec!["curl".to_string()];
+        args.extend(driver::curl_args(spec, &format!("http://127.0.0.1:{port}")));
+        let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+        // The body, when there is one, is piped on standard input (`exec -i`).
+        let body = spec.body.as_ref().map(|body| body.as_bytes());
+        let output = self.exec(&borrowed, body, Duration::from_secs(30));
+        driver::parse_response(&output)
+    }
+
+    fn canary_dir(&self) -> String {
+        "/spector-canary".to_string()
+    }
+
+    fn out_dir(&self) -> String {
+        "/spector-out".to_string()
+    }
+
+    fn app_dir(&self) -> String {
+        self.package_dir("/app")
+    }
+
+    fn plant(&mut self, name: &str, content: &str, executable: bool) -> Result<String, String> {
+        let path = format!("/spector-canary/{name}");
+        let mode = if executable { "755" } else { "644" };
+        let script = "cat > \"$1\" && chmod \"$2\" \"$1\"";
+        let written = self.exec(&["sh", "-c", script, "sh", &path, mode], Some(content.as_bytes()), QUICK);
+        if written.ok() {
+            Ok(path)
+        } else {
+            Err(format!("could not plant `{path}`: {}", written.combined()))
+        }
+    }
+
+    fn plant_in_app(&mut self, relative: &str, content: &str) -> Result<(), String> {
+        let path = format!("{}/{relative}", self.app_dir());
+        let script = "mkdir -p \"$(dirname \"$1\")\" && cat > \"$1\"";
+        let written = self.exec(&["sh", "-c", script, "sh", &path], Some(content.as_bytes()), QUICK);
+        written.ok().then_some(()).ok_or_else(|| format!("could not write `{path}`: {}", written.combined()))
+    }
+
+    fn read_file(&mut self, path: &str) -> Option<String> {
+        let read = self.exec(&["head", "-c", "1048576", "--", path], None, QUICK);
+        read.ok().then(|| read.out())
+    }
+
+    fn list_out(&mut self) -> Vec<String> {
+        let listed = self.exec(&["ls", "-1A", "/spector-out"], None, QUICK);
+        listed.out().lines().map(str::to_string).filter(|name| !name.is_empty()).collect()
+    }
+
+    fn find_in_app(&mut self, needle: &str) -> Vec<String> {
+        let root = self.app_dir();
+        let pattern = format!("*{needle}*");
+        let found = self.exec(&["find", &root, "-maxdepth", "6", "-name", &pattern, "-type", "f"], None, QUICK);
+        found
+            .out()
+            .lines()
+            .filter_map(|line| line.strip_prefix(&format!("{root}/")))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn take_sink_hits(&mut self) -> Vec<String> {
+        let read = self.exec(
+            &["sh", "-c", "cat /spector-sink/hits 2>/dev/null; : > /spector-sink/hits"],
+            None,
+            QUICK,
+        );
+        read.out().lines().map(str::to_string).filter(|line| !line.is_empty()).collect()
+    }
+
+    fn marker_paths(&mut self) -> Vec<String> {
+        let logs = docker(&["logs", &self.name("marker")], None, QUICK);
+        marker::recorded_paths(&logs.out())
+    }
+
+    fn marker_base(&self, public: bool) -> Option<String> {
+        if public {
+            self.has_public_network.then(|| format!("http://{PUBLIC_ALIAS}"))
+        } else {
+            Some(format!("http://{MARKER_ALIAS}"))
+        }
+    }
+
+    fn logs(&mut self) -> String {
+        let logs = docker(&["logs", "--tail", "200", &self.name("app")], None, QUICK);
+        logs.combined()
+    }
+
+    fn teardown(&mut self) {
+        for container in [self.name("app"), self.name("marker")] {
+            // `-v` also removes anonymous volumes, which otherwise leak.
+            let _ = docker(&["rm", "-f", "-v", &container], None, QUICK);
+        }
+        for network in [self.name("net"), self.name("pub")] {
+            let _ = docker(&["network", "rm", &network], None, QUICK);
+        }
+        let mut volumes = vec![self.name("src"), self.name("bin")];
+        if !self.options.cache {
+            volumes.push(self.name("target"));
+        }
+        for volume in volumes {
+            let _ = docker(&["volume", "rm", "-f", &volume], None, QUICK);
+        }
+        self.networks_ready = false;
+        self.source_loaded = false;
+    }
+}
+
+impl Drop for DockerSandbox {
+    fn drop(&mut self) {
+        if self.networks_ready {
+            self.teardown();
+        }
+    }
+}
+
+/// Removes everything this adapter left in Docker: run resources that survived a crash and,
+/// with `caches`, the dependency caches and the base image.
+pub fn clean(caches: bool) -> Vec<String> {
+    let mut removed = Vec::new();
+    let list = |kind: &[&str], filter: &str| -> Vec<String> {
+        let mut args: Vec<&str> = kind.to_vec();
+        args.extend(["--filter", filter, "--format", "{{.Names}}"]);
+        docker(&args, None, QUICK).out().lines().map(str::to_string).filter(|name| !name.is_empty()).collect()
+    };
+    for name in list(&["ps", "-a"], "name=rustspector-") {
+        if docker(&["rm", "-f", "-v", &name], None, QUICK).ok() {
+            removed.push(format!("container {name}"));
+        }
+    }
+    let networks = docker(&["network", "ls", "--filter", "name=rustspector-", "--format", "{{.Name}}"], None, QUICK);
+    for name in networks.out().lines().filter(|name| !name.is_empty()) {
+        if docker(&["network", "rm", name], None, QUICK).ok() {
+            removed.push(format!("network {name}"));
+        }
+    }
+    let volumes = docker(&["volume", "ls", "--filter", "name=rustspector-", "--format", "{{.Name}}"], None, QUICK);
+    for name in volumes.out().lines().filter(|name| !name.is_empty()) {
+        let cache = name == CARGO_VOLUME || name.starts_with("rustspector-target-") && name.len() == "rustspector-target-".len() + 16;
+        if (!cache || caches) && docker(&["volume", "rm", name], None, QUICK).ok() {
+            removed.push(format!("volume {name}"));
+        }
+    }
+    if caches {
+        let images = docker(&["images", "rustspector-base", "--format", "{{.Repository}}:{{.Tag}}"], None, QUICK);
+        for name in images.out().lines().filter(|name| !name.is_empty()) {
+            if docker(&["rmi", name], None, QUICK).ok() {
+                removed.push(format!("image {name}"));
+            }
+        }
+    }
+    removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_dockerfile_builds_the_marker_and_the_sandbox_user() {
+        assert!(DOCKERFILE.contains("rustc -O --edition 2021 -o /usr/local/bin/spector-marker"));
+        assert!(DOCKERFILE.contains("useradd -u 10001"));
+        assert!(MARKER_SOURCE.contains("fn main()"));
+    }
+}

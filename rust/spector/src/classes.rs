@@ -1,0 +1,347 @@
+//! The catalog that maps a CodeQL Rust query to a spector vulnerability class.
+//!
+//! Every security query the Rust pack ships is listed, so nothing the analyzer reports is
+//! dropped: a class the verifier cannot drive is reported with the reason instead.
+
+use crate::model::Severity;
+
+/// What the verifier can do with a class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drive {
+    /// An oracle exists and the exploit stage drives it.
+    Driven(Family),
+    /// The weakness is a property of the code, not an effect a request can produce, so no
+    /// runtime oracle can demonstrate it.
+    StaticOnly(&'static str),
+    /// A runtime effect exists but this adapter has no oracle for it yet.
+    NotYet(&'static str),
+}
+
+/// The exploit families with an oracle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    PathTraversal,
+    CommandInjection,
+    SqlInjection,
+    Ssrf,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ClassInfo {
+    pub rule: &'static str,
+    pub class: &'static str,
+    pub cwe: &'static str,
+    /// Used when the analyzer gives no score.
+    pub severity: Severity,
+    /// The human name used in titles.
+    pub name: &'static str,
+    pub drive: Drive,
+    pub description: &'static str,
+    pub remediation: &'static str,
+    /// CVSS 4.0 impact metrics for a verified, unauthenticated, network-reachable finding.
+    pub cvss_impact: &'static str,
+}
+
+const NO_IMPACT: &str = "VC:L/VI:L/VA:N/SC:N/SI:N/SA:N";
+
+pub const CATALOG: &[ClassInfo] = &[
+    ClassInfo {
+        rule: "rust/path-injection",
+        class: "path-traversal",
+        cwe: "CWE-22",
+        severity: Severity::High,
+        name: "Path traversal",
+        drive: Drive::Driven(Family::PathTraversal),
+        description: "A value an attacker controls is used to build a filesystem path without being confined to the intended directory. `..` segments or an absolute path make the program read, write or delete files outside it.",
+        remediation: "Resolve the final path (`std::fs::canonicalize`) and require the intended directory as its prefix before using it, or accept only a file name with no separators. Note that `Path::join` with an absolute path discards the base.",
+        cvss_impact: "VC:H/VI:N/VA:N/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
+        rule: "rust/command-line-injection",
+        class: "command-injection",
+        cwe: "CWE-78",
+        severity: Severity::Critical,
+        name: "Command injection",
+        drive: Drive::Driven(Family::CommandInjection),
+        description: "A value an attacker controls reaches a process invocation. Interpolated into a shell command line, or used as the program itself, it lets the attacker run commands with the service's privileges.",
+        remediation: "Run a fixed program with `Command::new` and pass the value as a separate argument, never through `sh -c`. Validate it against an allow-list when it selects a program or an option.",
+        cvss_impact: "VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
+        rule: "rust/sql-injection",
+        class: "sql-injection",
+        cwe: "CWE-89",
+        severity: Severity::High,
+        name: "SQL injection",
+        drive: Drive::Driven(Family::SqlInjection),
+        description: "A value an attacker controls is concatenated into a SQL statement, so it can change the statement's structure and read or modify data the query was never meant to touch.",
+        remediation: "Keep the statement constant and bind the value as a parameter (`?`/`$1` placeholders with the driver's parameter API). Allow-list identifiers that cannot be bound.",
+        cvss_impact: "VC:H/VI:H/VA:L/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
+        rule: "rust/request-forgery",
+        class: "ssrf",
+        cwe: "CWE-918",
+        severity: Severity::Critical,
+        name: "Server-side request forgery",
+        drive: Drive::Driven(Family::Ssrf),
+        description: "A value an attacker controls chooses the destination of a request the server makes, so the server can be pointed at internal services and cloud metadata endpoints that the attacker cannot reach directly.",
+        remediation: "Resolve the host and refuse loopback, private, link-local and metadata addresses before connecting, pin the connection to the address that was checked, and prefer an allow-list of destinations.",
+        cvss_impact: "VC:L/VI:L/VA:N/SC:H/SI:L/SA:N",
+    },
+    ClassInfo {
+        rule: "rust/xss",
+        class: "xss",
+        cwe: "CWE-79",
+        severity: Severity::High,
+        name: "Cross-site scripting",
+        drive: Drive::NotYet("server-side XSS needs a browser oracle (script execution observed in a headless browser), which this adapter does not have yet"),
+        description: "A value an attacker controls is written into an HTML response without escaping, so a crafted link makes the victim's browser run the attacker's script in the application's origin.",
+        remediation: "Escape the value for its HTML context, or render it through a template engine with auto-escaping enabled.",
+        cvss_impact: "VC:L/VI:L/VA:N/SC:L/SI:L/SA:N",
+    },
+    ClassInfo {
+        rule: "rust/regex-injection",
+        class: "regex-injection",
+        cwe: "CWE-730",
+        severity: Severity::High,
+        name: "Regular expression injection",
+        drive: Drive::NotYet("the `regex` crate matches in linear time, so the response-time oracle used for backtracking engines does not apply; no oracle for pattern-compilation cost exists yet"),
+        description: "A value an attacker controls is compiled as a regular expression, so the attacker chooses what the pattern matches and how expensive it is to compile.",
+        remediation: "Escape the value with `regex::escape` before embedding it in a pattern, or match it as a literal.",
+        cvss_impact: "VC:N/VI:L/VA:L/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
+        rule: "rust/log-injection",
+        class: "log-injection",
+        cwe: "CWE-117",
+        severity: Severity::Medium,
+        name: "Log injection",
+        drive: Drive::NotYet("no oracle yet: forging a log line needs the application's log stream bound to the request that wrote it"),
+        description: "A value an attacker controls is written to a log unmodified, so line breaks in it forge log entries.",
+        remediation: "Strip or escape CR and LF before logging, or log the value as a structured field.",
+        cvss_impact: "VC:N/VI:L/VA:N/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
+        rule: "rust/unsafe-deserialization",
+        class: "deserialization",
+        cwe: "CWE-502",
+        severity: Severity::High,
+        name: "Deserialization of untrusted data",
+        drive: Drive::NotYet("no oracle yet: the effect depends on the deserialized type, and no generic per-run effect exists for serde formats"),
+        description: "Data an attacker controls is deserialized into application types, which can exhaust memory or build states the program does not expect.",
+        remediation: "Bound the input size, deserialize into narrow types with `deny_unknown_fields`, and validate the result before use.",
+        cvss_impact: "VC:N/VI:L/VA:H/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
+        rule: "rust/uncontrolled-allocation-size",
+        class: "uncontrolled-allocation",
+        cwe: "CWE-770",
+        severity: Severity::High,
+        name: "Uncontrolled allocation size",
+        drive: Drive::NotYet("no oracle yet: an availability proof needs a memory-limit differential between a large and a small request"),
+        description: "A value an attacker controls chooses the size of an allocation, so one request can exhaust the process's memory.",
+        remediation: "Check the size against an upper bound before allocating.",
+        cvss_impact: "VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
+        rule: "rust/access-invalid-pointer",
+        class: "invalid-pointer-access",
+        cwe: "CWE-825",
+        severity: Severity::High,
+        name: "Access of an invalid pointer",
+        drive: Drive::NotYet("no oracle yet: memory-safety findings need a sanitizer or Miri report whose stack matches the planned sink"),
+        description: "A pointer that may be null or dangling is dereferenced in unsafe code.",
+        remediation: "Check the pointer before the access and keep the unsafe block's safety contract in a comment next to it.",
+        cvss_impact: "VC:L/VI:L/VA:H/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
+        rule: "rust/access-after-lifetime-ended",
+        class: "use-after-lifetime",
+        cwe: "CWE-825",
+        severity: Severity::High,
+        name: "Access of a pointer after its lifetime has ended",
+        drive: Drive::NotYet("no oracle yet: memory-safety findings need a sanitizer or Miri report whose stack matches the planned sink"),
+        description: "A pointer is used after the value it points to has gone out of scope.",
+        remediation: "Keep the owner alive for as long as the pointer is used, or pass ownership instead of a raw pointer.",
+        cvss_impact: "VC:L/VI:L/VA:H/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
+        rule: "rust/cleartext-transmission",
+        class: "cleartext-transmission",
+        cwe: "CWE-319",
+        severity: Severity::High,
+        name: "Cleartext transmission of sensitive information",
+        drive: Drive::StaticOnly("sending sensitive data over an unencrypted channel is a property of the code; no request to the application demonstrates it"),
+        description: "Sensitive data is sent over a channel that is not encrypted.",
+        remediation: "Send it over TLS.",
+        cvss_impact: NO_IMPACT,
+    },
+    ClassInfo {
+        rule: "rust/cleartext-logging",
+        class: "cleartext-logging",
+        cwe: "CWE-312",
+        severity: Severity::High,
+        name: "Cleartext logging of sensitive information",
+        drive: Drive::StaticOnly("writing sensitive data to a log is a property of the code; no request to the application demonstrates it"),
+        description: "Sensitive data is written to a log in clear text.",
+        remediation: "Leave the value out of the log, or log a redacted form.",
+        cvss_impact: NO_IMPACT,
+    },
+    ClassInfo {
+        rule: "rust/cleartext-storage-database",
+        class: "cleartext-storage",
+        cwe: "CWE-312",
+        severity: Severity::High,
+        name: "Cleartext storage of sensitive information",
+        drive: Drive::StaticOnly("storing sensitive data unencrypted is a property of the code; no request to the application demonstrates it"),
+        description: "Sensitive data is stored in a database in clear text.",
+        remediation: "Hash passwords with a password hashing function and encrypt other secrets before storing them.",
+        cvss_impact: NO_IMPACT,
+    },
+    ClassInfo {
+        rule: "rust/non-https-url",
+        class: "insecure-transport",
+        cwe: "CWE-319",
+        severity: Severity::High,
+        name: "Request over plain HTTP",
+        drive: Drive::StaticOnly("a hard-coded `http://` URL is a property of the code; no request to the application demonstrates it"),
+        description: "A request is made to a hard-coded `http://` URL, so its content can be read and altered in transit.",
+        remediation: "Use the `https://` URL.",
+        cvss_impact: NO_IMPACT,
+    },
+    ClassInfo {
+        rule: "rust/weak-cryptographic-algorithm",
+        class: "weak-cryptography",
+        cwe: "CWE-327",
+        severity: Severity::High,
+        name: "Broken or weak cryptographic algorithm",
+        drive: Drive::StaticOnly("the choice of algorithm is a property of the code; no request to the application demonstrates it"),
+        description: "A cryptographic algorithm that is known to be weak is used.",
+        remediation: "Use a current algorithm: AES-GCM or ChaCha20-Poly1305 for encryption, SHA-256 or better for hashing.",
+        cvss_impact: NO_IMPACT,
+    },
+    ClassInfo {
+        rule: "rust/weak-sensitive-data-hashing",
+        class: "weak-hashing",
+        cwe: "CWE-328",
+        severity: Severity::High,
+        name: "Weak hashing of sensitive data",
+        drive: Drive::StaticOnly("the choice of hash is a property of the code; no request to the application demonstrates it"),
+        description: "Sensitive data is hashed with an algorithm that is too fast or broken for that purpose.",
+        remediation: "Hash passwords with Argon2, scrypt or bcrypt; use SHA-256 or better for other sensitive data.",
+        cvss_impact: NO_IMPACT,
+    },
+    ClassInfo {
+        rule: "rust/disabled-certificate-check",
+        class: "disabled-certificate-check",
+        cwe: "CWE-295",
+        severity: Severity::High,
+        name: "Disabled TLS certificate check",
+        drive: Drive::StaticOnly("accepting any certificate is a property of the client configuration; proving it needs a man-in-the-middle position, not a request to the application"),
+        description: "A TLS client is configured to accept invalid certificates or host names.",
+        remediation: "Remove the `danger_accept_invalid_*` call; trust a private CA explicitly when one is needed.",
+        cvss_impact: NO_IMPACT,
+    },
+    ClassInfo {
+        rule: "rust/insecure-cookie",
+        class: "insecure-cookie",
+        cwe: "CWE-614",
+        severity: Severity::Medium,
+        name: "Cookie without the Secure attribute",
+        drive: Drive::StaticOnly("a missing cookie attribute is a property of the response; it is reported, not exploited"),
+        description: "A cookie is set without the `Secure` attribute, so it is also sent over plain HTTP.",
+        remediation: "Set `secure(true)` on the cookie.",
+        cvss_impact: NO_IMPACT,
+    },
+    ClassInfo {
+        rule: "rust/hard-coded-cryptographic-value",
+        class: "hardcoded-cryptographic-value",
+        cwe: "CWE-798",
+        severity: Severity::High,
+        name: "Hard-coded cryptographic value",
+        drive: Drive::StaticOnly("a hard-coded key, nonce or salt is a property of the code; no request to the application demonstrates it"),
+        description: "A key, initialization vector, nonce or salt is hard-coded.",
+        remediation: "Load keys from a secret store and generate nonces, IVs and salts randomly.",
+        cvss_impact: NO_IMPACT,
+    },
+    ClassInfo {
+        rule: "rust/ctor-initialization",
+        class: "bad-ctor-initialization",
+        cwe: "CWE-696",
+        severity: Severity::Medium,
+        name: "Bad `ctor` initialization",
+        drive: Drive::StaticOnly("code that runs before `main` uses the standard library; it is a correctness hazard, not an effect a request can produce"),
+        description: "A function that runs before `main` calls into parts of the standard library that are not initialized yet.",
+        remediation: "Move the work out of the constructor and into `main` or a lazily initialized static.",
+        cvss_impact: NO_IMPACT,
+    },
+];
+
+pub fn by_rule(rule: &str) -> Option<&'static ClassInfo> {
+    CATALOG.iter().find(|info| info.rule == rule)
+}
+
+pub fn by_class(class: &str) -> Option<&'static ClassInfo> {
+    CATALOG.iter().find(|info| info.class == class)
+}
+
+/// CVSS 4.0 vector for a verified finding reached over the network without credentials.
+pub fn cvss_vector(class: &str) -> Option<String> {
+    let info = by_class(class)?;
+    Some(format!("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/{}", info.cvss_impact))
+}
+
+/// What a filesystem sink does with the path it is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathEffect {
+    Read,
+    Write,
+    Delete,
+    Other,
+}
+
+/// Classifies a filesystem API by its last path segment (`read_to_string`, `File::create`).
+pub fn path_effect(api: &str) -> PathEffect {
+    let name = api.trim_end_matches("()").rsplit("::").next().unwrap_or(api);
+    let name = name.rsplit('.').next().unwrap_or(name);
+    match name {
+        "read" | "read_to_string" | "open" | "read_dir" | "read_link" | "metadata"
+        | "symlink_metadata" | "exists" | "try_exists" | "canonicalize" | "new" | "from_file"
+        | "open_file" | "sendfile" => PathEffect::Read,
+        "write" | "create" | "create_new" | "create_dir" | "create_dir_all" | "copy" | "rename"
+        | "hard_link" | "symlink" | "set_permissions" | "append" => PathEffect::Write,
+        "remove_file" | "remove_dir" | "remove_dir_all" => PathEffect::Delete,
+        _ => PathEffect::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_rule_is_unique_and_well_formed() {
+        for (index, info) in CATALOG.iter().enumerate() {
+            assert!(info.rule.starts_with("rust/"), "{}", info.rule);
+            assert!(info.cwe.starts_with("CWE-"), "{}", info.cwe);
+            assert!(CATALOG.iter().skip(index + 1).all(|other| other.rule != info.rule));
+            assert!(CATALOG.iter().skip(index + 1).all(|other| other.class != info.class));
+        }
+    }
+
+    #[test]
+    fn path_effects() {
+        assert_eq!(path_effect("std::fs::read_to_string"), PathEffect::Read);
+        assert_eq!(path_effect("<std::fs::File>::create"), PathEffect::Write);
+        assert_eq!(path_effect("tokio::fs::remove_file::remove_file"), PathEffect::Delete);
+        assert_eq!(path_effect("std::fs::write"), PathEffect::Write);
+        assert_eq!(path_effect("something::else"), PathEffect::Other);
+    }
+
+    #[test]
+    fn verified_findings_get_a_vector() {
+        let vector = cvss_vector("command-injection").unwrap();
+        assert!(vector.starts_with("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H"));
+    }
+}

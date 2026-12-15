@@ -1,0 +1,82 @@
+# Releases the RustSpector adapter (rust/spector) from the `satori` branch.
+#
+# Push a tag `rustspector-v<version>` on a commit of `satori`. Each target is tested and built
+# on a native runner; the release carries one archive and one sha256 file per target.
+name: RustSpector release
+
+on:
+  push:
+    tags:
+      - "rustspector-v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The tag must be on the satori branch
+        run: |
+          git fetch --no-tags origin satori
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/satori
+      - name: The tag and the crate version must agree
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' rust/spector/Cargo.toml | head -1)
+          test "rustspector-v$version" = "$GITHUB_REF_NAME"
+      - name: Unit tests
+        run: cargo test --locked --manifest-path rust/spector/Cargo.toml
+      - name: Fixtures through the local runtime
+        env:
+          SPECTOR_DISPOSABLE: "1"
+          E2E_RUNTIME: local
+        run: |
+          cargo build --locked --manifest-path rust/spector/Cargo.toml
+          rust/spector/scripts/e2e.sh
+      - name: Build
+        run: cargo build --release --locked --manifest-path rust/spector/Cargo.toml
+      - name: Package
+        run: |
+          name="rustspector-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp rust/spector/target/release/rustspector rust/spector/README.md LICENSE "dist/$name/"
+          "dist/$name/rustspector" --version
+          tar -C dist -cJf "dist/$name.tar.xz" "$name"
+          (cd dist && sha256sum "$name.tar.xz" > "$name.tar.xz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustspector-${{ matrix.target }}
+          path: |
+            dist/*.tar.xz
+            dist/*.tar.xz.sha256
+
+  release:
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat dist/*.sha256
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "RustSpector ${GITHUB_REF_NAME#rustspector-v}" \
+            --notes "RustSpector ${GITHUB_REF_NAME#rustspector-v}. Verify an archive with \`sha256sum -c <archive>.sha256\`. The CodeQL CLI is not part of this release; \`rustspector install-codeql\` downloads it from GitHub."

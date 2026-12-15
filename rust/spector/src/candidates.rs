@@ -1,0 +1,838 @@
+//! Turns the analyzer's results into spector candidates: the class, the sink API, the entry
+//! point that reaches the source, and where in a request the attacker's value goes.
+//!
+//! Nothing the analyzer reports is dropped. A flow whose entry cannot be recovered becomes a
+//! candidate with `entry.kind = unknown` and the reason, so the coverage gap is measurable.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::classes::{self, ClassInfo, Drive};
+use crate::codeql;
+use crate::model::{
+    Analyzer, Candidate, Entry, InputLocation, InputPlan, Severity, Sibling, Sink, Source, TraceStep,
+};
+use crate::routes::{Extractor, Handler, Project, Route, SourceSite};
+use crate::sarif::{self, Location, Log, RawResult, Step};
+use crate::util;
+
+const FACT_RULE_PREFIX: &str = "rust/spector/";
+const MAX_TRACE_STEPS: usize = 40;
+
+pub struct Built {
+    pub candidates: Vec<Candidate>,
+    pub notes: Vec<String>,
+}
+
+/// File contents by repository-relative path, read once.
+struct Sources<'a> {
+    root: &'a Path,
+    cache: HashMap<String, Option<String>>,
+}
+
+impl Sources<'_> {
+    fn text(&mut self, file: &str) -> Option<&str> {
+        let root = self.root;
+        self.cache
+            .entry(file.to_string())
+            .or_insert_with(|| std::fs::read_to_string(root.join(file)).ok())
+            .as_deref()
+    }
+
+    fn snippet(&mut self, location: &Location) -> Option<String> {
+        if !location.in_source_root {
+            return None;
+        }
+        let text = self.text(&location.file)?;
+        sarif::snippet(text, location).map(|snippet| snippet.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+}
+
+/// What the fact queries said about one position.
+#[derive(Default)]
+struct Facts {
+    /// (file, line) -> (column, callee).
+    callees: HashMap<(String, usize), Vec<(usize, String)>>,
+    /// (file, line) -> (column, threat model).
+    models: HashMap<(String, usize), Vec<(usize, String)>>,
+}
+
+impl Facts {
+    fn read(log: &Log) -> Facts {
+        let mut facts = Facts::default();
+        for result in &log.results {
+            let key = (result.location.file.clone(), result.location.line);
+            if result.rule == "rust/spector/sink-facts" {
+                if let Some(callee) = codeql::fact(&result.message, "callee").filter(|callee| !callee.is_empty()) {
+                    facts.callees.entry(key).or_default().push((result.location.col, callee.to_string()));
+                }
+            } else if result.rule == "rust/spector/source-facts" {
+                if let Some(model) = codeql::fact(&result.message, "model") {
+                    facts.models.entry(key).or_default().push((result.location.col, model.to_string()));
+                }
+            }
+        }
+        facts
+    }
+
+    /// The fact at `location`, or the nearest one on the same line.
+    fn nearest<'a>(table: &'a HashMap<(String, usize), Vec<(usize, String)>>, location: &Location) -> Option<&'a str> {
+        table
+            .get(&(location.file.clone(), location.line))?
+            .iter()
+            .min_by_key(|(col, _)| col.abs_diff(location.col))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+pub fn build(root: &Path, log: &Log, project: &Project) -> Built {
+    let facts = Facts::read(log);
+    let mut sources = Sources { root, cache: HashMap::new() };
+    let mut notes = Vec::new();
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut seen: Vec<(String, Location, Option<Location>)> = Vec::new();
+    let mut unmapped: Vec<String> = Vec::new();
+
+    for result in &log.results {
+        if result.rule.starts_with(FACT_RULE_PREFIX) {
+            continue;
+        }
+        let rule_meta = log.rules.get(&result.rule);
+        let info = match classes::by_rule(&result.rule) {
+            Some(info) => *info,
+            // A security query that upstream added after this catalog was written is still
+            // reported, under its own identifier.
+            None if rule_meta.is_some_and(|rule| rule.security_severity.is_some()) => {
+                if !unmapped.contains(&result.rule) {
+                    unmapped.push(result.rule.clone());
+                }
+                generic_info()
+            }
+            None => continue,
+        };
+        let flow = result.flows.iter().min_by_key(|flow| flow.len());
+        let source_step = flow.and_then(|flow| flow.first()).map(|step| step.location.clone());
+        let key = (result.rule.clone(), result.location.clone(), source_step);
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        candidates.push(candidate(result, flow.map(Vec::as_slice), &info, log, project, &facts, &mut sources));
+    }
+
+    for rule in unmapped {
+        notes.push(format!("`{rule}` is not in the adapter's class catalog; its results are reported without an oracle"));
+    }
+    if !project.unparsed().is_empty() {
+        notes.push(format!(
+            "{} source file(s) could not be parsed for entry points: {}",
+            project.unparsed().len(),
+            project.unparsed().iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    disambiguate(&mut candidates);
+    candidates.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then(a.undrivable.is_some().cmp(&b.undrivable.is_some()))
+            .then(a.file.cmp(&b.file))
+            .then(a.sink.line.cmp(&b.sink.line))
+    });
+    Built { candidates, notes }
+}
+
+fn generic_info() -> ClassInfo {
+    ClassInfo {
+        rule: "",
+        class: "",
+        cwe: "",
+        severity: Severity::Medium,
+        name: "",
+        drive: Drive::NotYet("this query is not in the adapter's class catalog, so no oracle is mapped to it"),
+        description: "",
+        remediation: "See the analyzer's documentation for this query.",
+        cvss_impact: "VC:L/VI:L/VA:N/SC:N/SI:N/SA:N",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn candidate(
+    result: &RawResult,
+    flow: Option<&[Step]>,
+    info: &ClassInfo,
+    log: &Log,
+    project: &Project,
+    facts: &Facts,
+    sources: &mut Sources,
+) -> Candidate {
+    let rule_meta = log.rules.get(&result.rule);
+    let class = if info.class.is_empty() {
+        result.rule.trim_start_matches("rust/").to_string()
+    } else {
+        info.class.to_string()
+    };
+    let name = if info.name.is_empty() {
+        rule_meta.map(|rule| rule.name.clone()).unwrap_or_else(|| class.clone())
+    } else {
+        info.name.to_string()
+    };
+    let cwe = if info.cwe.is_empty() {
+        rule_meta.and_then(|rule| rule.cwes.first().cloned()).unwrap_or_else(|| "CWE-693".to_string())
+    } else {
+        info.cwe.to_string()
+    };
+    let score = rule_meta.and_then(|rule| rule.security_severity);
+    let severity = score.map(Severity::from_score).unwrap_or(info.severity);
+    let steps = flow.unwrap_or(&[]);
+
+    // The sink.
+    let sink_location = &result.location;
+    let sink_arg = sources.snippet(sink_location);
+    let api = Facts::nearest(&facts.callees, sink_location)
+        .map(str::to_string)
+        .or_else(|| sources.text(&sink_location.file).and_then(|text| written_callee(text, sink_location)))
+        .unwrap_or_else(|| "(unresolved call)".to_string());
+    let sink_site = project.site_at(&sink_location.file, sink_location.line, sink_location.col);
+    let function = sink_site.as_ref().and_then(|site| handler_name(&site.handler));
+
+    // The source: the first step is where the analyzer's model introduced the taint (for a
+    // web handler, the route registration); the handler parameter is the first step that
+    // lies inside a parameter list.
+    let registration = steps.first();
+    let param_step = steps.iter().find_map(|step| {
+        let site = project.site_at(&step.location.file, step.location.line, step.location.col)?;
+        site.param.is_some().then_some((step, site))
+    });
+    let model = registration.and_then(|step| Facts::nearest(&facts.models, &step.location));
+
+    let mut undrivable: Option<String> = None;
+    let mut entry = Entry::unknown();
+    let mut alternatives = Vec::new();
+    let mut input = None;
+    let source = match &param_step {
+        Some((step, site)) => {
+            let routes = routes_for(project, site, registration);
+            match routes.first() {
+                Some(route) => {
+                    entry = entry_of(route);
+                    alternatives = routes.iter().skip(1).map(entry_of).collect();
+                }
+                None => {
+                    undrivable = Some(format!(
+                        "no route to the handler {} could be recovered from the source",
+                        handler_name(&site.handler).map(|name| format!("`{name}`")).unwrap_or_else(|| "closure".to_string())
+                    ));
+                }
+            }
+            match plan_input(site, steps, sources) {
+                Ok(plan) => input = Some(plan),
+                Err(reason) => undrivable = undrivable.or(Some(reason)),
+            }
+            Source {
+                kind: "http".to_string(),
+                expr: sources.snippet(&step.location).unwrap_or_else(|| step.message.clone()),
+                name: input.as_ref().and_then(|plan: &InputPlan| plan.names.first().cloned()),
+                file: step.location.file.clone(),
+                line: step.location.line,
+                col: step.location.col,
+            }
+        }
+        None => {
+            let (kind, reason) = match model {
+                Some("commandargs") => ("cli", "the source is a command-line argument; the driver for command-line programs is not built yet"),
+                Some("environment") => ("env", "the source is an environment variable; the driver for command-line programs is not built yet"),
+                Some("stdin") => ("stdin", "the source is standard input; the driver for command-line programs is not built yet"),
+                Some("file") => ("file", "the source is a file the program reads; the driver for file inputs is not built yet"),
+                Some("remote") => ("socket", "the source is data read from the network outside an HTTP handler parameter (a client response or a raw socket), which cannot be driven as a request"),
+                _ => ("library", "the flow does not start at an input the adapter can reach from outside the program"),
+            };
+            undrivable = Some(reason.to_string());
+            let location = registration.map(|step| step.location.clone()).unwrap_or_else(|| sink_location.clone());
+            Source {
+                kind: kind.to_string(),
+                expr: sources
+                    .snippet(&location)
+                    .or_else(|| registration.map(|step| step.message.clone()))
+                    .unwrap_or_else(|| "(source not given)".to_string()),
+                name: None,
+                file: location.file.clone(),
+                line: location.line,
+                col: location.col,
+            }
+        }
+    };
+    if !sink_location.in_source_root {
+        undrivable = Some("the sink is in a dependency, outside the repository, so it cannot be instrumented".to_string());
+    }
+
+    let trace: Vec<TraceStep> = steps
+        .iter()
+        .filter(|step| step.location.in_source_root)
+        .take(MAX_TRACE_STEPS)
+        .map(|step| TraceStep {
+            file: step.location.file.clone(),
+            line: step.location.line,
+            col: step.location.col,
+            step: sources
+                .snippet(&step.location)
+                .filter(|snippet| !snippet.is_empty())
+                .map(|snippet| util::clip(&snippet, 120))
+                .unwrap_or_else(|| step.message.clone()),
+        })
+        .collect();
+
+    let entry_label = entry.label();
+    let place = entry_label.clone().or_else(|| function.clone().map(|name| format!("`{name}`")));
+    let source_label = source.name.clone().unwrap_or_else(|| util::clip(&source.expr, 60));
+    let title = match &place {
+        Some(place) => format!("{name} in {place}: `{source_label}` reaches `{api}`"),
+        None => format!("{name}: `{source_label}` reaches `{api}`"),
+    };
+    let mut description = if info.description.is_empty() {
+        result.message.replace("[user-provided value](1)", "user-provided value")
+    } else {
+        info.description.to_string()
+    };
+    description.push_str(&format!(
+        "\n\nFlow: `{}` ({}:{}) reaches `{}` ({}:{}).",
+        util::clip(&source.expr, 120),
+        source.file,
+        source.line,
+        api,
+        sink_location.file,
+        sink_location.line
+    ));
+    if let Some(label) = &entry_label {
+        description.push_str(&format!(" Entry point: `{label}`."));
+    }
+
+    let fingerprint_parts = [
+        result.rule.as_str(),
+        class.as_str(),
+        sink_location.file.as_str(),
+        function.as_deref().unwrap_or(""),
+        api.as_str(),
+        sink_arg.as_deref().unwrap_or(""),
+        source.kind.as_str(),
+        source.expr.as_str(),
+        entry_label.as_deref().unwrap_or(""),
+    ];
+    let fingerprint = fingerprint(&fingerprint_parts, 0);
+
+    Candidate {
+        class,
+        cwe,
+        severity,
+        // A high-precision query resolved every step of its path; a medium one relies on
+        // heuristics somewhere along it.
+        confidence: match rule_meta.and_then(|rule| rule.precision.as_deref()) {
+            Some("high") | Some("very-high") | None => "proven-flow",
+            Some(_) => "heuristic",
+        }
+        .to_string(),
+        analyzer: Analyzer {
+            name: "codeql".to_string(),
+            version: log.analyzer_version.clone(),
+            rule: result.rule.clone(),
+        },
+        file: sink_location.file.clone(),
+        function,
+        source,
+        sink: Sink {
+            file: sink_location.file.clone(),
+            api,
+            arg: sink_arg,
+            line: sink_location.line,
+            col: sink_location.col,
+        },
+        entry,
+        auth: "none-detected".to_string(),
+        trace,
+        fingerprint,
+        title,
+        description,
+        remediation: info.remediation.to_string(),
+        entry_alternatives: alternatives,
+        input,
+        undrivable,
+        security_severity: score,
+    }
+}
+
+/// `rss1-` and the first 16 hex digits of a sha256 over the flow's identity. No line or
+/// column enters the hash, so the fingerprint survives edits that do not touch the flow.
+fn fingerprint(parts: &[&str], ordinal: usize) -> String {
+    let mut material = String::from("rustspector.finding/1");
+    for part in parts {
+        material.push('\0');
+        material.push_str(&part.len().to_string());
+        material.push(':');
+        material.push_str(part);
+    }
+    material.push('\0');
+    material.push_str(&ordinal.to_string());
+    format!("rss1-{}", &util::sha256_hex(material.as_bytes())[..16])
+}
+
+/// Findings with an equal identity (the same flow shape twice in one function) get an
+/// ordinal in source order, so each has its own fingerprint.
+fn disambiguate(candidates: &mut [Candidate]) {
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_by_key(|&index| (candidates[index].file.clone(), candidates[index].sink.line, candidates[index].sink.col));
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for index in order {
+        let count = seen.entry(candidates[index].fingerprint.clone()).or_insert(0);
+        if *count > 0 {
+            let base = candidates[index].fingerprint.clone();
+            candidates[index].fingerprint = fingerprint(&[base.as_str()], *count);
+        }
+        *count += 1;
+    }
+}
+
+fn handler_name(handler: &Handler) -> Option<String> {
+    match handler {
+        Handler::Function { name, .. } => Some(name.clone()),
+        _ => None,
+    }
+}
+
+fn entry_of(route: &Route) -> Entry {
+    Entry {
+        kind: "http".to_string(),
+        method: Some(route.method.clone()),
+        route: Some(route.path.clone()),
+        file: Some(route.file.clone()),
+        line: Some(route.line),
+    }
+}
+
+/// Routes that reach the handler, the one declared where the analyzer placed the source
+/// first.
+fn routes_for(project: &Project, site: &SourceSite, registration: Option<&Step>) -> Vec<Route> {
+    let mut routes = project.routes_to(&site.handler);
+    if let Some(step) = registration {
+        routes.sort_by_key(|route| !(route.file == step.location.file && route.line == step.location.line));
+    }
+    routes
+}
+
+fn location_of(extractor: &Extractor) -> Result<InputLocation, String> {
+    match extractor {
+        Extractor::Query => Ok(InputLocation::Query),
+        Extractor::Path => Ok(InputLocation::Path),
+        Extractor::Json => Ok(InputLocation::Json),
+        Extractor::Form => Ok(InputLocation::Form),
+        Extractor::Body => Ok(InputLocation::Body),
+        Extractor::Header => Ok(InputLocation::Header),
+        Extractor::Cookie => Err("the tainted value comes from a cookie extractor, which the driver cannot fill yet".to_string()),
+        Extractor::Multipart => Err("the tainted value comes from a multipart upload, which the driver cannot fill yet".to_string()),
+        Extractor::Request => Err("the tainted value is read from the raw request object; which part of the request it comes from was not recovered".to_string()),
+        Extractor::State => Err("the tainted parameter is application state, not a request input".to_string()),
+        Extractor::Other(name) => Err(format!(
+            "the tainted parameter has type `{name}`, which is not an extractor the driver knows how to fill"
+        )),
+    }
+}
+
+fn looks_textual(ty: &str) -> bool {
+    ["String", "str", "PathBuf", "Path", "Url", "Uri", "OsString", "Cow"].iter().any(|name| ty.contains(name))
+}
+
+/// Works out where the attacker's value goes: the extractor gives the part of the request,
+/// and the trace gives the field.
+fn plan_input(site: &SourceSite, steps: &[Step], sources: &mut Sources) -> Result<InputPlan, String> {
+    let param = site.param.as_ref().ok_or_else(|| "the source is not a handler parameter".to_string())?;
+    let location = location_of(&param.extractor)?;
+    let snippets: Vec<String> = steps.iter().filter_map(|step| sources.snippet(&step.location)).collect();
+    let body = handler_text(site, sources).unwrap_or_default();
+
+    let mut names: Vec<String> = Vec::new();
+    let push = |name: &str, names: &mut Vec<String>| {
+        if !name.is_empty() && !names.iter().any(|known| known == name) {
+            names.push(name.to_string());
+        }
+    };
+    let field_names: Vec<&str> = param.fields.iter().map(|field| field.name.as_str()).collect();
+    let mut position = None;
+
+    if !param.fields.is_empty() {
+        // Fields the flow itself touches, then fields the handler reads, then the rest.
+        for text in snippets.iter().chain(std::iter::once(&body)) {
+            for binding in &param.bindings {
+                for field in member_accesses(text, binding) {
+                    if field_names.contains(&field.as_str()) {
+                        push(&field, &mut names);
+                    }
+                }
+            }
+        }
+        for binding in &param.bindings {
+            if field_names.contains(&binding.as_str()) {
+                push(binding, &mut names);
+            }
+        }
+        for field in &param.fields {
+            if looks_textual(&field.ty) {
+                push(&field.name, &mut names);
+            }
+        }
+    } else if param.inner_type.contains("Map") {
+        // `Query<HashMap<String, String>>`: the keys are whatever the handler looks up.
+        for key in string_arguments(&body, ".get(") {
+            push(&key, &mut names);
+        }
+    } else if location == InputLocation::Header {
+        for key in string_arguments(&body, ".get(") {
+            push(&key, &mut names);
+        }
+    } else if location == InputLocation::Path {
+        // A scalar or a tuple: the placeholder is chosen by position.
+        let used = param
+            .bindings
+            .iter()
+            .position(|binding| snippets.iter().any(|text| contains_identifier(text, binding)))
+            .unwrap_or(0);
+        position = Some(if param.tuple_arity.is_some() { used } else { 0 });
+    } else if location == InputLocation::Query || location == InputLocation::Form {
+        return Err(format!(
+            "the handler takes `{}` and its field names could not be recovered",
+            if param.inner_type.is_empty() { "an untyped value" } else { param.inner_type.as_str() }
+        ));
+    }
+    if names.is_empty() && position.is_none() && !matches!(location, InputLocation::Body) {
+        return Err("the name of the tainted request input could not be recovered from the handler".to_string());
+    }
+
+    let mut siblings: Vec<Sibling> = Vec::new();
+    for other in &site.params {
+        let Ok(other_location) = location_of(&other.extractor) else { continue };
+        for field in &other.fields {
+            if !field.optional && !siblings.iter().any(|known| known.name == field.name && known.location == other_location) {
+                siblings.push(Sibling { location: other_location, name: field.name.clone(), ty: field.ty.clone() });
+            }
+        }
+    }
+    Ok(InputPlan { location, names, position, siblings })
+}
+
+/// The handler's source text, for reading which fields it uses.
+fn handler_text(site: &SourceSite, sources: &mut Sources) -> Option<String> {
+    let (file, start, end) = match &site.handler {
+        Handler::Function { file, line, .. } => (file.clone(), *line, line + 400),
+        Handler::Closure { file, start, end } => (file.clone(), start.0, end.0),
+        Handler::Unresolved { .. } => return None,
+    };
+    let text = sources.text(&file)?;
+    let lines: Vec<&str> = text.lines().collect();
+    let first = start.checked_sub(1)?;
+    if first >= lines.len() {
+        return None;
+    }
+    // A function is read up to the line that closes it at the indentation it opened with.
+    let indent = lines[first].len() - lines[first].trim_start().len();
+    let mut last = first;
+    for (offset, line) in lines.iter().enumerate().skip(first + 1).take(end.saturating_sub(start)) {
+        last = offset;
+        if matches!(site.handler, Handler::Function { .. })
+            && line.trim_start().starts_with('}')
+            && line.len() - line.trim_start().len() <= indent
+        {
+            break;
+        }
+    }
+    Some(lines[first..=last.min(lines.len() - 1)].join("\n"))
+}
+
+/// Identifiers read as `binding.field` in `text`.
+fn member_accesses(text: &str, binding: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(found) = text[start..].find(binding) {
+        let at = start + found;
+        let end = at + binding.len();
+        start = end;
+        let boundary = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_' || bytes[at - 1] == b'.');
+        if !boundary || bytes.get(end) != Some(&b'.') {
+            continue;
+        }
+        let field: String = text[end + 1..]
+            .chars()
+            .take_while(|character| character.is_ascii_alphanumeric() || *character == '_')
+            .collect();
+        let after = text[end + 1 + field.len()..].trim_start();
+        // `params.get(..)` is a method call, not a field.
+        if !field.is_empty() && !after.starts_with('(') && !fields.contains(&field) {
+            fields.push(field);
+        }
+    }
+    fields
+}
+
+fn contains_identifier(text: &str, identifier: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(found) = text[start..].find(identifier) {
+        let at = start + found;
+        let end = at + identifier.len();
+        let before = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+        let after = end >= bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if before && after {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+/// String literals passed as the first argument of `call` (`.get("name")` -> `name`).
+fn string_arguments(text: &str, call: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut start = 0;
+    while let Some(offset) = text[start..].find(call) {
+        let rest = &text[start + offset + call.len()..];
+        start += offset + call.len();
+        let rest = rest.trim_start();
+        if let Some(literal) = rest.strip_prefix('"') {
+            if let Some(end) = literal.find('"') {
+                let value = &literal[..end];
+                if !value.is_empty() && !found.iter().any(|known| known == value) {
+                    found.push(value.to_string());
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The callee as written, when the fact query did not resolve it: the path in front of the
+/// parenthesis that encloses the sink argument.
+fn written_callee(text: &str, location: &Location) -> Option<String> {
+    let line = text.lines().nth(location.line.checked_sub(1)?)?;
+    let offset = sarif::utf16_offset(line, location.col);
+    let mut depth = 0usize;
+    let mut open = None;
+    for (index, character) in line[..offset].char_indices().rev() {
+        match character {
+            ')' => depth += 1,
+            '(' if depth == 0 => {
+                open = Some(index);
+                break;
+            }
+            '(' => depth -= 1,
+            _ => {}
+        }
+    }
+    let before = &line[..open?];
+    let name: String = before
+        .chars()
+        .rev()
+        .take_while(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | ':' | '.' | '!'))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let name = name.trim_start_matches(['.', ':']).to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The value a sibling input gets so the extractor accepts the request.
+pub fn benign_value(ty: &str) -> serde_json::Value {
+    let ty = ty.trim().trim_start_matches("Option<").trim_end_matches('>');
+    match ty {
+        "bool" => serde_json::Value::Bool(true),
+        "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" => {
+            serde_json::Value::from(1)
+        }
+        "f32" | "f64" => serde_json::Value::from(1.0),
+        _ if ty.starts_with("Vec<") || ty.starts_with("HashSet<") || ty.starts_with('[') => serde_json::Value::Array(Vec::new()),
+        _ if ty.contains("Map<") => serde_json::Value::Object(serde_json::Map::new()),
+        _ => serde_json::Value::String("spector".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Candidates from a real CodeQL run over one of the fixture applications.
+    fn fixture(app: &str) -> Vec<Candidate> {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let root = base.join("apps").join(app);
+        let text = std::fs::read_to_string(base.join("sarif").join(format!("{app}.sarif"))).unwrap();
+        let log = sarif::parse(&text).unwrap();
+        assert!(log.complete());
+        build(&root, &log, &Project::load(&root)).candidates
+    }
+
+    fn by_entry<'a>(candidates: &'a [Candidate], entry: &str) -> &'a Candidate {
+        candidates
+            .iter()
+            .find(|candidate| candidate.entry.label().as_deref() == Some(entry))
+            .unwrap_or_else(|| panic!("no candidate for {entry}"))
+    }
+
+    #[test]
+    fn axum_fixture_candidates_are_driveable() {
+        let candidates = fixture("axum-vulnapp");
+        assert_eq!(candidates.len(), 8);
+        // Ranked: the two critical classes first.
+        assert_eq!(candidates[0].severity, Severity::Critical);
+        assert!(candidates.windows(2).all(|pair| pair[0].severity >= pair[1].severity));
+
+        let ping = by_entry(&candidates, "GET /ping");
+        assert_eq!((ping.class.as_str(), ping.cwe.as_str()), ("command-injection", "CWE-78"));
+        assert_eq!(ping.sink.api, "<std::process::Command>::arg");
+        let plan = ping.input.as_ref().unwrap();
+        assert_eq!((plan.location, plan.names[0].as_str()), (InputLocation::Query, "host"));
+        assert!(ping.undrivable.is_none());
+        assert_eq!(ping.function.as_deref(), Some("ping"));
+        assert_eq!(ping.source.kind, "http");
+
+        // Reported only with the adapter's model row for `Path::join(&value)`.
+        let files = by_entry(&candidates, "GET /files");
+        assert_eq!(files.sink.api, "std::fs::read_to_string");
+        assert_eq!(files.input.as_ref().unwrap().names, vec!["name"]);
+
+        let download = by_entry(&candidates, "GET /download/{name}");
+        let plan = download.input.as_ref().unwrap();
+        assert_eq!((plan.location, plan.position), (InputLocation::Path, Some(0)));
+
+        let notes = by_entry(&candidates, "POST /notes");
+        let plan = notes.input.as_ref().unwrap();
+        assert_eq!((plan.location, plan.names[0].as_str()), (InputLocation::Json, "title"));
+        assert!(plan.siblings.iter().any(|sibling| sibling.name == "body"));
+        assert_eq!(classes::path_effect(&notes.sink.api), classes::PathEffect::Write);
+
+        assert_eq!(by_entry(&candidates, "GET /users").sink.api, "<rusqlite::Connection>::prepare");
+        assert_eq!(by_entry(&candidates, "GET /fetch").class, "ssrf");
+        assert_eq!(by_entry(&candidates, "GET /greet").class, "xss");
+        assert!(by_entry(&candidates, "GET /guarded/files").undrivable.is_none());
+
+        let mut fingerprints: Vec<&str> = candidates.iter().map(|candidate| candidate.fingerprint.as_str()).collect();
+        fingerprints.sort_unstable();
+        fingerprints.dedup();
+        assert_eq!(fingerprints.len(), 8, "every finding has its own fingerprint");
+        assert!(candidates.iter().all(|candidate| !candidate.trace.is_empty() && candidate.title.contains(" reaches ")));
+    }
+
+    #[test]
+    fn actix_fixture_candidates_cover_attribute_routes_scopes_and_forms() {
+        let candidates = fixture("actix-vulnapp");
+        assert_eq!(candidates.len(), 5);
+
+        let run = by_entry(&candidates, "GET /api/run");
+        assert_eq!(run.class, "command-injection");
+        assert_eq!(run.sink.api, "<std::process::Command>::new");
+        assert_eq!(run.input.as_ref().unwrap().names, vec!["tool"]);
+
+        let file = by_entry(&candidates, "GET /static/{name:.*}");
+        assert_eq!(file.input.as_ref().unwrap().location, InputLocation::Path);
+
+        let report = by_entry(&candidates, "POST /api/reports");
+        let plan = report.input.as_ref().unwrap();
+        assert_eq!(plan.location, InputLocation::Form);
+        assert_eq!(plan.names[0], "name");
+        assert!(plan.siblings.iter().any(|sibling| sibling.name == "content"));
+
+        // Reported only with this branch's taint step for a field read through `Deref`.
+        let legacy = by_entry(&candidates, "GET /api/run-legacy");
+        assert_eq!(legacy.class, "command-injection");
+        assert_eq!(legacy.input.as_ref().unwrap().names, vec!["tool"]);
+
+        let delete = by_entry(&candidates, "DELETE /api/reports/{name}");
+        assert_eq!(classes::path_effect(&delete.sink.api), classes::PathEffect::Delete);
+        assert_eq!(delete.input.as_ref().unwrap().location, InputLocation::Path);
+    }
+
+    #[test]
+    fn fingerprints_survive_a_shift_of_every_line() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let original = base.join("apps/axum-vulnapp");
+        let text = std::fs::read_to_string(base.join("sarif/axum-vulnapp.sarif")).unwrap();
+        // The same project with two lines added at the top, and the same results two lines down.
+        let moved = util::temp_dir("rustspector-test").unwrap();
+        std::fs::create_dir_all(moved.join("src")).unwrap();
+        let source = std::fs::read_to_string(original.join("src/main.rs")).unwrap();
+        std::fs::write(moved.join("src/main.rs"), format!("// moved\n// moved\n{source}")).unwrap();
+        let mut shifted: serde_json::Value = serde_json::from_str(&text).unwrap();
+        fn shift(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for (key, entry) in map.iter_mut() {
+                        if key == "startLine" || key == "endLine" {
+                            *entry = serde_json::json!(entry.as_u64().unwrap() + 2);
+                        } else {
+                            shift(entry);
+                        }
+                    }
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(shift),
+                _ => {}
+            }
+        }
+        shift(&mut shifted);
+        let log = sarif::parse(&shifted.to_string()).unwrap();
+        let after = build(&moved, &log, &Project::load(&moved)).candidates;
+        let before = fixture("axum-vulnapp");
+        let prints = |candidates: &[Candidate]| {
+            let mut prints: Vec<String> = candidates.iter().map(|candidate| candidate.fingerprint.clone()).collect();
+            prints.sort();
+            prints
+        };
+        assert_eq!(prints(&before), prints(&after));
+        assert_ne!(before[0].sink.line, after.iter().find(|c| c.fingerprint == before[0].fingerprint).unwrap().sink.line);
+        std::fs::remove_dir_all(moved).unwrap();
+    }
+
+    #[test]
+    fn finds_member_accesses() {
+        assert_eq!(member_accesses("format!(\"{} {}\", params.host, count)", "params"), vec!["host"]);
+        assert_eq!(member_accesses("&params.url", "params"), vec!["url"]);
+        assert_eq!(member_accesses("params.get(\"k\")", "params"), Vec::<String>::new());
+        assert_eq!(member_accesses("other_params.host", "params"), Vec::<String>::new());
+        assert_eq!(member_accesses("note.title, note.body, note.title", "note"), vec!["title", "body"]);
+    }
+
+    #[test]
+    fn reads_lookup_keys() {
+        assert_eq!(string_arguments("q.get(\"file\").or(q.get( \"path\"))", ".get("), vec!["file", "path"]);
+        assert!(string_arguments("q.get(key)", ".get(").is_empty());
+    }
+
+    #[test]
+    fn recovers_the_written_callee() {
+        let text = "    let text = std::fs::read_to_string(base.join(name))?;\n";
+        let location = Location { file: "a.rs".into(), in_source_root: true, line: 1, col: 40, end_line: 1, end_col: 54 };
+        assert_eq!(written_callee(text, &location).as_deref(), Some("std::fs::read_to_string"));
+        let method = "    conn.prepare(&sql)?;\n";
+        let location = Location { col: 18, ..location };
+        assert_eq!(written_callee(method, &location).as_deref(), Some("conn.prepare"));
+    }
+
+    #[test]
+    fn fingerprints_ignore_position_and_separate_fields() {
+        let first = fingerprint(&["rule", "class", "src/a.rs", "f", "api", "arg", "http", "expr", "GET /x"], 0);
+        assert_eq!(first, fingerprint(&["rule", "class", "src/a.rs", "f", "api", "arg", "http", "expr", "GET /x"], 0));
+        assert_ne!(first, fingerprint(&["rule", "class", "src/a.rs", "f", "api", "arg", "http", "expr", "GET /x"], 1));
+        // Length prefixes keep ("ab", "c") apart from ("a", "bc").
+        assert_ne!(fingerprint(&["ab", "c"], 0), fingerprint(&["a", "bc"], 0));
+        assert!(first.starts_with("rss1-") && first.len() == 21);
+    }
+
+    #[test]
+    fn sibling_values_follow_the_type() {
+        assert_eq!(benign_value("u8"), serde_json::json!(1));
+        assert_eq!(benign_value("Option<bool>"), serde_json::json!(true));
+        assert_eq!(benign_value("String"), serde_json::json!("spector"));
+        assert_eq!(benign_value("Vec<String>"), serde_json::json!([]));
+    }
+
+    #[test]
+    fn identifiers_match_on_word_boundaries() {
+        assert!(contains_identifier("join(name)", "name"));
+        assert!(!contains_identifier("join(filename)", "name"));
+        assert!(!contains_identifier("names", "name"));
+    }
+}

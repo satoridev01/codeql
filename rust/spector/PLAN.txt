@@ -1,0 +1,195 @@
+RustSpector: CodeQL for Rust as a spector adapter
+=================================================
+
+Objective
+---------
+
+Turn what CodeQL reports in Rust code into proven, fixed vulnerabilities: build the
+program, drive each reported flow from the outside, prove it with a per-run oracle
+and negative controls, ask a model for a fix, and prove that the fix blocks the
+exploit while the route still works.
+
+This is the Rust member of the family that JSSpector (JavaScript/TypeScript) and
+PySpector (Python) belong to. The stages, the contracts and the invariants are the
+ones of the spector contract those tools share; the mechanics are taken from the two
+working tools.
+
+
+Where it lives
+--------------
+
+- Repository: satoridev01/codeql, a fork of github/codeql.
+- `main` mirrors upstream and is never committed to.
+- `satori` carries everything of ours. It is cut from an upstream release tag
+  (`codeql-cli/v<version>`), so the QL sources in the tree, the pinned CLI bundle
+  and the database schema agree.
+- Every addition is a new path (`rust/spector/`, one workflow, `.satori.yml`),
+  except one ten-line hunk in the Rust taint library (see "Detection gaps"). A
+  merge of `main` or of a newer release tag into `satori` can therefore conflict
+  in that one file at most.
+- `rust/spector/scripts/sync-upstream.sh` does the update: fast-forward `main`,
+  merge the chosen tag into `satori`, and print the CLI version and checksums to
+  bump in `src/codeql.rs`.
+
+
+What CodeQL gives and what it does not
+--------------------------------------
+
+Gives:
+
+- An extractor built on rust-analyzer and a data-flow library with path results.
+- 21 Rust security queries. Sources are declared as data (models-as-data rows):
+  handler parameters of actix-web, axum, warp and poem are `remote` sources.
+- For a web handler the reported path starts at the route registration and then
+  enters the handler parameter. That makes entry-point recovery exact.
+
+Does not give:
+
+- The engine. The CLI is proprietary, cannot be redistributed, and may only
+  analyze open-source codebases (or run under a GitHub Advanced Security
+  license). The adapter downloads it from GitHub, checks a recorded sha256, and
+  refuses to run it on a repository with no OSI-approved license unless the
+  operator states that a license covers it.
+- A route model (method, path template, which request input a parameter is).
+- Any input format, payload, or runtime behavior.
+- Rocket sources. Upstream also loses taint at a field read through an implicit
+  `Deref` (`params.field` on `web::Query<T>`); see "Detection gaps".
+
+
+Stage mapping
+-------------
+
+Static
+  `codeql database create --language=rust`, then the security-extended suite plus
+  two fact queries of ours (`ql/facts`) and our model rows (`ql/models`) in one
+  `database analyze`. The suite is the bundle's precompiled pack by default, or
+  this checkout's sources with `--ql-root` (the only way the branch's own library
+  change takes effect; the first run compiles them, about three minutes on a
+  20-core host). SARIF becomes candidates
+  (`contracts/candidate.schema.json`). The database is deleted after the run: it
+  holds the extracted source of every dependency (over 400 MB for a 150-line
+  service).
+
+Entry points
+  `src/routes.rs` parses the project with `syn`: attribute routes (actix-web,
+  rocket), call routes (axum `.route(path, get(h))`, actix `.route(path,
+  web::get().to(h))`, `web::resource`), and prefixes (`nest`, `web::scope`,
+  `configure`, `mount`). The extractor type of the tainted parameter gives the
+  part of the request (`Query`, `Path`, `Json`, `Form`, body, header); the flow's
+  own steps give the field.
+
+Environment
+  Docker: `cargo fetch` with network and no project code; `cargo build --offline`
+  with no network and the shared download cache read-only; the program with no
+  capabilities, a read-only root, an unprivileged user and an internal network.
+  Local (Satori's Fargate workers): a child process, refused outside a disposable
+  host. Each candidate starts a fresh program from a pristine copy of the tree.
+
+Sink binding
+  A marker statement is placed in front of the statement that holds each planned
+  sink before the build (`src/instrument.rs`). It appends the finding's
+  fingerprint to the file named by `SPECTOR_SINK_LOG`. The verifier clears that
+  file before a request and reads it after.
+
+Oracles
+  path-traversal (read)    a canary file outside the tree is returned
+  path-traversal (write)   a file appears in a canary directory outside the tree
+  path-traversal (delete)  a canary outside the tree disappears, its sibling stays
+  command-injection        a file holds the product of two per-run numbers
+  sql-injection            a string the database concatenated; or a true/false/false
+                           differential
+  ssrf                     the marker service records a per-run token
+  Every verified attempt is followed by negative controls. An effect whose sink
+  did not run during the same request is `skipped`, never `verified`.
+
+Fix
+  A model proposes one-file changes through the `claude` CLI (one turn, no tools).
+  The proof: compiles and starts; the exploit and every other spelling have no
+  effect; a legitimate request still gets its result; with the original restored
+  the exploit reproduces; with the change applied again it is blocked again.
+  Rejections, compiler errors included, go back to the model. A proven fix can be
+  staged and replays later without a model.
+
+Report
+  `contracts/report.schema.json`, and the shape Satori's findings parser reads
+  today. Progress events on standard error after `@@SPECTOR_PROGRESS@@`.
+
+
+State of the first version
+--------------------------
+
+Works end to end on the fixtures in `tests/fixtures/apps`:
+
+- scan, candidates, entry points and input plans for axum and actix-web;
+- Docker and local runtimes;
+- path traversal (read and write), command injection, SQL injection and SSRF;
+- the fix proof, with a model or a recorded fix;
+- replay of one finding of a report.
+
+Reported and not driven (each with its reason in the report):
+
+- xss: needs a browser oracle;
+- regex-injection, log-injection, deserialization, uncontrolled-allocation,
+  invalid-pointer-access, use-after-lifetime: no oracle yet;
+- the ten configuration and cryptography queries: static-only by nature;
+- sources that are not handler parameters (command line, environment, files,
+  client responses, raw sockets): no driver yet.
+
+
+Detection gaps (measured on the fixtures)
+-----------------------------------------
+
+Closed by model rows in `ql/models`:
+
+- `Path::join(&value)`: upstream models the owned argument only. One of the four path flows in the axum fixture, and the form
+  flow in the actix fixture, are reported only with the row.
+
+Closed by a change in the QL library:
+
+- A field read through an implicit `Deref` (`params.tool` where `params` is
+  `web::Query<T>`) carried no taint, and model rows cannot express it. Most
+  actix-web handlers read their extractors this way. The taint step is in
+  `rust/ql/lib/codeql/rust/dataflow/internal/TaintTrackingImpl.qll`
+  (`run_tool_by_deref` in the actix fixture is the regression case: reported and
+  verified with the step, missed without it). It is the branch's only change to
+  an upstream file, and it applies only when the queries run from source
+  (`--ql-root`).
+
+Open:
+
+- Rocket has no source model.
+- `axum::response::Html` is a QL class, the only XSS sink for axum.
+
+A row is added only with a fixture that is reported with it and missed without it.
+
+
+Next
+----
+
+1. Detection: ship the queries compiled from this branch (`codeql pack create`)
+   as a release asset next to the binary, so a release without a checkout gets
+   the `Deref` step too; a QL test for that step in `rust/ql/test`, in the form
+   upstream asks for, and an upstream pull request; a Rocket source model.
+2. Environment: service sidecars (Postgres, MySQL, Redis) from Compose files and
+   connection strings; pinned toolchains; start-failure classification in the
+   metrics. Measure the startup success rate on real repositories first: it bounds
+   everything after it.
+3. Oracles: a browser for XSS; a memory-limit differential for allocation size;
+   sanitizer reports bound to the sink for the two memory-safety queries
+   (`-Zsanitizer=address`, Miri for library harnesses).
+4. Drivers: command line, standard input and files (`--threat-model local`).
+5. Online: the shared spector controller (discovery restricted to
+   OSI-licensed repositories, lanes, governor, peer review, Satori sync). Nothing
+   leaves the host without a `publish_fixed` or `publish_unfixed` verdict.
+6. Satori: `code/rust/rustspector.yml` from `satori/rustspector.yml`, a parser
+   entry keyed on `tool.name`, and a decision on the CodeQL license for
+   customer repositories.
+
+
+Non-goals
+---------
+
+- Redistributing or wrapping the CodeQL CLI as a hosted service.
+- Other CodeQL languages.
+- Per-class fix code. Fixes come from a model; proofs come from code.
+- Treating a status code, a crash or a model's opinion as proof.

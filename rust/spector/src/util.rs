@@ -1,0 +1,337 @@
+//! Small shared helpers: running a process under a deadline, per-run random values, hashing
+//! and the quoting the driver and the reports need.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+
+/// What a finished (or killed) process left behind.
+#[derive(Debug, Clone, Default)]
+pub struct Output {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+    /// The process could not be started at all.
+    pub spawn_error: Option<String>,
+}
+
+impl Output {
+    pub fn ok(&self) -> bool {
+        self.code == Some(0) && !self.timed_out && self.spawn_error.is_none()
+    }
+
+    pub fn out(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    pub fn err(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+
+    /// Both streams, for a failure message.
+    pub fn combined(&self) -> String {
+        if let Some(error) = &self.spawn_error {
+            return error.clone();
+        }
+        let mut text = self.err();
+        let out = self.out();
+        if !out.trim().is_empty() {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&out);
+        }
+        if self.timed_out {
+            text.push_str("\n[stopped at its time limit]");
+        }
+        text
+    }
+}
+
+/// Runs `command` to completion or until `timeout`, feeding it `stdin`. Both output streams
+/// are read on their own threads so a chatty process can never block on a full pipe.
+pub fn run(command: &mut Command, stdin: Option<&[u8]>, timeout: Duration) -> Output {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    command.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return Output {
+                spawn_error: Some(format!(
+                    "could not start `{}`: {error}",
+                    command.get_program().to_string_lossy()
+                )),
+                ..Output::default()
+            }
+        }
+    };
+    let writer = match (child.stdin.take(), stdin) {
+        (Some(mut pipe), Some(bytes)) => {
+            let bytes = bytes.to_vec();
+            Some(std::thread::spawn(move || {
+                let _ = pipe.write_all(&bytes);
+            }))
+        }
+        _ => None,
+    };
+    let stdout = child.stdout.take().map(drain);
+    let stderr = child.stderr.take().map(drain);
+    let started = Instant::now();
+    let mut timed_out = false;
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code(),
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().ok().and_then(|status| status.code());
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => break None,
+        }
+    };
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
+    Output {
+        code,
+        stdout: stdout.and_then(|handle| handle.join().ok()).unwrap_or_default(),
+        stderr: stderr.and_then(|handle| handle.join().ok()).unwrap_or_default(),
+        timed_out,
+        spawn_error: None,
+    }
+}
+
+fn drain<R: Read + Send + 'static>(mut reader: R) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = reader.read_to_end(&mut buffer);
+        buffer
+    })
+}
+
+/// `n` random bytes from the operating system. Falls back to a clock-and-address mix when
+/// the device cannot be read; tokens only need to be unpredictable to the application under
+/// test, not to an adversary with access to this host.
+pub fn random_bytes(n: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; n];
+    if let Ok(mut device) = std::fs::File::open("/dev/urandom") {
+        if device.read_exact(&mut bytes).is_ok() {
+            return bytes;
+        }
+    }
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15)
+        ^ (std::process::id() as u64).rotate_left(32)
+        ^ (&bytes as *const Vec<u8> as u64);
+    for byte in &mut bytes {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        *byte = seed as u8;
+    }
+    bytes
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A per-run token: a letter followed by lower-case hex, inert in shells, SQL, HTML and URLs.
+pub fn token(prefix: &str) -> String {
+    format!("{prefix}{}", hex(&random_bytes(8)))
+}
+
+/// A random number in `low..high`.
+pub fn random_between(low: u64, high: u64) -> u64 {
+    let bytes = random_bytes(8);
+    let mut value = 0u64;
+    for byte in bytes {
+        value = (value << 8) | u64::from(byte);
+    }
+    low + value % (high - low).max(1)
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+/// Percent-encodes everything outside the unreserved set, for a query value or a path segment.
+pub fn percent_encode(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// Like `percent_encode`, but leaves `/` alone: for a value that fills a wildcard path tail.
+pub fn percent_encode_path(value: &str) -> String {
+    value.split('/').map(percent_encode).collect::<Vec<_>>().join("/")
+}
+
+/// Quotes `value` for a POSIX shell.
+pub fn shell_quote(value: &str) -> String {
+    if !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/' | b':' | b'=' | b'@' | b'%' | b'+' | b',')
+        })
+    {
+        return value.to_string();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Cuts `text` to at most `limit` characters on a character boundary.
+pub fn clip(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(limit).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// The last `lines` lines of `text`.
+pub fn tail(text: &str, lines: usize) -> String {
+    let all: Vec<&str> = text.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    all[start..].join("\n")
+}
+
+/// Creates a fresh private directory under the system temporary directory.
+pub fn temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
+    let base = std::env::temp_dir();
+    for _ in 0..16 {
+        let candidate = base.join(format!("{prefix}-{}", hex(&random_bytes(6))));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => {
+                restrict(&candidate);
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::other("could not create a temporary directory"))
+}
+
+#[cfg(unix)]
+fn restrict(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn restrict(_path: &Path) {}
+
+/// Directory names never copied into a sandbox or parsed: build output, version control and
+/// dependency trees.
+pub fn is_skipped_dir(name: &str) -> bool {
+    matches!(name, "target" | ".git" | "node_modules" | ".hg" | ".svn")
+}
+
+/// Copies a source tree, leaving out the directories `is_skipped_dir` names and anything
+/// that is not a regular file or a directory. Returns the number of bytes copied.
+pub fn copy_tree(from: &Path, to: &Path) -> std::io::Result<u64> {
+    std::fs::create_dir_all(to)?;
+    let mut copied = 0;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let kind = entry.file_type()?;
+        let target = to.join(&name);
+        if kind.is_dir() {
+            if is_skipped_dir(&name.to_string_lossy()) {
+                continue;
+            }
+            copied += copy_tree(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            copied += std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(copied)
+}
+
+/// Whether `program` can be started.
+pub fn program_exists(program: &str) -> bool {
+    Command::new(program)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+}
+
+/// The directory the adapter keeps its downloads and caches in.
+pub fn cache_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("RUSTSPECTOR_CACHE") {
+        return PathBuf::from(dir);
+    }
+    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
+        return PathBuf::from(dir).join("rustspector");
+    }
+    match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home).join(".cache").join("rustspector"),
+        None => std::env::temp_dir().join("rustspector-cache"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_reserved_characters() {
+        assert_eq!(percent_encode("../a b"), "..%2Fa%20b");
+        assert_eq!(percent_encode_path("../a b"), "../a%20b");
+        assert_eq!(percent_encode("safe-Name_1.txt~"), "safe-Name_1.txt~");
+    }
+
+    #[test]
+    fn quotes_for_the_shell() {
+        assert_eq!(shell_quote("plain/path"), "plain/path");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn tokens_are_inert_and_distinct() {
+        let first = token("rs");
+        let second = token("rs");
+        assert_ne!(first, second);
+        assert!(first.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit()));
+        assert_eq!(first.len(), 18);
+    }
+
+    #[test]
+    fn runs_with_stdin_and_a_deadline() {
+        let echoed = run(&mut Command::new("cat"), Some(b"hello"), Duration::from_secs(5));
+        assert!(echoed.ok());
+        assert_eq!(echoed.out(), "hello");
+        let slow = run(Command::new("sleep").arg("5"), None, Duration::from_millis(100));
+        assert!(slow.timed_out);
+        assert!(!slow.ok());
+        let missing = run(&mut Command::new("rustspector-no-such-program"), None, Duration::from_secs(1));
+        assert!(missing.spawn_error.is_some());
+    }
+
+    #[test]
+    fn clips_on_character_boundaries() {
+        assert_eq!(clip("héllo", 2), "hé…");
+        assert_eq!(clip("ok", 5), "ok");
+    }
+}
