@@ -58,6 +58,10 @@ class Options:
     max_size_kb: int = 100 * 1024
     limit: int = 0
     repos_file: Optional[str] = None
+    #: Repositories named with `--repo`.
+    repos: Tuple[str, ...] = ()
+    #: The operator's statement that the run tests CodeQL's own queries (`--codeql-query-test`).
+    codeql_query_test: bool = False
     min_severity: str = "medium"
     static_slots: int = 2
     verify_slots: int = 2
@@ -91,9 +95,6 @@ class Options:
     analyze_uncontactable: bool = False
     analyze_reported: bool = False
     verify_intentionally_vulnerable: bool = False
-    #: A measuring run against named, known-vulnerable applications: nothing is skipped for
-    #: what it looks like, so the report shows everything the tool does with them.
-    benchmark: bool = False
     packs: Optional[str] = None
     min_free_gb: float = 40.0
     run_minutes: Optional[float] = None
@@ -108,7 +109,7 @@ class Options:
             "peer_review": self.peer_review, "satori_sync": self.satori_sync, "satori_profile": self.satori_profile,
             "fix": self.fix, "models": {"fix": self.fix_model, "review": self.review_model},
             "run_minutes": self.run_minutes, "min_severity": self.min_severity, "packs": bool(self.packs),
-            "benchmark": self.benchmark or None,
+            "named": len(self.repos) or (bool(self.repos_file) or None), "codeql_query_test": self.codeql_query_test or None,
         }
 
 
@@ -235,6 +236,8 @@ class Pipeline:
         self.sync_state = satori.SyncState(store.path(state.SYNC_NAME))
         self.label_prefix = "rso-%s-" % hashlib.sha256(str(store.root).encode("utf-8")).hexdigest()[:8]
         self.secrets: List[str] = list(client.secrets) if client is not None else []
+        #: Repositories the operator named (`--repo`, `--repos`), case-folded.
+        self.named: set = set()
 
     # -- helpers ----------------------------------------------------------------------
     def emit(self, kind: str, **fields: Any) -> None:
@@ -299,7 +302,8 @@ class Pipeline:
     def precheck(self, job: Job) -> bool:
         """False when the repository is settled without being cloned."""
         candidate = job.candidate
-        if self.store.completed(candidate.full_name, candidate.pushed_at):
+        # A repository the operator named is analyzed now, whatever an earlier pass decided.
+        if job.name.casefold() not in self.named and self.store.completed(candidate.full_name, candidate.pushed_at):
             self.emit("repo_skipped", repository=job.name, stage="discovery", reason="settled")
             return False
         if self.reported is not None and not self.options.analyze_reported and self.reported.contains(job.name):
@@ -314,7 +318,7 @@ class Pipeline:
             self.emit("repo_skipped", repository=job.name, stage="precheck", reason="rate-limited")
             return False
         reason = prefilter.skip_reason(job.manifests)
-        if reason and not self.options.benchmark:
+        if reason:
             self.skip(job, "precheck", reason, detail=",".join(job.manifests.frameworks) or None)
             return False
         return True
@@ -345,7 +349,7 @@ class Pipeline:
             return False
         job.manifests = prefilter.probe_checkout(destination)
         reason = prefilter.skip_reason(job.manifests)
-        if reason and not options.benchmark:
+        if reason:
             self.skip(job, "clone", reason, detail=",".join(job.manifests.frameworks) or None)
             return False
         if not options.verify_intentionally_vulnerable:
@@ -355,7 +359,7 @@ class Pipeline:
                 return False
         job.screened = screen.screen(destination)
         reason = screen.skip_reason(job.screened)
-        if reason and not options.benchmark:
+        if reason:
             self.skip(job, "clone", reason)
             return False
         if not options.analyze_uncontactable:
@@ -389,7 +393,7 @@ class Pipeline:
                 "--ram", str(options.static_ram_mb), "--scan-timeout", str(options.static_timeout)]
         if options.packs:
             argv += ["--packs", options.packs]
-        if options.benchmark:
+        if options.codeql_query_test:
             # The operator's statement of what this run is; the adapter records it.
             argv.append("--codeql-query-test")
         finished = util.run(argv, timeout=options.static_timeout + 300, env=self.scanner_env(job), stop=self.hard_stop)

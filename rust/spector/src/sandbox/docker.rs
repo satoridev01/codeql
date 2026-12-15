@@ -79,6 +79,11 @@ fn service_image(repository: &str, preferred: &[&str]) -> Option<String> {
     docker(&["pull", "--quiet", &name], None, Duration::from_secs(1800)).ok().then_some(name)
 }
 
+/// Whether `docker run` failed because a container of that name still exists.
+fn name_in_use(output: &str) -> bool {
+    output.contains("is already in use by container") || output.contains("Conflict. The container name")
+}
+
 /// Whether a Docker daemon answers.
 pub fn available() -> bool {
     util::run(Command::new("docker").args(["info", "--format", "{{.ServerVersion}}"]), None, Duration::from_secs(20)).ok()
@@ -392,7 +397,7 @@ impl DockerSandbox {
     }
 
     fn remove_app(&self) {
-        let _ = docker(&["rm", "-f", "-v", &self.name("app")], None, QUICK);
+        let _ = docker(&["rm", "-f", "-v", &self.name("app")], None, SLOW);
     }
 }
 
@@ -496,7 +501,11 @@ impl Sandbox for DockerSandbox {
                 .iter()
                 .map(|arg| (*arg).to_string()),
         );
-        let written = docker_owned(&args, Some(content.as_bytes()), QUICK);
+        // A busy daemon can take minutes to create a container; the write is tried twice.
+        let mut written = docker_owned(&args, Some(content.as_bytes()), SLOW);
+        if !written.ok() {
+            written = docker_owned(&args, Some(content.as_bytes()), SLOW);
+        }
         if written.ok() {
             Ok(())
         } else {
@@ -552,7 +561,13 @@ impl Sandbox for DockerSandbox {
             "cp -a /src/. /app/ && cd {} && exec /spector-bin/{variant}{arguments}",
             util::shell_quote(&self.start_dir("/app"))
         ));
-        let started = docker_owned(&args, None, SLOW);
+        let mut started = docker_owned(&args, None, SLOW);
+        if !started.ok() && name_in_use(&started.combined()) {
+            // The previous program's container outlived its removal (the daemon was slow to
+            // answer); remove it again and start once more.
+            self.remove_app();
+            started = docker_owned(&args, None, SLOW);
+        }
         if !started.ok() {
             return Err(StageError::Infrastructure(format!("could not start the application container: {}", started.combined())));
         }
@@ -783,6 +798,13 @@ pub fn clean(caches: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_conflict_is_recognized() {
+        let said = "docker: Error response from daemon: Conflict. The container name \"/rustspector-app-bec8f3029763\" is already in use by container \"ce52c0\".";
+        assert!(name_in_use(said));
+        assert!(!name_in_use("docker: Error response from daemon: pull access denied"));
+    }
 
     #[test]
     fn the_dockerfile_builds_the_marker_and_the_sandbox_user() {

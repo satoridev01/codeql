@@ -300,14 +300,17 @@ class PassTests(unittest.TestCase):
         self.assertEqual(summary["sync"]["issues"], 1)
         self.assertEqual(summary["decisions"], {"publish_fixed": 1})
 
-    def test_a_second_pass_skips_what_is_settled_and_never_duplicates_a_report(self):
+    def test_a_second_pass_over_named_repositories_never_duplicates_a_report(self):
         self.run_pass()
         code, events, backend, _reviewer, _lines = self.run_pass()
         self.assertEqual(code, 0)
-        self.assertEqual([event for event in events if event["type"] == "repo_finished"], [])
-        self.assertEqual(len(backend.executions), 0)
-        settled = [event for event in events if event["type"] == "repo_skipped" and event["reason"] == "settled"]
-        self.assertEqual({event["repository"] for event in settled}, {"o/shop", "o/clean", "o/cli"})
+        # Named repositories are analyzed again, and the evidence is the same: the sync is
+        # recognized as done and Satori gets nothing new.
+        finished = {event["repository"]: event["outcome"] for event in events if event["type"] == "repo_finished"}
+        self.assertEqual(finished, {"o/shop": "synced", "o/clean": "no-candidates"})
+        self.assertEqual(backend.executions, {})
+        syncs = [event for event in events if event["type"] == "stage_finished" and event["stage"] == "sync"]
+        self.assertEqual([(event["success"], event.get("duplicate")) for event in syncs], [(True, True)])
 
     def test_a_repository_a_pass_did_not_settle_is_taken_up_by_the_next(self):
         # A pass that was handed a repository and ended before settling it (here: recorded by hand).
@@ -329,15 +332,19 @@ class PassTests(unittest.TestCase):
         self.assertEqual(finished, {"o/shop": "synced"})
         self.assertEqual(state.StateDir(self.directory / "state").unsettled(), [])
 
-    def test_a_benchmark_run_skips_nothing_for_what_a_repository_looks_like(self):
-        # `o/cli` uses no supported framework; a normal pass settles it without a clone.
-        code, events, backend, _reviewer, _lines = self.run_pass(benchmark=True, satori_sync=False, analyze_uncontactable=True,
-                                                                 analyze_reported=True, verify_intentionally_vulnerable=True)
+    def test_a_named_repository_goes_through_the_same_stages_and_is_analyzed_again(self):
+        self.run_pass(satori_sync=False)
+        # A second pass naming them: what an earlier pass settled is analyzed again, and the
+        # regular filters still apply (the repository without a supported framework is skipped).
+        code, events, _backend, _reviewer, _lines = self.run_pass(
+            satori_sync=False, repos_file=None, repos=("o/shop", "o/cli"), codeql_query_test=True)
         self.assertEqual(code, 0)
         finished = {event["repository"]: event["outcome"] for event in events if event["type"] == "repo_finished"}
-        self.assertEqual(finished, {"o/shop": "verified", "o/clean": "no-candidates", "o/cli": "no-candidates"})
-        logs = list((self.directory / "state" / "runs").rglob("o__shop.static.log"))
-        self.assertIn("--codeql-query-test", logs[0].read_text(encoding="utf-8"))
+        self.assertEqual(finished, {"o/shop": "verified"})
+        skipped = {(event["repository"], event["reason"]) for event in events if event["type"] == "repo_skipped"}
+        self.assertIn(("o/cli", "no-web-framework"), skipped)
+        logs = sorted((self.directory / "state" / "runs").rglob("o__shop.static.log"))
+        self.assertIn("--codeql-query-test", logs[-1].read_text(encoding="utf-8"))
 
     def test_without_the_sync_the_approved_findings_stay_on_disk(self):
         code, events, backend, _reviewer, _lines = self.run_pass(satori_sync=False)

@@ -295,17 +295,17 @@ rustspector online --since 3d --packs DIR --satori-sync --satori-profile NAME --
 rustspector online --watch  --out STATE     # the dashboard of that pass, from another terminal
 rustspector online --status --out STATE     # the same numbers as text (--scope 1h, --json)
 rustspector online --stop   --out STATE     # a graceful stop: work in flight drains
-rustspector online --repos FILE --once      # these repositories instead of a search
-rustspector online --repos FILE --benchmark # measure the tool on known-vulnerable applications
+rustspector online --repo OWNER/NAME        # this repository instead of a search (repeatable)
+rustspector online --repos FILE             # one per line
 ```
 
-`--benchmark` is for applications that are vulnerable on purpose and say which flaws they
-hold: it walks the named repositories once and skips nothing for what a repository looks
-like (no supported framework, vulnerable on purpose, no contact channel, already reported),
-with a budget of 40 findings each, so the reports show everything the tool does with them.
-CodeQL then runs as a test of its queries, a use its terms allow on any codebase
-(`scan --codeql-query-test`), and the report says so. Nothing in the tool knows a benchmark:
-what a run shows is missing is added as a rule that holds for any code.
+A named repository goes through the same stages as a discovered one, with the same filters
+and the same opt-ins (`--verify-intentionally-vulnerable` for an application that is
+vulnerable on purpose, `--analyze-uncontactable`); the only difference is that it is
+analyzed again even when an earlier pass settled it. For an application without an
+OSI-approved license, `--codeql-query-test` states that the run tests CodeQL's own queries
+against an application that is vulnerable on purpose, which the CodeQL terms allow; the
+report records the statement.
 
 `--status` is written to answer one question, where findings are lost: which stage stopped
 how many repositories and why, which classes CodeQL reports that the adapter has no oracle

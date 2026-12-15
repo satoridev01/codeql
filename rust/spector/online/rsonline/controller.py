@@ -217,16 +217,21 @@ class Controller:
                           on_window=on_window, on_reject=on_reject)
         return handed[0]
 
-    def _from_file(self) -> None:
+    def _named(self) -> None:
+        """The repositories given with `--repo` and `--repos`, as the repository API describes them."""
         assert self.client is not None and self.pipeline is not None
-        with open(str(self.options.repos_file), "r", encoding="utf-8") as handle:
-            named = discover.parse_repos_lines(handle)
+        named = discover.parse_repos_lines(self.options.repos)
+        if self.options.repos_file:
+            with open(str(self.options.repos_file), "r", encoding="utf-8") as handle:
+                named += discover.parse_repos_lines(handle)
+        self.pipeline.named.update(candidate.full_name.casefold() for candidate in named)
         for candidate in named:
             if self.stopping():
                 return
             try:
                 item = self.client.get_json("/repos/%s" % candidate.full_name)
                 candidate = discover.RepoCandidate.from_api_item(item)
+                self.pipeline.named.add(candidate.full_name.casefold())
             except github.GitHubError as error:
                 self.store.emit("repo_skipped", repository=candidate.full_name, stage="discovery", reason="not-found",
                                 detail=util.redact(str(error), self.client.secrets))
@@ -245,13 +250,13 @@ class Controller:
         if options.sweep:
             phases += [("", license) for license in licenses]
         try:
-            if not options.repos_file:
+            if not (options.repos_file or options.repos):
                 self._discovering = "what an earlier pass left"
                 self._reoffer()
             while not self.stopping():
                 handed = 0
-                if options.repos_file:
-                    self._from_file()
+                if options.repos_file or options.repos:
+                    self._named()
                 else:
                     for terms, license in phases:
                         if self.stopping():
@@ -265,7 +270,7 @@ class Controller:
                         except (github.GitHubError, OSError) as error:
                             self.pipeline.log("warning", "discovery of %r (%s) failed: %s" % (terms or "all", license or "any license", error))
                             self._stopping.wait(60.0)
-                if options.once or options.repos_file or options.limit:
+                if options.once or options.repos_file or options.repos or options.limit:
                     break
                 self._discovering = "waiting for new pushes"
                 with self._seen_lock:
