@@ -1,0 +1,519 @@
+"""The online pass: discovery feeding four lanes, until asked to stop.
+
+    discovery ──> precheck ──> clone + look ──> [pool, best first] ──> static ──> verify ──> review + sync
+
+Far more repositories are pushed than a pass can scan, so the pool between the cheap
+stages and the scan lane is a ranking, not a queue: the scan lane always takes the most
+promising repository, and the least promising leave when the pool is full (they are
+looked at again by a later walk). Discovery keeps walking: when it has covered the
+window it waits and walks what was pushed since.
+
+A graceful stop (the stop flag, one signal, the run budget, low disk) starts nothing new
+and lets what is in flight finish within the drain window; a second signal, or the end
+of the window, kills the children. A repository that did not reach an outcome is not
+recorded, so the next pass takes it again.
+"""
+from __future__ import annotations
+
+import os
+import queue
+import shutil
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from . import VERSION, discover, github, preflight, resources, satori, state, status, util
+from .claude import ClaudeCLI
+from .pipeline import Job, Options, Pipeline
+
+EXIT_OK = 0
+EXIT_FAILURE = 1
+EXIT_LOCKED = 3
+
+PRECHECK_WORKERS = 4
+#: Threads per lane; the gate decides how many of them work.
+LANE_THREADS = 8
+RESOURCE_PERIOD_S = 15.0
+#: Wait between two walks of discovery once the window is covered.
+REWALK_S = 600.0
+
+
+def scanner_build(scanner: str) -> str:
+    """The binary's version with the source revision its installer wrote beside it."""
+    revision = ""
+    try:
+        revision = Path(scanner + ".rev").read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    if revision and all(character in "0123456789abcdef" for character in revision):
+        return "%s+%s" % (VERSION, revision[:12])
+    return VERSION
+
+
+class Controller:
+    def __init__(self, options: Options, *, say: Optional[Callable[[str], None]] = None,
+                 client: Optional[Any] = None, satori_client: Optional[Any] = None, claude: Optional[Any] = None) -> None:
+        """`client`, `satori_client` and `claude` replace the real services (tests)."""
+        self.options = options
+        self.say = say or (lambda line: print(line, file=sys.stderr, flush=True))
+        self.store = state.StateDir(options.out)
+        if client is None:
+            tokens = github.load_tokens()
+            # A wait for GitHub's budget ends when the pass is asked to stop.
+            client = github.GitHubClient(tokens, should_stop=lambda: self._stopping.is_set()) if tokens else None
+        self.client: Optional[Any] = client
+        if satori_client is None and options.satori_sync:
+            satori_client = satori.SatoriClient(cli=options.satori_cli, profile=options.satori_profile)
+        self.satori_client = satori_client if options.satori_sync else None
+        self.claude = claude or ClaudeCLI()
+        self.build = scanner_build(options.scanner)
+        self._stopping = threading.Event()
+        self._hard = threading.Event()
+        self._stop_reason = ""
+        self._failed = False
+        self.machine = resources.Machine(self.store.root if self.store.root.exists() else self.store.root.parent)
+        self.static_gate = resources.Gate(options.static_slots)
+        self.verify_gate = resources.Gate(options.verify_slots)
+        self.pool = resources.Pool(options.pool)
+        self.fresh: "queue.Queue[discover.RepoCandidate]" = queue.Queue(maxsize=400)
+        self.to_clone: "queue.Queue[Job]" = queue.Queue(maxsize=40)
+        self.to_verify: "queue.Queue[Job]" = queue.Queue()
+        self.to_review: "queue.Queue[Job]" = queue.Queue()
+        self._active: Dict[str, int] = {"precheck": 0, "clone": 0, "static": 0, "verify": 0, "review": 0}
+        self._active_lock = threading.Lock()
+        self._discovery_done = threading.Event()
+        self._seen: set = set()
+        self._seen_lock = threading.Lock()
+        self._control_request = -1
+        self._discovering = "starting"
+        self.pipeline: Optional[Pipeline] = None
+
+    # -- stop -------------------------------------------------------------------------
+    def stopping(self) -> bool:
+        return self._stopping.is_set()
+
+    def hard(self) -> bool:
+        return self._hard.is_set()
+
+    def request_stop(self, reason: str) -> None:
+        if not self._stopping.is_set():
+            self._stop_reason = reason
+            self._stopping.set()
+            self.store.emit("run_stopping", reason=reason)
+            self.say("stopping: %s" % reason)
+
+    def _on_signal(self, signum: int, _frame: Any) -> None:
+        if self._stopping.is_set():
+            self._hard.set()
+            self.say("second signal: stopping the work in flight")
+        else:
+            self.request_stop("signal %d" % signum)
+
+    # -- bookkeeping ------------------------------------------------------------------
+    def _enter(self, lane: str) -> None:
+        with self._active_lock:
+            self._active[lane] += 1
+
+    def _leave(self, lane: str) -> None:
+        with self._active_lock:
+            self._active[lane] -= 1
+
+    def _busy(self, *lanes: str) -> int:
+        with self._active_lock:
+            return sum(self._active[lane] for lane in lanes)
+
+    def _put(self, target: "queue.Queue[Any]", item: Any) -> bool:
+        while not self.stopping():
+            try:
+                target.put(item, timeout=1.0)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _guarded(self, lane: str, job: Job, work: Callable[[], None]) -> None:
+        """Run one job's stage; a defect in a stage costs that repository, not the pass."""
+        assert self.pipeline is not None
+        self._enter(lane)
+        try:
+            work()
+        except Exception as error:  # noqa: BLE001
+            self.pipeline.log("error", "%s of %s failed: %s: %s" % (lane, job.name, type(error).__name__, error))
+            try:
+                self.pipeline.finish(job, "infrastructure", error=type(error).__name__)
+            except Exception:  # noqa: BLE001
+                self.pipeline.release(job)
+        finally:
+            self._leave(lane)
+
+    # -- discovery --------------------------------------------------------------------
+    def _offer(self, batch: List[discover.RepoCandidate]) -> None:
+        for candidate in batch:
+            key = candidate.full_name.casefold()
+            with self._seen_lock:
+                if key in self._seen:
+                    continue
+                self._seen.add(key)
+            if not self._put(self.fresh, candidate):
+                return
+
+    def _walk(self, terms: str, license: str = "") -> int:
+        """One walk of the window for one search. Returns how many candidates it handed over."""
+        assert self.client is not None and self.pipeline is not None
+        options = self.options
+        since = util.parse_since(options.since)
+        until = util.parse_timestamp(options.until) if options.until else None
+        found = discover.DiscoveryOptions(language=options.language, since=since, until=until, min_stars=options.min_stars,
+                                          max_size_kb=options.max_size_kb, limit=options.limit, terms=terms,
+                                          license=license)
+        handed = [0]
+
+        def on_batch(batch: List[discover.RepoCandidate]) -> None:
+            handed[0] += len(batch)
+            self._offer(batch)
+
+        def on_reject(candidate: discover.RepoCandidate, reason: str) -> None:
+            self.store.emit("repo_skipped", repository=candidate.full_name, stage="discovery", reason=reason)
+
+        def on_window(a: Any, b: Any, total: int, kept: int) -> None:
+            self.store.emit("discovery_window", since=util.github_time(a), until=util.github_time(b), total=total,
+                            kept=kept, terms=terms or None, license=license or None)
+
+        coverage = None
+        name = "-".join(part for part in (terms, license) if part)
+        path = self.store.path("discovery-%s.json" % name) if name else self.store.path(state.DISCOVERY_NAME)
+        if not options.limit:
+            coverage = discover.Coverage.load(path, discover.discovery_query(found), since)
+        discover.discover(self.client, found, should_stop=self.stopping, on_batch=on_batch, coverage=coverage,
+                          on_covered=(lambda walked: walked.save(path)) if coverage is not None else None,
+                          on_window=on_window, on_reject=on_reject)
+        return handed[0]
+
+    def _from_file(self) -> None:
+        assert self.client is not None and self.pipeline is not None
+        with open(str(self.options.repos_file), "r", encoding="utf-8") as handle:
+            named = discover.parse_repos_lines(handle)
+        for candidate in named:
+            if self.stopping():
+                return
+            try:
+                item = self.client.get_json("/repos/%s" % candidate.full_name)
+                candidate = discover.RepoCandidate.from_api_item(item)
+            except github.GitHubError as error:
+                self.store.emit("repo_skipped", repository=candidate.full_name, stage="discovery", reason="not-found",
+                                detail=util.redact(str(error), self.client.secrets))
+                continue
+            self._offer([candidate])
+
+    def _discovery_loop(self) -> None:
+        assert self.pipeline is not None
+        options = self.options
+        # The targeted words under the two most used licenses first, then under the others,
+        # then every Rust repository: the order in which a walk is likely to find a service.
+        searched = [term for term in options.terms if term]
+        licenses = list(options.licenses) or [""]
+        phases = [(term, license) for license in licenses[:2] for term in searched]
+        phases += [(term, license) for license in licenses[2:] for term in searched]
+        if options.sweep:
+            phases += [("", license) for license in licenses]
+        try:
+            while not self.stopping():
+                handed = 0
+                if options.repos_file:
+                    self._from_file()
+                else:
+                    for terms, license in phases:
+                        if self.stopping():
+                            break
+                        self._discovering = "%s %s" % (terms or "every repository", license or "any license")
+                        try:
+                            handed += self._walk(terms, license)
+                        except github.RateLimited as limited:
+                            self.pipeline.log("warning", "discovery waits %.0f s for GitHub's search budget" % limited.wait)
+                            self._stopping.wait(min(max(limited.wait, 30.0), 900.0))
+                        except (github.GitHubError, OSError) as error:
+                            self.pipeline.log("warning", "discovery of %r (%s) failed: %s" % (terms or "all", license or "any license", error))
+                            self._stopping.wait(60.0)
+                if options.once or options.repos_file or options.limit:
+                    break
+                self._discovering = "waiting for new pushes"
+                with self._seen_lock:
+                    # A repository pushed again is offered again by a later walk.
+                    self._seen.clear()
+                self._stopping.wait(REWALK_S if handed == 0 else 60.0)
+        except Exception as error:  # noqa: BLE001
+            self.pipeline.log("error", "discovery stopped: %s: %s" % (type(error).__name__, error))
+        finally:
+            self._discovering = "finished"
+            self._discovery_done.set()
+
+    # -- lanes ------------------------------------------------------------------------
+    def _precheck_loop(self) -> None:
+        assert self.pipeline is not None
+        while not self.stopping():
+            try:
+                candidate = self.fresh.get(timeout=1.0)
+            except queue.Empty:
+                continue
+            job = self.pipeline.new_job(candidate)
+
+            def work(job: Job = job) -> None:
+                assert self.pipeline is not None
+                if self.pipeline.precheck(job):
+                    self._put(self.to_clone, job)
+
+            self._guarded("precheck", job, work)
+
+    def _clone_loop(self) -> None:
+        assert self.pipeline is not None
+        while not self.stopping():
+            try:
+                job = self.to_clone.get(timeout=1.0)
+            except queue.Empty:
+                continue
+
+            def work(job: Job = job) -> None:
+                assert self.pipeline is not None
+                if not self.pipeline.prepare(job):
+                    return
+                evicted = self.pool.put(job.priority, job)
+                if evicted is not None:
+                    self.store.emit("repo_deferred", repository=evicted.name, reason="pool-full")
+                    self.pipeline.release(evicted)
+
+            self._guarded("clone", job, work)
+
+    def _admit(self) -> bool:
+        return not self.machine.busy()
+
+    def _static_loop(self) -> None:
+        assert self.pipeline is not None
+        while self.static_gate.acquire(self.stopping, self._admit):
+            try:
+                job = self.pool.pop(self.stopping)
+                if job is None:
+                    return
+
+                def work(job: Job = job) -> None:
+                    assert self.pipeline is not None
+                    outcome = self.pipeline.static(job)
+                    if outcome is None:
+                        self.to_verify.put(job)
+                    else:
+                        self.pipeline.finish(job, outcome)
+
+                self._guarded("static", job, work)
+            finally:
+                self.static_gate.release()
+
+    def _upstream_idle(self, *lanes: str) -> bool:
+        return self.stopping() and self._busy(*lanes) == 0
+
+    def _verify_loop(self) -> None:
+        assert self.pipeline is not None
+
+        def done() -> bool:
+            return self.hard() or (self._upstream_idle("static") and self.to_verify.empty())
+
+        while self.verify_gate.acquire(done, self._admit):
+            try:
+                try:
+                    job = self.to_verify.get(timeout=1.0)
+                except queue.Empty:
+                    continue
+
+                def work(job: Job = job) -> None:
+                    assert self.pipeline is not None
+                    outcome = self.pipeline.verify(job)
+                    if outcome is None:
+                        self.to_review.put(job)
+                    else:
+                        self.pipeline.finish(job, outcome)
+
+                self._guarded("verify", job, work)
+            finally:
+                self.verify_gate.release()
+
+    def _review_loop(self) -> None:
+        assert self.pipeline is not None
+        while not self.hard():
+            try:
+                job = self.to_review.get(timeout=1.0)
+            except queue.Empty:
+                if self._upstream_idle("static", "verify") and self.to_verify.empty():
+                    return
+                continue
+
+            def work(job: Job = job) -> None:
+                assert self.pipeline is not None
+                outcome = self.pipeline.review(job)
+                if outcome is None:
+                    outcome = self.pipeline.sync(job)
+                self.pipeline.finish(job, outcome)
+
+            self._guarded("review", job, work)
+
+    # -- supervision ------------------------------------------------------------------
+    def _apply_control(self) -> None:
+        control = self.store.control()
+        request = control.get("request")
+        if not isinstance(request, int) or request == self._control_request:
+            return
+        self._control_request = request
+        for lane, gate, default in (("static", self.static_gate, self.options.static_slots),
+                                    ("verify", self.verify_gate, self.options.verify_slots)):
+            wanted = control.get(lane)
+            limit = default if wanted is None else wanted
+            if isinstance(limit, int) and 0 <= limit <= LANE_THREADS and limit != gate.limit:
+                gate.set_limit(limit)
+                self.store.emit("log", level="info", message="%s slots set to %d" % (lane, limit))
+
+    def _resources_event(self) -> None:
+        sample = self.machine.sample()
+        self.store.emit(
+            "resources", **sample,
+            slots={"static": self.static_gate.limit, "verify": self.verify_gate.limit},
+            running={"static": self._busy("static"), "verify": self._busy("verify"), "review": self._busy("review"),
+                     "clone": self._busy("clone")},
+            queued={"static": len(self.pool), "verify": self.to_verify.qsize(), "review": self.to_review.qsize(),
+                    "clone": self.to_clone.qsize(), "fresh": self.fresh.qsize()},
+            github=self.client.rate_summary() if self.client is not None else None,
+            discovery=self._discovering, control_request=self._control_request if self._control_request >= 0 else None)
+
+    def _idle(self) -> bool:
+        return (self._discovery_done.is_set() and self.fresh.empty() and self.to_clone.empty() and len(self.pool) == 0
+                and self.to_verify.empty() and self.to_review.empty()
+                and self._busy("precheck", "clone", "static", "verify", "review") == 0)
+
+    def _clean_stale(self) -> None:
+        """Remove what dead passes of this state directory left: checkouts and Docker objects."""
+        assert self.pipeline is not None
+        runs = self.store.root / state.RUNS_DIR
+        for run in runs.iterdir() if runs.is_dir() else []:
+            if run.name != self.store.run_id:
+                shutil.rmtree(str(run / "checkouts"), ignore_errors=True)
+        removed = resources.docker_cleanup(self.pipeline.label_prefix)
+        if removed:
+            self.pipeline.log("info", "removed %d Docker object(s) an earlier pass left" % removed)
+
+    # -- the pass ---------------------------------------------------------------------
+    def preflight_report(self) -> preflight.Report:
+        return preflight.run(self.options, client=self.client, satori_client=self.satori_client, claude=self.claude)
+
+    def run(self) -> int:
+        try:
+            self.store.acquire()
+        except state.LockHeld as held:
+            self.say("error: %s" % held)
+            return EXIT_LOCKED
+        try:
+            return self._run_locked()
+        finally:
+            self.store.release()
+            unpacked = os.environ.get("RUSTSPECTOR_ONLINE_UNPACKED")
+            if unpacked and Path(unpacked).name.startswith("rustspector-online-"):
+                shutil.rmtree(unpacked, ignore_errors=True)
+
+    def _run_locked(self) -> int:
+        options = self.options
+        started = time.monotonic()
+        self.store.emit("run_started", version=VERSION, build=self.build, pid=os.getpid(), options=options.summary())
+        self.say("run %s in %s" % (self.store.run_id, self.store.root))
+        if not options.skip_preflight:
+            report = self.preflight_report()
+            self.store.emit("preflight", **report.to_dict())
+            if not report.ok:
+                self.say(report.render())
+                self.store.emit("run_finished", status="failed", summary={"reason": "preflight"})
+                return EXIT_FAILURE
+        reported = None
+        if self.satori_client is not None and not options.analyze_reported:
+            reported = satori.ReportedRepositories(self.satori_client)
+            count = reported.load()
+            if count is None:
+                self.say("error: Satori did not list its repositories: %s" % reported.error)
+                self.store.emit("run_finished", status="failed", summary={"reason": "satori listing: %s" % reported.error})
+                return EXIT_FAILURE
+            self.store.emit("log", level="info", message="Satori already holds %d repositories; they are not analyzed again" % count)
+        self.pipeline = Pipeline(options, self.store, self.client, stop=self.stopping, hard_stop=self.hard,
+                                 build=self.build, satori_client=self.satori_client, reported=reported,
+                                 claude=self.claude, request_stop=self.request_stop)
+        self._clean_stale()
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(signum, self._on_signal)
+
+        threads: List[threading.Thread] = []
+
+        def start(target: Callable[[], None], name: str, count: int = 1) -> None:
+            for index in range(count):
+                thread = threading.Thread(target=target, name="%s-%d" % (name, index), daemon=True)
+                thread.start()
+                threads.append(thread)
+
+        start(self._discovery_loop, "discovery")
+        start(self._precheck_loop, "precheck", PRECHECK_WORKERS)
+        start(self._clone_loop, "clone", max(1, options.clone_workers))
+        start(self._static_loop, "static", LANE_THREADS)
+        start(self._verify_loop, "verify", LANE_THREADS)
+        start(self._review_loop, "review")
+
+        deadline = None if options.run_minutes is None else started + options.run_minutes * 60.0
+        drain = options.drain_minutes * 60.0
+        last_resources = 0.0
+        hard_at: Optional[float] = None
+        status_text = "finished"
+        self.machine.sample()
+        while True:
+            now = time.monotonic()
+            if now - last_resources >= RESOURCE_PERIOD_S:
+                last_resources = now
+                self._resources_event()
+                self._apply_control()
+                free = self.machine.latest.get("disk_free_gb")
+                if free is not None and free < options.min_free_gb and not self.stopping():
+                    self.request_stop("only %.0f GiB of disk are free (the pass stops below %.0f)" % (free, options.min_free_gb))
+            if not self.stopping():
+                if self.store.stop_requested():
+                    self.request_stop("stop requested")
+                elif deadline is not None and now >= deadline - drain:
+                    self.request_stop("the run budget of %s minutes is used" % options.run_minutes)
+                elif self._idle():
+                    break
+            else:
+                status_text = "stopped"
+                if hard_at is None:
+                    hard_at = now + drain
+                working = [thread for thread in threads if thread.is_alive() and not thread.name.startswith(
+                    ("discovery", "precheck", "clone"))]
+                if not working:
+                    break
+                if now >= hard_at and not self.hard():
+                    self.say("the drain window is over: stopping the work in flight")
+                    self._hard.set()
+                if self.hard() and now >= (hard_at or now) + 120:
+                    break
+            time.sleep(1.0)
+
+        self._stopping.set()
+        if self.hard():
+            util.kill_children()
+        for thread in threads:
+            thread.join(timeout=30)
+        for job in self.pool.drain():
+            self.pipeline.release(job)
+        for waiting in (self.to_clone, self.to_verify, self.to_review):
+            while True:
+                try:
+                    self.pipeline.release(waiting.get_nowait())
+                except queue.Empty:
+                    break
+        resources.docker_cleanup(self.pipeline.label_prefix)
+        summary = status.collect(self.store.root, scope="last")
+        util.write_json(self.store.path("summary.json"), summary)
+        self.store.emit("run_finished", status=status_text, summary=status.headline(summary),
+                        reason=self._stop_reason or None)
+        self.say(status.render(summary))
+        return EXIT_OK

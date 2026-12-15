@@ -1,0 +1,228 @@
+"""What the host has, and what this pass may take of it.
+
+The pass shares its host with other work, so it measures before it starts something
+heavy (`Machine.busy`) instead of assuming its slots are free, and it removes from Docker
+what its own children left behind, found by the label every container, network and volume
+of a job carries. It never prunes anything it did not create.
+"""
+from __future__ import annotations
+
+import heapq
+import os
+import shutil
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from . import util
+
+RUN_LABEL = "ci.satori.spector.verify-run"
+SCAN_LABEL = "ci.satori.rustspector.run"
+
+
+class Gate:
+    """A limit on concurrent work that can change while workers wait for it."""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = max(0, limit)
+        self._running = 0
+        self._condition = threading.Condition()
+
+    @property
+    def limit(self) -> int:
+        return self._limit
+
+    @property
+    def running(self) -> int:
+        return self._running
+
+    def set_limit(self, limit: int) -> None:
+        with self._condition:
+            self._limit = max(0, limit)
+            self._condition.notify_all()
+
+    def acquire(self, stop: Callable[[], bool], admit: Optional[Callable[[], bool]] = None) -> bool:
+        """Wait for a slot (and for `admit()`, when given). False when `stop()` turned true."""
+        with self._condition:
+            while True:
+                if stop():
+                    return False
+                if self._running < self._limit and (admit is None or admit()):
+                    self._running += 1
+                    return True
+                self._condition.wait(timeout=1.0)
+
+    def release(self) -> None:
+        with self._condition:
+            self._running = max(0, self._running - 1)
+            self._condition.notify_all()
+
+
+class Pool:
+    """Jobs waiting for the scan lane, best first. Over its capacity the least promising
+    job leaves: `put` returns it, so the caller can let go of its checkout."""
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = max(1, capacity)
+        self._heap: List[Tuple[float, int, Any]] = []
+        self._count = 0
+        self._condition = threading.Condition()
+
+    def __len__(self) -> int:
+        with self._condition:
+            return len(self._heap)
+
+    def put(self, priority: float, job: Any) -> Optional[Any]:
+        with self._condition:
+            self._count += 1
+            heapq.heappush(self._heap, (-priority, self._count, job))
+            evicted = None
+            if len(self._heap) > self.capacity:
+                worst = max(self._heap)
+                self._heap.remove(worst)
+                heapq.heapify(self._heap)
+                evicted = worst[2]
+            self._condition.notify()
+            return evicted
+
+    def pop(self, stop: Callable[[], bool]) -> Optional[Any]:
+        with self._condition:
+            while not self._heap:
+                if stop():
+                    return None
+                self._condition.wait(timeout=1.0)
+            if stop():
+                return None
+            return heapq.heappop(self._heap)[2]
+
+    def drain(self) -> List[Any]:
+        with self._condition:
+            jobs = [entry[2] for entry in self._heap]
+            self._heap = []
+            return jobs
+
+
+class Machine:
+    """CPU, memory and disk of this host, sampled without any dependency."""
+
+    def __init__(self, path: util.PathLike) -> None:
+        self.path = str(path)
+        self._last: Optional[Tuple[float, float]] = None
+        self._lock = threading.Lock()
+        self.latest: Dict[str, Any] = {}
+
+    @staticmethod
+    def _cpu_times() -> Optional[Tuple[float, float]]:
+        try:
+            with open("/proc/stat", "r", encoding="ascii") as handle:
+                fields = handle.readline().split()[1:]
+        except OSError:
+            return None
+        values = [float(value) for value in fields[:8]]
+        idle = values[3] + (values[4] if len(values) > 4 else 0.0)
+        return sum(values), idle
+
+    @staticmethod
+    def _memory() -> Tuple[Optional[float], Optional[float]]:
+        try:
+            with open("/proc/meminfo", "r", encoding="ascii") as handle:
+                table = {line.split(":")[0]: float(line.split()[1]) for line in handle if ":" in line}
+        except (OSError, ValueError, IndexError):
+            return None, None
+        total = table.get("MemTotal")
+        available = table.get("MemAvailable")
+        if total is None or available is None:
+            return None, None
+        return (total - available) / 1048576.0, total / 1048576.0
+
+    def sample(self) -> Dict[str, Any]:
+        with self._lock:
+            cpu = None
+            times = self._cpu_times()
+            if times is not None and self._last is not None:
+                total, idle = times[0] - self._last[0], times[1] - self._last[1]
+                if total > 0:
+                    cpu = max(0.0, min(1.0, 1.0 - idle / total))
+            elif times is None:
+                try:
+                    cpu = min(1.0, os.getloadavg()[0] / float(os.cpu_count() or 1))
+                except OSError:
+                    cpu = None
+            self._last = times
+            used, total_memory = self._memory()
+            try:
+                free = shutil.disk_usage(self.path).free / float(2 ** 30)
+            except OSError:
+                free = None
+            self.latest = {
+                "cpu": None if cpu is None else round(cpu, 3),
+                "mem_used_gb": None if used is None else round(used, 1),
+                "mem_total_gb": None if total_memory is None else round(total_memory, 1),
+                "disk_free_gb": None if free is None else round(free, 1),
+            }
+            return dict(self.latest)
+
+    def busy(self, *, cpu: float = 0.92, memory_free_gb: float = 12.0) -> bool:
+        """Whether something heavy should wait: the host is saturated right now."""
+        latest = self.latest
+        if latest.get("cpu") is not None and latest["cpu"] >= cpu:
+            return True
+        used, total = latest.get("mem_used_gb"), latest.get("mem_total_gb")
+        return used is not None and total is not None and total - used < memory_free_gb
+
+
+def default_slots() -> Dict[str, int]:
+    """Slots for a host this pass does not own: about a third of its processors."""
+    cpus = os.cpu_count() or 4
+    lanes = max(1, min(3, cpus // 10))
+    return {"static": lanes, "verify": lanes}
+
+
+# ------------------------------------------------------------------------------ Docker
+
+def _docker(args: List[str], timeout: float = 60.0) -> util.Finished:
+    return util.run(["docker"] + args, timeout=timeout)
+
+
+def _labelled(kind: List[str], label: str) -> List[Tuple[str, str]]:
+    """`(id, label value)` of every object of one kind that carries `label`."""
+    listed = _docker(kind + ["--filter", "label=" + label, "--format", '{{.ID}}\t{{.Label "%s"}}' % label])
+    rows = []
+    for line in listed.stdout.splitlines():
+        identifier, _, value = line.partition("\t")
+        if identifier.strip():
+            rows.append((identifier.strip(), value.strip()))
+    return rows
+
+
+def docker_cleanup(prefix: str) -> int:
+    """Remove the containers, networks and volumes whose run label starts with `prefix`
+    (one job's label, or the common start of every label of one state directory)."""
+    if not prefix:
+        return 0
+    removed = 0
+    for identifier, value in _labelled(["ps", "-a"], RUN_LABEL):
+        if value.startswith(prefix):
+            removed += _docker(["rm", "-f", "-v", identifier]).ok
+    for identifier, value in _labelled(["network", "ls"], RUN_LABEL):
+        if value.startswith(prefix):
+            removed += _docker(["network", "rm", identifier]).ok
+    volumes = _docker(["volume", "ls", "--filter", "label=" + RUN_LABEL, "--format", '{{.Name}}\t{{.Label "%s"}}' % RUN_LABEL])
+    for line in volumes.stdout.splitlines():
+        name, _, value = line.partition("\t")
+        if name.strip() and value.strip().startswith(prefix):
+            removed += _docker(["volume", "rm", "-f", name.strip()]).ok
+    return removed
+
+
+def docker_available() -> bool:
+    return _docker(["info", "--format", "{{.ServerVersion}}"], timeout=30.0).ok
+
+
+def wait_until(predicate: Callable[[], bool], stop: Callable[[], bool], poll: float = 1.0) -> bool:
+    """True once `predicate()` holds; False when `stop()` came first."""
+    while not predicate():
+        if stop():
+            return False
+        time.sleep(poll)
+    return True

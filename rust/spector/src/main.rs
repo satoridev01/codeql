@@ -15,6 +15,7 @@ mod instrument;
 mod license;
 mod marker;
 mod model;
+mod online;
 mod progress;
 mod project;
 mod report;
@@ -56,6 +57,13 @@ enum Commands {
     Replay(ReplayArgs),
     /// List the HTTP entry points recovered from the source
     Routes { path: PathBuf },
+    /// Research recently pushed public repositories autonomously
+    #[command(disable_help_flag = true)]
+    Online {
+        /// Options of the online controller (`rustspector online --help` lists them)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Download the pinned CodeQL bundle
     InstallCodeql,
     /// Build the sandbox image when it is missing and print its tag
@@ -286,6 +294,7 @@ fn run() -> ExitCode {
         Commands::Verify(args) => verify_command(args),
         Commands::Replay(args) => replay(args),
         Commands::Routes { path } => routes_command(&path),
+        Commands::Online { args } => online::run(&args),
         Commands::InstallCodeql => codeql::install_bundle().map(|binary| {
             println!("{}", binary.display());
             0

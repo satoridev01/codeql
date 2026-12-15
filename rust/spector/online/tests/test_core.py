@@ -1,0 +1,299 @@
+"""The shared base of the controller: files, the state directory, the ranking pool, the
+pre-screen, the stage helpers and the status report."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from rsonline import pipeline, resources, screen, state, status, util
+
+
+class UtilTests(unittest.TestCase):
+    def test_durations_and_times_are_strict(self):
+        self.assertEqual(util.parse_duration("1h30m").total_seconds(), 5400)
+        for bad in ("", "24", "-1h", "1.5h", "1y", "0s"):
+            with self.assertRaises(ValueError):
+                util.parse_duration(bad)
+        moment = util.parse_timestamp("2026-12-15T10:00:00Z")
+        self.assertEqual(util.github_time(moment), "2026-12-15T10:00:00Z")
+        self.assertEqual(util.github_time(util.parse_since("2h", moment)), "2026-12-15T08:00:00Z")
+        self.assertEqual(util.parse_since("2026-12-01", moment).day, 1)
+
+    def test_redaction_covers_given_secrets_and_token_shapes(self):
+        text = util.redact("a ghp_abcdefghijklmnopqrstuvwxyz0123 b hunter2secret c", ["hunter2secret"])
+        self.assertNotIn("ghp_", text)
+        self.assertNotIn("hunter2secret", text)
+
+    def test_a_child_is_stopped_with_its_group_at_the_limit(self):
+        started = time.monotonic()
+        finished = util.run([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.5)
+        self.assertTrue(finished.timed_out)
+        self.assertFalse(finished.ok)
+        self.assertLess(time.monotonic() - started, 15)
+
+    def test_a_child_reports_its_lines_and_can_be_stopped(self):
+        lines = []
+        finished = util.run([sys.executable, "-c", "import sys; print('out'); print('one', file=sys.stderr); print('two', file=sys.stderr)"],
+                            timeout=20, on_stderr_line=lines.append)
+        self.assertTrue(finished.ok)
+        self.assertEqual(finished.stdout.strip(), "out")
+        self.assertEqual(lines, ["one", "two"])
+        stopped = util.run([sys.executable, "-c", "import time; time.sleep(30)"], timeout=30, stop=lambda: True)
+        self.assertTrue(stopped.stopped)
+
+    def test_the_child_environment_carries_no_credentials(self):
+        os.environ["RSONLINE_TEST_TOKEN"] = "x"
+        try:
+            env = util.child_env({"KEPT": "1"})
+        finally:
+            del os.environ["RSONLINE_TEST_TOKEN"]
+        self.assertNotIn("RSONLINE_TEST_TOKEN", env)
+        self.assertEqual(env["KEPT"], "1")
+
+    def test_json_files_are_replaced_whole(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "a" / "b.json"
+            util.write_json(path, {"x": 1})
+            util.write_json(path, {"x": 2})
+            self.assertEqual(util.read_json(path), {"x": 2})
+            self.assertEqual(util.read_json(Path(directory) / "missing.json", 7), 7)
+            self.assertEqual(sorted(os.listdir(path.parent)), ["b.json"])
+
+
+class TransferTests(unittest.TestCase):
+    def test_a_compressed_answer_is_expanded_within_a_bound(self):
+        import gzip
+
+        from rsonline import github
+
+        packed = gzip.compress(b"x" * 100000)
+        self.assertEqual(github._inflate(packed, 1 << 20), (b"x" * 100000, True))
+        data, whole = github._inflate(packed, 500)
+        self.assertEqual((len(data), whole), (500, False), "a small answer cannot expand without bound")
+        data, whole = github._inflate(packed[: len(packed) // 2], 1 << 20)
+        self.assertEqual((data[:10], whole), (b"x" * 10, False), "a body cut short is not taken for the whole")
+        with self.assertRaises(OSError):
+            github._inflate(b"not gzip at all", 100)
+
+
+class StateTests(unittest.TestCase):
+    def test_one_pass_at_a_time(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = state.StateDir(directory)
+            run = first.acquire()
+            with self.assertRaises(state.LockHeld) as held:
+                state.StateDir(directory).acquire()
+            self.assertEqual(held.exception.holder.get("run_id"), run)
+            self.assertEqual(state.StateDir(directory).holder().get("pid"), os.getpid())
+            first.release()
+            self.assertEqual(state.StateDir(directory).holder(), {})
+            second = state.StateDir(directory)
+            self.assertNotEqual(second.acquire(), "")
+            second.release()
+
+    def test_events_are_whole_lines_a_follower_reads_incrementally(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = state.StateDir(directory)
+            store.acquire()
+            follower = state.follow_events(store.path(state.EVENTS_NAME))
+            self.assertEqual(next(follower), [])
+            store.emit("log", level="info", message="one", absent=None)
+            batch = next(follower)
+            self.assertEqual([event["message"] for event in batch], ["one"])
+            self.assertNotIn("absent", batch[0])
+            threads = [threading.Thread(target=lambda: [store.emit("log", message="x" * 300) for _ in range(50)]) for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(len(next(follower)), 200)
+            store.release()
+
+    def test_the_ledger_decides_what_is_analyzed_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = state.StateDir(directory)
+            store.acquire()
+            old, new = "2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z"
+            store.record("o/scanned", "no-candidates", pushed_at=old)
+            store.record("o/cheap", "no-web-framework", pushed_at=old)
+            store.record("o/broken", "clone-failed", pushed_at=old)
+            store.record("o/synced", "synced", pushed_at=old)
+            self.assertFalse(store.completed("o/unknown"))
+            self.assertTrue(store.completed("O/Scanned", old))
+            self.assertTrue(store.completed("o/scanned", new), "a scan is not repeated at every push")
+            self.assertFalse(store.completed("o/scanned", new, at=time.time() + state.RESCAN_AFTER_S + 60))
+            self.assertFalse(store.completed("o/cheap", new))
+            self.assertTrue(store.completed("o/cheap", old))
+            self.assertFalse(store.completed("o/broken", old), "a failure of this host is retried")
+            self.assertTrue(store.completed("o/synced", new, at=time.time() + 10 * state.RESCAN_AFTER_S))
+            store.release()
+            again = state.StateDir(directory)
+            self.assertTrue(again.completed("o/scanned", old))
+            self.assertEqual(again.ledger_size(), 4)
+
+    def test_directory_names_cannot_leave_their_parent(self):
+        self.assertEqual(state.repo_dirname("owner/repo"), "owner__repo")
+        hostile = state.repo_dirname("../../etc/passwd")
+        self.assertNotIn("/", hostile)
+        self.assertFalse(hostile.startswith("."))
+        self.assertNotEqual(state.repo_dirname("a/b c"), state.repo_dirname("a/b_c"))
+
+
+class ResourceTests(unittest.TestCase):
+    def test_the_pool_serves_the_best_and_drops_the_worst(self):
+        pool = resources.Pool(2)
+        self.assertIsNone(pool.put(1, "low"))
+        self.assertIsNone(pool.put(5, "high"))
+        self.assertEqual(pool.put(3, "middle"), "low")
+        self.assertEqual(pool.put(0, "worst"), "worst")
+        self.assertEqual(pool.pop(lambda: False), "high")
+        self.assertEqual(pool.pop(lambda: False), "middle")
+        self.assertIsNone(pool.pop(lambda: True))
+
+    def test_a_gate_follows_its_limit(self):
+        gate = resources.Gate(1)
+        self.assertTrue(gate.acquire(lambda: False))
+        self.assertFalse(gate.acquire(lambda: True))
+        gate.set_limit(2)
+        self.assertTrue(gate.acquire(lambda: False))
+        self.assertEqual(gate.running, 2)
+        gate.release()
+        gate.release()
+        self.assertFalse(gate.acquire(lambda: True, admit=lambda: False), "admission can hold a free slot")
+
+    def test_the_machine_reports_disk_everywhere(self):
+        with tempfile.TemporaryDirectory() as directory:
+            machine = resources.Machine(directory)
+            machine.sample()
+            self.assertIsInstance(machine.sample()["disk_free_gb"], float)
+            self.assertIn(machine.busy(cpu=2.0, memory_free_gb=0.0), (False,))
+
+
+class ScreenTests(unittest.TestCase):
+    def tree(self, files):
+        directory = tempfile.mkdtemp()
+        for name, text in files.items():
+            path = Path(directory) / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        return Path(directory)
+
+    def test_a_tree_without_sink_apis_is_not_worth_a_scan(self):
+        root = self.tree({"src/main.rs": "async fn hello(Query(q): Query<Q>) -> String { q.name }\n"})
+        found = screen.screen(root)
+        self.assertEqual(found.score, 0)
+        self.assertEqual(screen.skip_reason(found), "no-sink-apis")
+        self.assertEqual(screen.skip_reason(screen.screen(self.tree({"README.md": "x"}))), "empty")
+
+    def test_a_library_has_no_program_to_start(self):
+        library = self.tree({"src/lib.rs": "pub async fn get(Path(name): Path<String>) { std::fs::read_to_string(name); }\n",
+                             "examples/demo/src/main.rs": "fn main() {}\n"})
+        self.assertEqual(screen.skip_reason(screen.screen(library)), "library")
+        nested = self.tree({"server/src/bin/api.rs": "async fn get(Path(name): Path<String>) { std::fs::read_to_string(name); }\n"})
+        self.assertIsNone(screen.skip_reason(screen.screen(nested)))
+
+    def test_sinks_beside_handlers_rank_higher(self):
+        near = screen.screen(self.tree({"src/main.rs": "async fn get(Path(name): Path<String>) { std::fs::read_to_string(name); }\n"}))
+        far = screen.screen(self.tree({"src/main.rs": "async fn get(Path(name): Path<String>) {}\n",
+                                       "src/store.rs": "fn load() { std::fs::read_to_string(\"x\"); }\n"}))
+        self.assertGreater(near.score, far.score)
+        self.assertIsNone(screen.skip_reason(far))
+        sql = screen.screen(self.tree({"src/db.rs": "async fn f(Query(q): Query<Q>) { sqlx::query(&format!(\"SELECT * FROM t WHERE n = '{}'\", q.n)).fetch_all(&p).await; }\n"}))
+        self.assertEqual(sql.sql_format, 1)
+        self.assertGreater(sql.score, near.score)
+
+    def test_tests_and_vendored_code_are_not_the_program(self):
+        root = self.tree({"tests/it.rs": "fn t() { std::process::Command::new(\"ls\"); }\n",
+                          "vendor/x/src/lib.rs": "fn t() { std::fs::read(\"a\"); }\n", "src/lib.rs": "pub fn a() {}\n"})
+        self.assertEqual(screen.screen(root).families, {})
+
+    def test_projects_vulnerable_on_purpose_are_recognized(self):
+        root = self.tree({"README.md": "# Shop\nThis app is intentionally vulnerable, for workshops.\n"})
+        self.assertIn("README.md", screen.intentionally_vulnerable(root, "o/shop") or "")
+        self.assertIsNotNone(screen.intentionally_vulnerable(self.tree({}), "o/sql-injection-demo"))
+        self.assertIsNone(screen.intentionally_vulnerable(self.tree({"README.md": "# Shop\nA shop.\n"}), "o/shop", "An API"))
+
+
+class PipelineHelperTests(unittest.TestCase):
+    def test_what_can_be_driven_and_why_not(self):
+        base = {"class": "path-traversal", "severity": "high", "entry": {"kind": "http", "method": "GET", "route": "/f"},
+                "source": {"kind": "http"}}
+        self.assertIsNone(pipeline.is_drivable(base, "medium"))
+        self.assertEqual(pipeline.is_drivable(dict(base, severity="low"), "medium"), "below-severity:path-traversal")
+        self.assertEqual(pipeline.is_drivable(dict(base, **{"class": "xss"}), "medium"), "no-oracle:xss")
+        self.assertEqual(pipeline.is_drivable(dict(base, entry=None, source={"kind": "commandargs"}), "medium"),
+                         "no-entry-point:path-traversal:commandargs")
+
+    def test_reasons_count_together_across_repositories(self):
+        one = pipeline.reason_tag("the project does not compile:\nerror[E0432]: unresolved import `foo::bar`\n --> src/a.rs:3:5")
+        two = pipeline.reason_tag("the project does not compile:\nerror: could not find `x`")
+        self.assertEqual(one, two)
+        self.assertEqual(pipeline.reason_tag("the program did not listen within 90 s:\nlogs"),
+                         pipeline.reason_tag("the program did not listen within 120 s:\nother"))
+        self.assertEqual(pipeline.reason_tag(None), "no reason given")
+
+    def test_the_build_state_is_read_from_the_adapter_reasons(self):
+        def finding(outcome, reason=None):
+            return {"exploitation": {"outcome": outcome, "reason": reason}}
+        self.assertEqual(pipeline.build_state([finding("verified")]), "ok")
+        self.assertEqual(pipeline.build_state([finding("not-reproduced"), finding("skipped", "x")]), "ok")
+        self.assertEqual(pipeline.build_state([finding("skipped", "the project does not compile:\n…")]), "failed")
+        self.assertEqual(pipeline.build_state([finding("skipped", "the dependencies could not be downloaded:\n…")]), "fetch")
+        self.assertEqual(pipeline.build_state([finding("skipped", "the build did not finish within 1500 s")]), "timeout")
+        self.assertEqual(pipeline.build_state([finding("skipped", "the program exited before it listened:\n…")]), "start")
+        self.assertEqual(pipeline.build_state([]), "none")
+
+
+class StatusTests(unittest.TestCase):
+    def test_the_report_counts_the_last_pass_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = state.StateDir(directory)
+            store.acquire()
+            store.emit("run_started", version="0", build="0", options={})
+            store.emit("repo_skipped", repository="old/one", stage="discovery", reason="unlicensed")
+            store.release()
+            store = state.StateDir(directory)
+            store.acquire()
+            store.emit("run_started", version="0.1.0", build="0.1.0+abc", options={"since": "24h"})
+            store.emit("repo_skipped", repository="a/b", stage="precheck", reason="no-web-framework")
+            store.emit("repo_queued", repository="c/d", frameworks=["axum"], score=6, families=["path"], databases=["sqlx"])
+            store.emit("stage_finished", repository="c/d", stage="static", ok=True, seconds=200.0, candidates=3, drivable=1,
+                       by_class={"path-traversal": 1, "xss": 2}, by_severity={"high": 3}, undrivable={"no-oracle:xss": 2}, complete=True)
+            store.emit("finding", repository="c/d", fingerprint="rss1-1", **{"class": "path-traversal"}, severity="high",
+                       outcome="verified", entry="GET /f", fix="proven")
+            store.emit("stage_finished", repository="c/d", stage="verify", ok=True, seconds=400.0, verified=1, build="ok")
+            store.emit("finding", repository="c/d", fingerprint="rss1-1", **{"class": "path-traversal"}, severity="high",
+                       outcome="verified", entry="GET /f", fix="proven", decision="publish_fixed")
+            store.emit("stage_finished", repository="c/d", stage="sync", ok=True, seconds=20.0, success=True, issues=1)
+            store.emit("repo_finished", repository="c/d", outcome="synced", seconds=700.0, verified=1, synced=1)
+            store.emit("run_finished", status="finished", summary={})
+            store.release()
+            summary = status.collect(directory)
+            self.assertEqual(summary["funnel"]["seen"], 2)
+            self.assertEqual(summary["funnel"]["scanned"], 1)
+            self.assertEqual(summary["static"]["undrivable"], {"no-oracle:xss": 2})
+            self.assertEqual(len(summary["verified"]), 1, "a finding reviewed later is one finding")
+            self.assertEqual(summary["decisions"], {"publish_fixed": 1})
+            self.assertEqual(summary["sync"]["issues"], 1)
+            self.assertEqual(summary["score"]["6"]["verified"], 1)
+            self.assertEqual(summary["builds_by_database"], {"sqlx": {"ok": 1}})
+            text = status.render(summary)
+            self.assertIn("publish_fixed", text)
+            self.assertIn("no-web-framework", text)
+            self.assertNotIn("old/one", json.dumps(summary))
+            self.assertEqual(status.collect(directory, "all")["funnel"]["seen"], 3)
+            self.assertEqual(status.headline(summary)["verified"], 1)
+
+    def test_an_empty_directory_reports_nothing_without_failing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertIn("FUNNEL", status.report(directory))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -127,14 +127,15 @@ Reported with the reason they are not driven:
   responses, raw sockets): no driver yet.
 
 Not built yet: service sidecars (a program that needs Postgres or Redis to boot will not
-start), authenticated routes, the online controller, and peer review. [`PLAN.txt`](PLAN.txt)
-has the order.
+start), authenticated routes, model-proposed exploit alternatives and recipe learning.
+[`PLAN.txt`](PLAN.txt) has the order.
 
 Detection gaps of the analyzer are listed there too. Two are closed on this branch: model
 rows for `Path::join(&value)`, and a taint step in the QL library for a field read through an
 implicit `Deref` (`params.field` on an actix `web::Query<T>`). The library change applies only
-when the queries run from this checkout (`--ql-root`); a release without one uses the
-bundle's precompiled queries until compiled packs ship with it.
+when the queries come from this checkout: compiled on the fly (`--ql-root`) or built once
+into packs (`scripts/build-packs.sh`, then `--packs`). Without either, the bundle's
+precompiled queries run.
 
 ## The CodeQL CLI and its license
 
@@ -183,6 +184,8 @@ rustspector replay PATH --report report.json --fingerprint rss1-…
 | `--allow-incomplete` | off | Verify even when CodeQL could not extract every file. |
 | `--threat-model M`, `--suite S`, `--no-models` | – | Passed to the analysis. |
 | `--ql-root DIR` (`RUSTSPECTOR_QL_ROOT`) | – | Compile and run the queries from this checkout instead of the bundle's precompiled pack. |
+| `--packs DIR` (`RUSTSPECTOR_PACKS`) | – | Run the queries from packs built once with `scripts/build-packs.sh`: this checkout's queries and the adapter's fact queries, compiled. Nothing is compiled during the scan. |
+| `--scan-runtime host\|docker` (`RUSTSPECTOR_SCAN_RUNTIME`) | `host` | Where CodeQL builds the database. See "Scanning code nobody has reviewed". |
 
 Exit codes: 0; 1 a finding at or above `--fail-on`; 2 a refusal the caller must resolve (no
 runtime in strict mode, no license); 3 the analysis failed or was incomplete.
@@ -194,6 +197,8 @@ Environment, as the adapter contract names it:
 | `SPECTOR_PROGRESS=1` | Print progress events on standard error after `@@SPECTOR_PROGRESS@@` |
 | `SPECTOR_PROBE_BUDGET_S` | Seconds a candidate may probe after `app_ready` without a sink signal. The first signal extends it once, to two budgets. A candidate stopped by it is `skipped`. |
 | `SPECTOR_RUN_LABEL` | Extra label on every container, network and volume |
+| `SPECTOR_BUILD_JOBS`, `SPECTOR_BUILD_MEMORY` | Processors and memory (`8g`) of a build container |
+| `SPECTOR_CPU_SHARES` | CPU weight of every container (Docker's default is 1024), for a host shared with other work |
 | `SPECTOR_IMAGE_CACHE=1` | Keep the compiled dependencies for the next run of the same dependency set |
 | `SPECTOR_DISPOSABLE=1` | This host may run repository code directly (also implied by `/.dockerenv` and `SATORI_CONTAINER=True`) |
 | `SPECTOR_FIX_RECIPES` | Read-only store of recorded fixes |
@@ -203,13 +208,106 @@ Environment, as the adapter contract names it:
 | `RUSTSPECTOR_CODEQL`, `RUSTSPECTOR_CACHE` | A CLI to use; where downloads and caches go |
 
 `rustspector clean` removes what a crashed run left in Docker; `clean --caches` also removes
-the dependency caches and the base image.
+the dependency caches and the base image. Do not run it while another `rustspector` works on
+the same host: it removes that one's containers too.
+
+### Scanning code nobody has reviewed
+
+Building a CodeQL database for Rust is not a read-only operation on the project. The
+extractor loads it the way an editor does: it compiles and runs the build scripts and loads
+the procedural macros of the project and of every dependency. On your own code that is what
+`cargo check` does anyway. On a repository nobody has read, it is running its code on the
+host.
+
+`--scan-runtime docker` moves the scan into the sandbox, in three containers:
+
+1. **fetch**: downloads the dependencies (`cargo fetch` for every manifest) with network
+   access; it compiles nothing.
+2. **extract**: builds the database with no network, no capabilities and an unprivileged
+   user. The project's code runs here.
+3. **analyze**: runs the queries, in a container in which that code never ran, and prints
+   the SARIF log. Only that log leaves the sandbox.
+
+The CodeQL distribution and the query packs are mounted read-only, so the scan cannot keep a
+compilation cache: build the packs once and pass them with `--packs`.
+
+```sh
+rust/spector/scripts/build-packs.sh ~/.cache/rustspector/built-packs     # about two minutes
+rustspector scan PATH --scan-runtime docker --packs ~/.cache/rustspector/built-packs
+```
+
+The sandbox image carries the toolchain the extractor asks for (`EXTRACTOR_TOOLCHAIN` in
+`src/codeql.rs`, checked against `rust/extractor/src/toolchain.rs` by a test) with the
+standard library's sources; `rustspector base-image` builds the image ahead of time.
+
+## Autonomous online research
+
+```sh
+rustspector online --preflight      # every account and tool, and how to fix what is missing
+rustspector online                  # a pass, with the dashboard
+```
+
+`online` discovers public Rust repositories pushed during the last 24 hours (`--since`),
+analyzes each in the sandbox, proves and fixes what it finds, has every proof reviewed by a
+second model, and, with `--satori-sync`, synchronizes the approved findings to private Satori
+reports. It never opens a public issue and never contacts a maintainer. It is the Rust member
+of the controller family that JSSpector and the PySpector fork have, and it follows their
+rules: only dynamically verified, peer-approved findings leave the host.
+
+What one repository goes through, and where it can stop:
+
+| Stage | How | Stops with |
+|---|---|---|
+| discovery | GitHub search, newest pushes first: the targeted words (`--terms`, `axum` and `actix` by default) and then every Rust repository | `fork`, `archived`, `oversized`, `unlicensed`, already settled, already known to Satori |
+| precheck | `Cargo.lock` or `Cargo.toml` over HTTP, no clone | `no-web-framework`, `unsupported-framework` |
+| clone and look | shallow clone; direct dependencies; a search of the source for the APIs the adapter has an oracle for; the disclosure channels | `intentionally-vulnerable`, `no-sink-apis`, `no-contact-channel` |
+| scan | `scan --scan-runtime docker` | `no-candidates`, `no-drivable-candidates` |
+| verify | `verify --fix` in Docker | `not-reproduced`, `not-buildable`, `not-startable` |
+| review | one adversarial verdict per verified finding (`claude`, no tools) | `held`, `false-positive` |
+| sync | one private Satori execution per repository, its issues confirmed | `synced` |
+
+Only OSI-licensed repositories are analyzed: the CodeQL terms allow nothing else.
+
+About 40,000 Rust repositories are pushed a day and a scan takes minutes, so the pass cannot
+scan them all. The cheap stages run on everything; what passes them waits in a pool ranked
+by how many of the driven APIs its source names beside request handlers, and the scan lane
+always takes the best. The least promising leave the pool when it is full and are looked at
+again by a later walk. When discovery has covered the window it waits and walks what was
+pushed since, so a pass runs until it is stopped (`--once` ends it when the window is done).
+
+**What a pass needs:** Docker, the CodeQL CLI and the built packs (`--packs`), a GitHub token
+(`GITHUB_TOKENS`, `GITHUB_TOKEN`, or one per line in `~/.config/rustspector/github-tokens`),
+the `claude` CLI for fixes and reviews, and for `--satori-sync` the `satori-v2` CLI with a
+profile (`--satori-profile` or `SATORI_PROFILE`). Every pass runs the preflight first and
+refuses to start when a check fails.
+
+```sh
+rustspector online --since 3d --packs DIR --satori-sync --satori-profile NAME --out STATE
+rustspector online --watch  --out STATE     # the dashboard of that pass, from another terminal
+rustspector online --status --out STATE     # the same numbers as text (--scope 1h, --json)
+rustspector online --stop   --out STATE     # a graceful stop: work in flight drains
+rustspector online --repos FILE --once      # these repositories instead of a search
+```
+
+`--status` is written to answer one question, where findings are lost: which stage stopped
+how many repositories and why, which classes CodeQL reports that the adapter has no oracle
+for, which entry points were not recovered, and why builds fail. `--parallel-static` and
+`--parallel-verify` set the lanes (a third of the processors by default, since the host is
+usually shared), `--cpu-shares` the weight of every container, and `--min-free-gb` the free
+disk below which the pass stops safely.
+
+The state directory (`--out`) holds the events, the ledger of settled repositories and, under
+`runs/`, the private evidence of each pass: checkouts, reports, logs and peer reviews. They
+name third-party projects and their unfixed vulnerabilities; never commit or share it. The
+controller is in [`online/`](online/) ([`DESIGN.md`](online/DESIGN.md) has the stages, the
+state directory and the events), embedded in the binary and unpacked when a pass starts.
 
 ## Tests
 
 ```sh
 cargo test --manifest-path rust/spector/Cargo.toml      # unit tests, no CodeQL or Docker needed
 rust/spector/scripts/e2e.sh                             # the fixtures through a real runtime
+(cd rust/spector/online && python3 -m unittest discover -s tests -p 'test_*.py')   # the controller
 ```
 
 [`tests/fixtures/apps`](tests/fixtures/apps) holds two deliberately vulnerable services, one
