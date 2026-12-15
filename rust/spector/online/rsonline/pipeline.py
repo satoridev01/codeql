@@ -348,7 +348,7 @@ class Pipeline:
         job.priority = job.screened.score * 10 + (job.candidate.web_hint or 0) * 2 + min(stars, 50) / 50.0
         self.emit("repo_queued", repository=job.name, frameworks=list(job.manifests.supported), stars=stars,
                   size_kb=cloned.size_kb, pushed_at=job.candidate.pushed_at, license=job.candidate.license,
-                  score=job.screened.score, families=sorted(job.screened.families),
+                  score=job.screened.score, families=sorted(job.screened.families), direct=list(job.screened.direct),
                   databases=list(job.manifests.databases))
         return True
 

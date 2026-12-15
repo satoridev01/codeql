@@ -78,6 +78,9 @@ class Screen:
     shell_string: int = 0
     #: `main.rs` files and files of a `src/bin` directory: programs that can be started.
     binaries: int = 0
+    #: families named in the body of a function that takes a request extractor: the shape
+    #: of the flows the adapter proves (a parameter of a handler reaching the API directly)
+    direct: Tuple[str, ...] = ()
 
     @property
     def score(self) -> int:
@@ -86,6 +89,7 @@ class Screen:
             return 0
         near = set(self.with_handlers)
         total = sum(3 if family in near else 1 for family in self.families)
+        total += 4 * len(self.direct)
         if self.sql_format and "sql" in self.families:
             total += 2
         if self.shell_string and "command" in self.families:
@@ -95,7 +99,8 @@ class Screen:
     def to_dict(self) -> Dict[str, object]:
         return {"files": self.files, "families": dict(self.families), "with_handlers": list(self.with_handlers),
                 "handler_files": self.handler_files, "sql_format": self.sql_format,
-                "shell_string": self.shell_string, "binaries": self.binaries, "score": self.score}
+                "shell_string": self.shell_string, "binaries": self.binaries, "direct": list(self.direct),
+                "score": self.score}
 
 
 def source_files(root: Path) -> List[Path]:
@@ -111,9 +116,49 @@ def source_files(root: Path) -> List[Path]:
     return found
 
 
+_FUNCTION = re.compile(r"\bfn\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^(){};]{0,300}>)?\s*\(")
+#: A parameter that is a request extractor.
+_EXTRACTOR = re.compile(
+    r"\b(?:Query|Path|Json|Form|Multipart|RawQuery)\s*<|\bMultipart\b|\bweb::(?:Query|Path|Json|Form|Bytes|Payload)\b|"
+    r"\bHttpRequest\b")
+MAX_BODY_CHARS = 20000
+
+
+def _closing(text: str, start: int, opening: str, closing: str, limit: int) -> int:
+    """The index of the bracket that closes the one at `start`, or -1 within `limit` characters.
+    Brackets inside strings and comments are counted too: this ranks, it does not parse."""
+    depth = 0
+    for index in range(start, min(len(text), start + limit)):
+        character = text[index]
+        if character == opening:
+            depth += 1
+        elif character == closing:
+            depth -= 1
+            if depth == 0:
+                return index
+    return -1
+
+
+def handler_bodies(text: str) -> List[str]:
+    """The bodies of the functions whose parameters include a request extractor."""
+    bodies: List[str] = []
+    for found in _FUNCTION.finditer(text):
+        parameters_end = _closing(text, found.end() - 1, "(", ")", 4000)
+        if parameters_end < 0 or not _EXTRACTOR.search(text, found.end(), parameters_end):
+            continue
+        brace = text.find("{", parameters_end)
+        semicolon = text.find(";", parameters_end)
+        if brace < 0 or (0 <= semicolon < brace):
+            continue
+        body_end = _closing(text, brace, "{", "}", MAX_BODY_CHARS)
+        bodies.append(text[brace:body_end + 1] if body_end > 0 else text[brace:brace + MAX_BODY_CHARS])
+    return bodies
+
+
 def screen(root: Path) -> Screen:
     result = Screen()
     near: set = set()
+    direct: set = set()
     for path in source_files(root):
         try:
             if path.is_symlink() or path.stat().st_size > MAX_FILE_BYTES:
@@ -126,14 +171,18 @@ def screen(root: Path) -> Screen:
             result.binaries += 1
         serves = bool(HANDLER.search(text))
         result.handler_files += serves
-        for family, pattern in FAMILIES.items():
-            if pattern.search(text):
-                result.families[family] = result.families.get(family, 0) + 1
-                if serves:
-                    near.add(family)
+        named = [family for family, pattern in FAMILIES.items() if pattern.search(text)]
+        for family in named:
+            result.families[family] = result.families.get(family, 0) + 1
+            if serves:
+                near.add(family)
+        if serves and named and len(direct) < len(FAMILIES):
+            for body in handler_bodies(text):
+                direct.update(family for family in named if FAMILIES[family].search(body))
         result.sql_format += bool(SQL_FORMAT.search(text))
         result.shell_string += bool(SHELL_STRING.search(text))
     result.with_handlers = tuple(sorted(near))
+    result.direct = tuple(sorted(direct))
     return result
 
 

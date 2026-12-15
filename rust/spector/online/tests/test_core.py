@@ -208,6 +208,18 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(sql.sql_format, 1)
         self.assertGreater(sql.score, near.score)
 
+    def test_a_sink_in_the_body_of_a_handler_ranks_highest(self):
+        direct = screen.screen(self.tree({"src/main.rs": (
+            "async fn download(\n    State(app): State<App>,\n    Path(name): Path<String>,\n) -> Result<String, E> {\n"
+            "    let path = app.root.join(&name);\n    if x { y } \n    Ok(tokio::fs::read_to_string(path).await?)\n}\n")}))
+        apart = screen.screen(self.tree({"src/main.rs": (
+            "async fn download(Path(name): Path<String>) -> String { load(&name) }\n"
+            "fn load(name: &str) -> String { std::fs::read_to_string(name).unwrap() }\n")}))
+        self.assertEqual((direct.direct, apart.direct), (("path",), ()))
+        self.assertGreater(direct.score, apart.score)
+        self.assertEqual(screen.handler_bodies("trait T { fn get(q: Query<Q>); }\nfn plain(a: u8) { fs::read(a); }\n"), [])
+        self.assertEqual(len(screen.handler_bodies("fn a(req: HttpRequest) { " + "{" * 50000)), 1, "an unclosed body is bounded")
+
     def test_tests_and_vendored_code_are_not_the_program(self):
         root = self.tree({"tests/it.rs": "fn t() { std::process::Command::new(\"ls\"); }\n",
                           "vendor/x/src/lib.rs": "fn t() { std::fs::read(\"a\"); }\n", "src/lib.rs": "pub fn a() {}\n"})
