@@ -18,7 +18,7 @@ use crate::progress::Progress;
 use crate::project::{self, Launch, Workspace};
 use crate::sandbox::docker::{self, DockerSandbox};
 use crate::sandbox::local::{self, LocalSandbox};
-use crate::sandbox::{Options as SandboxOptions, Sandbox, StageError, Target};
+use crate::sandbox::{services, Options as SandboxOptions, Sandbox, StageError, Target};
 use crate::util;
 
 /// A source tree larger than this is not copied into a sandbox.
@@ -311,12 +311,13 @@ fn run_group(
         return verdicts;
     }
 
-    let target = Target {
-        source: work.clone(),
-        launch: launch.clone(),
-        env: project::example_env(root, &launch.package_dir),
-        args: Vec::new(),
-    };
+    let example_env = project::example_env(root, &launch.package_dir);
+    let wanted = services::needed(root, &launch.package_dir, &launch.workspace_dir, &example_env);
+    if runtime == Runtime::Local && !wanted.is_empty() {
+        let names: Vec<&str> = wanted.iter().map(|service| service.name()).collect();
+        notes.push(format!("`{}` uses {}, which the local runtime does not provide", launch.package, names.join(" and ")));
+    }
+    let target = Target { source: work.clone(), launch: launch.clone(), env: example_env, args: Vec::new(), services: wanted };
     let created: Result<Box<dyn Sandbox>, StageError> = match runtime {
         Runtime::Local => LocalSandbox::new(target, options.sandbox.clone()).map(|sandbox| Box::new(sandbox) as Box<dyn Sandbox>),
         _ => DockerSandbox::new(target, options.sandbox.clone()).map(|sandbox| Box::new(sandbox) as Box<dyn Sandbox>),
@@ -345,6 +346,8 @@ fn run_group(
         return verdicts;
     }
     progress.event("runtime_finished", None, Some("ready"), Some(build_started.elapsed()));
+    notes.extend(sandbox.take_notes());
+    let provided = sandbox.services();
 
     let mut start_failure: Option<String> = None;
     let mut remedies = 0;
@@ -378,7 +381,7 @@ fn run_group(
                     continue;
                 }
             }
-            let Some((key, value)) = start_remedy(message, remedies) else { break };
+            let Some((key, value)) = start_remedy(message, remedies, &provided) else { break };
             remedies += 1;
             progress.debug(format!("start remedy: setting {key} and trying again"));
             sandbox.set_env(&key, &value);
@@ -412,7 +415,7 @@ fn run_group(
 
 /// A value for a setting the program said it lacks, read from its startup output. Only a
 /// missing environment variable is remedied; anything else is reported as it is.
-fn start_remedy(message: &str, used: usize) -> Option<(String, String)> {
+fn start_remedy(message: &str, used: usize, provided: &[services::Service]) -> Option<(String, String)> {
     if used >= MAX_START_REMEDIES {
         return None;
     }
@@ -432,7 +435,9 @@ fn start_remedy(message: &str, used: usize) -> Option<(String, String)> {
                 && !["RUST_BACKTRACE", "SPECTOR_SINK_LOG"].contains(word)
         })?
         .to_string();
-    let value = if name.contains("DATABASE_URL") || name.ends_with("_DSN") {
+    let value = if let Some(value) = services::value_for(provided, &name) {
+        value
+    } else if name.contains("DATABASE_URL") || name.ends_with("_DSN") {
         "sqlite::memory:".to_string()
     } else if name.ends_with("_URL") || name.ends_with("_URI") {
         "http://127.0.0.1:9".to_string()
@@ -536,13 +541,16 @@ mod tests {
 
     #[test]
     fn remedies_only_a_named_missing_variable() {
-        let (key, value) = start_remedy("thread 'main' panicked: JWT_SECRET must be set: NotPresent", 0).unwrap();
+        let (key, value) = start_remedy("thread 'main' panicked: JWT_SECRET must be set: NotPresent", 0, &[]).unwrap();
         assert_eq!(key, "JWT_SECRET");
         assert!(value.starts_with("rustspector-placeholder"));
-        let (key, value) = start_remedy("environment variable not found: DATABASE_URL", 0).unwrap();
+        let (key, value) = start_remedy("environment variable not found: DATABASE_URL", 0, &[]).unwrap();
         assert_eq!((key.as_str(), value.as_str()), ("DATABASE_URL", "sqlite::memory:"));
-        assert!(start_remedy("Address already in use (os error 98)", 0).is_none());
-        assert!(start_remedy("API_KEY must be set", MAX_START_REMEDIES).is_none());
-        assert!(start_remedy("the configuration is missing", 0).is_none());
+        assert!(start_remedy("Address already in use (os error 98)", 0, &[]).is_none());
+        assert!(start_remedy("API_KEY must be set", MAX_START_REMEDIES, &[]).is_none());
+        assert!(start_remedy("the configuration is missing", 0, &[]).is_none());
+        let with_database = [services::Service::Postgres];
+        let (_, value) = start_remedy("environment variable not found: DATABASE_URL", 0, &with_database).unwrap();
+        assert!(value.starts_with("postgres://"), "a provided database answers the variable: {value}");
     }
 }

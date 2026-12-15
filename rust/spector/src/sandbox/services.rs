@@ -1,0 +1,365 @@
+//! The services a program needs beside it to start: a database or a cache.
+//!
+//! A server that opens a connection pool before it listens exits when nothing answers, and
+//! then nothing in it can be proven. The Docker runtime therefore starts the service the
+//! project declares (from its dependencies and from the URLs of its example environment) on
+//! the sandbox's internal network, and points the program at it. The service is empty: a
+//! program that creates its schema at startup works, one that expects an existing one does
+//! not, and says so in its output.
+
+use std::path::Path;
+
+/// A service the sandbox can provide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Service {
+    Postgres,
+    Mysql,
+    Redis,
+    Mongo,
+}
+
+pub const USER: &str = "spector";
+pub const PASSWORD: &str = "spector-sandbox";
+pub const DATABASE: &str = "spector";
+
+impl Service {
+    pub const ALL: [Service; 4] = [Service::Postgres, Service::Mysql, Service::Redis, Service::Mongo];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Service::Postgres => "postgres",
+            Service::Mysql => "mysql",
+            Service::Redis => "redis",
+            Service::Mongo => "mongo",
+        }
+    }
+
+    /// The host name the program reaches it by.
+    pub fn alias(self) -> &'static str {
+        match self {
+            Service::Postgres => "spector-postgres",
+            Service::Mysql => "spector-mysql",
+            Service::Redis => "spector-redis",
+            Service::Mongo => "spector-mongo",
+        }
+    }
+
+    /// The repository of its image, and the tags tried first. An image already on the host
+    /// is preferred over a download.
+    pub fn images(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Service::Postgres => ("postgres", &["16-alpine", "16", "17-alpine", "17", "15-alpine", "15", "alpine", "latest"]),
+            Service::Mysql => ("mysql", &["8.4", "8.0", "8", "lts", "latest"]),
+            Service::Redis => ("redis", &["7-alpine", "7", "alpine", "8-alpine", "8", "latest"]),
+            Service::Mongo => ("mongo", &["7", "7.0", "8", "8.0", "6", "latest"]),
+        }
+    }
+
+    /// Environment of the service's own container.
+    pub fn container_env(self) -> Vec<(&'static str, &'static str)> {
+        match self {
+            Service::Postgres => vec![("POSTGRES_USER", USER), ("POSTGRES_PASSWORD", PASSWORD), ("POSTGRES_DB", DATABASE)],
+            Service::Mysql => vec![
+                ("MYSQL_USER", USER),
+                ("MYSQL_PASSWORD", PASSWORD),
+                ("MYSQL_DATABASE", DATABASE),
+                ("MYSQL_ROOT_PASSWORD", PASSWORD),
+            ],
+            Service::Redis | Service::Mongo => Vec::new(),
+        }
+    }
+
+    pub fn memory(self) -> &'static str {
+        match self {
+            Service::Postgres => "512m",
+            Service::Mysql => "1536m",
+            Service::Redis => "256m",
+            Service::Mongo => "1536m",
+        }
+    }
+
+    /// A command that succeeds inside the container once the service accepts connections.
+    pub fn ready(self) -> Vec<String> {
+        let command: &[&str] = match self {
+            Service::Postgres => &["pg_isready", "-q", "-h", "127.0.0.1", "-U", USER, "-d", DATABASE],
+            Service::Mysql => &["sh", "-c", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$MYSQL_ROOT_PASSWORD\" --silent"],
+            Service::Redis => &["redis-cli", "ping"],
+            Service::Mongo => &["sh", "-c", "mongosh --quiet --eval 'db.runCommand({ping:1}).ok' || mongo --quiet --eval 'db.runCommand({ping:1}).ok'"],
+        };
+        command.iter().map(|part| (*part).to_string()).collect()
+    }
+
+    pub fn port(self) -> u16 {
+        match self {
+            Service::Postgres => 5432,
+            Service::Mysql => 3306,
+            Service::Redis => 6379,
+            Service::Mongo => 27017,
+        }
+    }
+
+    /// The URL the program connects with.
+    pub fn url(self) -> String {
+        let (alias, port) = (self.alias(), self.port());
+        match self {
+            Service::Postgres => format!("postgres://{USER}:{PASSWORD}@{alias}:{port}/{DATABASE}"),
+            Service::Mysql => format!("mysql://{USER}:{PASSWORD}@{alias}:{port}/{DATABASE}"),
+            Service::Redis => format!("redis://{alias}:{port}/0"),
+            Service::Mongo => format!("mongodb://{alias}:{port}/{DATABASE}"),
+        }
+    }
+
+    /// URL schemes that name this service in a configuration value.
+    fn schemes(self) -> &'static [&'static str] {
+        match self {
+            Service::Postgres => &["postgres://", "postgresql://"],
+            Service::Mysql => &["mysql://", "mariadb://"],
+            Service::Redis => &["redis://", "rediss://"],
+            Service::Mongo => &["mongodb://", "mongodb+srv://"],
+        }
+    }
+
+    /// Variables programs commonly read it from, set when the project's own example
+    /// environment does not name one.
+    fn variables(self) -> Vec<(&'static str, String)> {
+        let (alias, port) = (self.alias().to_string(), self.port().to_string());
+        match self {
+            Service::Postgres => vec![
+                ("DATABASE_URL", self.url()),
+                ("POSTGRES_URL", self.url()),
+                ("PGHOST", alias),
+                ("PGPORT", port),
+                ("PGUSER", USER.to_string()),
+                ("PGPASSWORD", PASSWORD.to_string()),
+                ("PGDATABASE", DATABASE.to_string()),
+            ],
+            Service::Mysql => vec![("DATABASE_URL", self.url()), ("MYSQL_URL", self.url())],
+            Service::Redis => vec![("REDIS_URL", self.url()), ("REDIS_HOST", alias), ("REDIS_PORT", port)],
+            Service::Mongo => vec![("MONGODB_URI", self.url()), ("MONGODB_URL", self.url()), ("MONGO_URI", self.url()), ("MONGO_URL", self.url())],
+        }
+    }
+}
+
+/// Dependencies that mean a service whatever their features.
+const BY_CRATE: &[(&str, Service)] = &[
+    ("tokio-postgres", Service::Postgres),
+    ("postgres", Service::Postgres),
+    ("deadpool-postgres", Service::Postgres),
+    ("bb8-postgres", Service::Postgres),
+    ("sqlx-postgres", Service::Postgres),
+    ("pgvector", Service::Postgres),
+    ("mysql", Service::Mysql),
+    ("mysql_async", Service::Mysql),
+    ("sqlx-mysql", Service::Mysql),
+    ("redis", Service::Redis),
+    ("deadpool-redis", Service::Redis),
+    ("bb8-redis", Service::Redis),
+    ("fred", Service::Redis),
+    ("mongodb", Service::Mongo),
+];
+
+/// Dependencies whose features choose the database.
+const BY_FEATURE: &[&str] = &["sqlx", "diesel", "diesel-async", "sea-orm", "sea-query", "sea-orm-migration", "refinery", "tiberius"];
+
+fn of_feature(feature: &str) -> Option<Service> {
+    let feature = feature.to_ascii_lowercase();
+    if feature.contains("postgres") || feature == "pg" {
+        Some(Service::Postgres)
+    } else if feature.contains("mysql") || feature.contains("mariadb") {
+        Some(Service::Mysql)
+    } else {
+        None
+    }
+}
+
+fn dependency_tables(manifest: &toml::Value) -> Vec<&toml::value::Table> {
+    let mut places: Vec<Option<&toml::Value>> = vec![
+        manifest.get("dependencies"),
+        manifest.get("workspace").and_then(|workspace| workspace.get("dependencies")),
+    ];
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        places.extend(targets.values().map(|target| target.get("dependencies")));
+    }
+    places.into_iter().flatten().filter_map(toml::Value::as_table).collect()
+}
+
+/// The services the manifests in `texts` declare (a package's and its workspace root's).
+pub fn declared(texts: &[String]) -> Vec<Service> {
+    let mut found: Vec<Service> = Vec::new();
+    let mut add = |service: Service| {
+        if !found.contains(&service) {
+            found.push(service);
+        }
+    };
+    for text in texts {
+        let Ok(manifest) = text.parse::<toml::Value>() else { continue };
+        for table in dependency_tables(&manifest) {
+            for (declared_name, spec) in table {
+                let name = spec.get("package").and_then(toml::Value::as_str).unwrap_or(declared_name).replace('_', "-");
+                if let Some((_, service)) = BY_CRATE.iter().find(|(known, _)| known.replace('_', "-") == name) {
+                    add(*service);
+                }
+                if BY_FEATURE.contains(&name.as_str()) {
+                    let features = spec.get("features").and_then(toml::Value::as_array);
+                    for feature in features.into_iter().flatten().filter_map(toml::Value::as_str) {
+                        if let Some(service) = of_feature(feature) {
+                            add(service);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The services a program at `package_dir` needs: those its manifests declare and those the
+/// URLs of its example environment name.
+pub fn needed(root: &Path, package_dir: &str, workspace_dir: &str, example_env: &[(String, String)]) -> Vec<Service> {
+    let mut texts = Vec::new();
+    for directory in [package_dir, workspace_dir] {
+        if let Ok(text) = std::fs::read_to_string(root.join(directory).join("Cargo.toml")) {
+            if !texts.contains(&text) {
+                texts.push(text);
+            }
+        }
+    }
+    let mut found = declared(&texts);
+    for (_, value) in example_env {
+        for service in Service::ALL {
+            if service.schemes().iter().any(|scheme| value.starts_with(scheme)) && !found.contains(&service) {
+                found.push(service);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The program's environment with every service pointed at the sandbox's own: a value of the
+/// project's example environment that is a URL of a provided service is replaced by that
+/// service's URL, and the usual variable names are added where the project names none.
+/// `DATABASE_URL` goes to the first relational service.
+pub fn apply(services: &[Service], environment: &mut Vec<(String, String)>) {
+    for (_, value) in environment.iter_mut() {
+        for service in services {
+            if service.schemes().iter().any(|scheme| value.starts_with(scheme)) {
+                *value = service.url();
+            }
+        }
+    }
+    for service in services {
+        for (key, value) in service.variables() {
+            if !environment.iter().any(|(known, _)| known == key) {
+                environment.push((key.to_string(), value));
+            }
+        }
+    }
+}
+
+/// The value for a variable the program said it lacks, when a provided service answers it.
+pub fn value_for(services: &[Service], variable: &str) -> Option<String> {
+    let upper = variable.to_ascii_uppercase();
+    let wanted = if upper.contains("REDIS") {
+        Some(Service::Redis)
+    } else if upper.contains("MONGO") {
+        Some(Service::Mongo)
+    } else if upper.contains("MYSQL") || upper.contains("MARIADB") {
+        Some(Service::Mysql)
+    } else if upper.contains("POSTGRES") || upper.contains("PG_") || upper.starts_with("PG") {
+        Some(Service::Postgres)
+    } else if upper.contains("DATABASE") || upper.contains("DB_URL") || upper.ends_with("_DSN") {
+        services.iter().copied().find(|service| matches!(service, Service::Postgres | Service::Mysql))
+    } else {
+        None
+    }?;
+    if !services.contains(&wanted) {
+        return None;
+    }
+    Some(if upper.ends_with("HOST") {
+        wanted.alias().to_string()
+    } else if upper.ends_with("PORT") {
+        wanted.port().to_string()
+    } else if upper.ends_with("USER") || upper.ends_with("USERNAME") {
+        USER.to_string()
+    } else if upper.ends_with("PASSWORD") || upper.ends_with("PASS") {
+        PASSWORD.to_string()
+    } else if upper.ends_with("NAME") || upper.ends_with("_DB") || upper.ends_with("DATABASE") {
+        DATABASE.to_string()
+    } else {
+        wanted.url()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn services_are_read_from_dependencies_and_their_features() {
+        let package = r#"
+[package]
+name = "api"
+[dependencies]
+axum = "0.8"
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid"] }
+cache = { package = "redis", version = "0.27" }
+[target.'cfg(unix)'.dependencies]
+mongodb = "3"
+[dev-dependencies]
+mysql = "25"
+"#
+        .to_string();
+        assert_eq!(declared(&[package]), [Service::Postgres, Service::Redis, Service::Mongo]);
+        let sqlite = "[dependencies]\nsqlx = { version = \"0.8\", features = [\"sqlite\"] }\nrusqlite = \"0.32\"\n".to_string();
+        assert!(declared(&[sqlite]).is_empty(), "an embedded database needs no service");
+        let workspace = "[workspace]\nmembers = [\"api\"]\n[workspace.dependencies]\nsea-orm = { version = \"1\", features = [\"sqlx-mysql\"] }\n".to_string();
+        let member = "[package]\nname = \"api\"\n[dependencies]\nsea-orm = { workspace = true }\n".to_string();
+        assert_eq!(declared(&[member, workspace]), [Service::Mysql]);
+        assert!(declared(&["not toml [".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn the_environment_points_at_the_sandbox_services() {
+        let mut environment = vec![
+            ("DATABASE_URL".to_string(), "postgres://app:secret@localhost:5432/app_dev".to_string()),
+            ("CACHE".to_string(), "redis://127.0.0.1:6379".to_string()),
+            ("JWT_SECRET".to_string(), "rustspector-placeholder".to_string()),
+        ];
+        apply(&[Service::Postgres, Service::Redis], &mut environment);
+        let value = |key: &str| environment.iter().find(|(known, _)| known == key).map(|(_, value)| value.clone());
+        assert_eq!(value("DATABASE_URL").as_deref(), Some("postgres://spector:spector-sandbox@spector-postgres:5432/spector"));
+        assert_eq!(value("CACHE").as_deref(), Some("redis://spector-redis:6379/0"));
+        assert_eq!(value("REDIS_URL").as_deref(), Some("redis://spector-redis:6379/0"));
+        assert_eq!(value("PGHOST").as_deref(), Some("spector-postgres"));
+        assert_eq!(value("JWT_SECRET").as_deref(), Some("rustspector-placeholder"));
+        assert_eq!(environment.iter().filter(|(key, _)| key == "DATABASE_URL").count(), 1);
+
+        let mut only_mysql = Vec::new();
+        apply(&[Service::Mysql], &mut only_mysql);
+        assert!(only_mysql.iter().any(|(key, value)| key == "DATABASE_URL" && value.starts_with("mysql://")));
+    }
+
+    #[test]
+    fn a_missing_variable_is_answered_by_the_service_it_names() {
+        let services = [Service::Postgres, Service::Redis];
+        assert_eq!(value_for(&services, "DATABASE_URL"), Some(Service::Postgres.url()));
+        assert_eq!(value_for(&services, "APP_DB_URL"), Some(Service::Postgres.url()));
+        assert_eq!(value_for(&services, "REDIS_HOST").as_deref(), Some("spector-redis"));
+        assert_eq!(value_for(&services, "POSTGRES_PASSWORD").as_deref(), Some(PASSWORD));
+        assert_eq!(value_for(&services, "MONGODB_URI"), None, "a service that is not there answers nothing");
+        assert_eq!(value_for(&services, "JWT_SECRET"), None);
+        assert_eq!(value_for(&[], "DATABASE_URL"), None);
+    }
+
+    #[test]
+    fn the_example_environment_names_a_service_the_manifest_does_not() {
+        let directory = crate::util::temp_dir("rustspector-services").unwrap();
+        std::fs::write(directory.join("Cargo.toml"), "[package]\nname = \"x\"\n[dependencies]\ndiesel = { version = \"2\", features = [\"r2d2\"] }\n").unwrap();
+        let example = vec![("DATABASE_URL".to_string(), "postgresql://u:p@localhost/x".to_string())];
+        assert_eq!(needed(&directory, "", "", &example), [Service::Postgres]);
+        assert!(needed(&directory, "", "", &[]).is_empty());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+}

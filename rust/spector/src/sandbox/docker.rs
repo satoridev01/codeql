@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use crate::driver::{self, RequestSpec, Response};
 use crate::instrument::SINK_LOG_ENV;
 use crate::marker;
+use crate::sandbox::services::{self, Service};
 use crate::sandbox::{base_env, listening_ports, Options, Sandbox, StageError, Target};
 use crate::util::{self, Output};
 
@@ -53,6 +54,29 @@ pub struct DockerSandbox {
     source_loaded: bool,
     fetched: bool,
     has_public_network: bool,
+    /// Services that are up beside the program.
+    services: Vec<Service>,
+    notes: Vec<String>,
+}
+
+/// Seconds a service may take to accept connections.
+const SERVICE_READY: Duration = Duration::from_secs(120);
+
+/// An image of `repository` to run: one of the preferred tags when the host has it, else any
+/// tag the host has, else the first preferred tag, downloaded.
+fn service_image(repository: &str, preferred: &[&str]) -> Option<String> {
+    for tag in preferred {
+        let name = format!("{repository}:{tag}");
+        if docker(&["image", "inspect", "--format", "{{.Id}}", &name], None, QUICK).ok() {
+            return Some(name);
+        }
+    }
+    let listed = docker(&["images", repository, "--format", "{{.Repository}}:{{.Tag}}"], None, QUICK);
+    if let Some(name) = listed.out().lines().map(str::trim).find(|name| !name.is_empty() && !name.ends_with(":<none>")) {
+        return Some(name.to_string());
+    }
+    let name = format!("{repository}:{}", preferred.first()?);
+    docker(&["pull", "--quiet", &name], None, Duration::from_secs(1800)).ok().then_some(name)
 }
 
 /// Whether a Docker daemon answers.
@@ -86,7 +110,72 @@ impl DockerSandbox {
             source_loaded: false,
             fetched: false,
             has_public_network: false,
+            services: Vec::new(),
+            notes: Vec::new(),
         })
+    }
+
+    /// Starts every service the program needs on the sandbox's network. One that does not
+    /// come up is noted and left out: the program's own output then says what it missed.
+    fn start_services(&mut self) {
+        for service in self.target.services.clone() {
+            let (repository, preferred) = service.images();
+            let Some(image) = service_image(repository, preferred) else {
+                self.notes.push(format!("no {} image could be obtained; the program runs without that service", service.name()));
+                continue;
+            };
+            let name = self.name(&format!("svc-{}", service.name()));
+            let mut args = vec!["run".to_string(), "-d".to_string(), "--name".to_string(), name.clone()];
+            args.extend(self.labels());
+            args.extend(self.weight());
+            args.extend(
+                [
+                    "--network", &self.name("net"), "--network-alias", service.alias(),
+                    "--memory", service.memory(), "--memory-swap", service.memory(), "--cpus", "1", "--pids-limit", "512",
+                    // The official images start as root and drop to their own user.
+                    "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "SETUID", "--cap-add", "SETGID",
+                    "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER", "--security-opt", "no-new-privileges",
+                    "--log-driver", "json-file", "--log-opt", "max-size=2m", "--log-opt", "max-file=1",
+                ]
+                .iter()
+                .map(|arg| (*arg).to_string()),
+            );
+            for (key, value) in service.container_env() {
+                args.push("-e".to_string());
+                args.push(format!("{key}={value}"));
+            }
+            args.push(image.clone());
+            let started = docker_owned(&args, None, SLOW);
+            if !started.ok() {
+                self.notes.push(format!("the {} service could not be started: {}", service.name(), util::clip(&started.combined(), 300)));
+                let _ = docker(&["rm", "-f", "-v", &name], None, QUICK);
+                continue;
+            }
+            let deadline = Instant::now() + SERVICE_READY;
+            let mut ready = false;
+            while Instant::now() < deadline {
+                let mut probe = vec!["exec".to_string(), name.clone()];
+                probe.extend(service.ready());
+                if docker_owned(&probe, None, Duration::from_secs(20)).ok() {
+                    ready = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            if ready {
+                self.notes.push(format!("a {} service ({image}) runs beside the program, empty", service.name()));
+                self.services.push(service);
+            } else {
+                let logs = docker(&["logs", "--tail", "15", &name], None, QUICK);
+                self.notes.push(format!(
+                    "the {} service did not accept connections within {} s: {}",
+                    service.name(),
+                    SERVICE_READY.as_secs(),
+                    util::clip(&logs.combined(), 300)
+                ));
+                let _ = docker(&["rm", "-f", "-v", &name], None, QUICK);
+            }
+        }
     }
 
     fn name(&self, kind: &str) -> String {
@@ -167,7 +256,9 @@ impl DockerSandbox {
             }
         }
         self.networks_ready = true;
-        self.start_marker()
+        self.start_marker()?;
+        self.start_services();
+        Ok(())
     }
 
     fn start_marker(&mut self) -> Result<(), StageError> {
@@ -441,6 +532,7 @@ impl Sandbox for DockerSandbox {
                 environment.push((key.clone(), value.clone()));
             }
         }
+        services::apply(&self.services, &mut environment);
         for (key, value) in environment {
             args.push("-e".to_string());
             args.push(format!("{key}={value}"));
@@ -500,6 +592,14 @@ impl Sandbox for DockerSandbox {
 
     fn set_args(&mut self, args: Vec<String>) {
         self.target.args = args;
+    }
+
+    fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
+    }
+
+    fn services(&self) -> Vec<Service> {
+        self.services.clone()
     }
 
     fn alive(&mut self) -> bool {
@@ -600,7 +700,10 @@ impl Sandbox for DockerSandbox {
     }
 
     fn teardown(&mut self) {
-        for container in [self.name("app"), self.name("marker"), self.name("build")] {
+        let mut containers = vec![self.name("app"), self.name("marker"), self.name("build")];
+        containers.extend(Service::ALL.iter().map(|service| self.name(&format!("svc-{}", service.name()))));
+        self.services.clear();
+        for container in containers {
             // `-v` also removes anonymous volumes, which otherwise leak.
             let _ = docker(&["rm", "-f", "-v", &container], None, QUICK);
         }

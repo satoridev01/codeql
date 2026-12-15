@@ -81,7 +81,8 @@ Entry points
 Environment
   Docker: `cargo fetch` with network and no project code; `cargo build --offline`
   with no network and the shared download cache read-only; the program with no
-  capabilities, a read-only root, an unprivileged user and an internal network.
+  capabilities, a read-only root, an unprivileged user and an internal network,
+  with the database or cache it declares beside it (`src/sandbox/services.rs`).
   Local (Satori's Fargate workers): a child process, refused outside a disposable
   host. Each candidate starts a fresh program from a pristine copy of the tree.
 
@@ -178,10 +179,13 @@ Next
 The order follows what the online pass measures (`rustspector online --status`):
 the stage that stops the most repositories that had drivable candidates comes first.
 
-1. Environment: service sidecars (Postgres, MySQL, Redis) from Compose files and
-   connection strings; `SQLX_OFFLINE` and prepared query metadata; pinned
-   toolchains. The status report splits build outcomes by the database a project
-   declares, which sizes this.
+1. Environment. Done: a database or cache beside the program (PostgreSQL, MySQL,
+   Redis, MongoDB, from its dependencies and example environment), serving
+   subcommands, missing environment variables. Open: schemas the program expects
+   to exist (apply `migrations/`), `sqlx::query!` without committed metadata
+   (build against the sidecar, on the internal network), configuration files a
+   program refuses to start without, pinned toolchains. The status report splits
+   build outcomes by the database a project declares, which sizes these.
 2. Entry points: whatever the report lists under "no-entry-point" for a driven
    class (routers built in helper functions, macros, other frameworks).
 3. Oracles: a browser for XSS; a memory-limit differential for allocation size;

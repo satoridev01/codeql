@@ -126,9 +126,15 @@ Reported with the reason they are not driven:
 - Flows whose source is not a handler parameter (command line, environment, files, client
   responses, raw sockets): no driver yet.
 
-Not built yet: service sidecars (a program that needs Postgres or Redis to boot will not
-start), authenticated routes, model-proposed exploit alternatives and recipe learning.
-[`PLAN.txt`](PLAN.txt) has the order.
+A program that needs a database or a cache to start gets one beside it in the Docker
+runtime: PostgreSQL, MySQL, Redis or MongoDB, chosen from its dependencies and from the URLs
+of its example environment, empty, on the sandbox's internal network. A program that serves
+through a subcommand (`serve`, `server`, `start`…) is started with it, read from the usage
+text it prints, and one that names a missing environment variable gets a placeholder.
+
+Not built yet: schemas a program expects to exist already, queries checked against a live
+database at compile time (`sqlx::query!` without committed metadata), authenticated routes,
+model-proposed exploit alternatives and recipe learning. [`PLAN.txt`](PLAN.txt) has the order.
 
 Detection gaps of the analyzer are listed there too. Two are closed on this branch: model
 rows for `Path::join(&value)`, and a taint step in the QL library for a field read through an

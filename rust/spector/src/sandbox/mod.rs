@@ -8,6 +8,7 @@
 pub mod docker;
 pub mod local;
 pub mod scan;
+pub mod services;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -95,6 +96,8 @@ pub struct Target {
     pub env: Vec<(String, String)>,
     /// Arguments the program is started with.
     pub args: Vec<String>,
+    /// Services the program needs beside it (a database, a cache).
+    pub services: Vec<services::Service>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +178,17 @@ pub trait Sandbox {
 
     /// The end of the program's output.
     fn logs(&mut self) -> String;
+
+    /// What the sandbox did or could not do that a reader of the report should know (a
+    /// service it started, one it could not). Each note is returned once.
+    fn take_notes(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The services running beside the program.
+    fn services(&self) -> Vec<services::Service> {
+        Vec::new()
+    }
 
     fn teardown(&mut self);
 }
