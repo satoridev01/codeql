@@ -155,13 +155,16 @@ fn read_package(root: &Path, dir: &str) -> Option<Package> {
             .and_then(|value| value.as_str())
             .map(str::to_string)
             .unwrap_or_else(|| format!("src/bin/{bin_name}.rs"));
-        bins.push(Bin { name: bin_name.to_string(), path: join(dir, &path) });
+        bins.push(Bin { name: bin_name.to_string(), path: join(dir, path.trim_start_matches("./")) });
     }
+    // Cargo infers a binary from a file only when no declared `[[bin]]` already builds it.
+    let declared = |path: &str, bins: &[Bin]| bins.iter().any(|bin| bin.path == path);
     let autobins = package.get("autobins").and_then(|value| value.as_bool()).unwrap_or(true);
     if autobins {
         let base = root.join(dir);
-        if base.join("src/main.rs").is_file() && !bins.iter().any(|bin| bin.name == name) {
-            bins.push(Bin { name: name.clone(), path: join(dir, "src/main.rs") });
+        let main = join(dir, "src/main.rs");
+        if base.join("src/main.rs").is_file() && !bins.iter().any(|bin| bin.name == name) && !declared(&main, &bins) {
+            bins.push(Bin { name: name.clone(), path: main });
         }
         if let Ok(entries) = std::fs::read_dir(base.join("src/bin")) {
             let mut extra = Vec::new();
@@ -177,7 +180,7 @@ fn read_package(root: &Path, dir: &str) -> Option<Package> {
             }
             extra.sort_by(|a, b| a.name.cmp(&b.name));
             for bin in extra {
-                if !bins.iter().any(|known| known.name == bin.name) {
+                if !bins.iter().any(|known| known.name == bin.name) && !declared(&bin.path, &bins) {
                     bins.push(bin);
                 }
             }
@@ -290,6 +293,17 @@ mod tests {
         let launch = workspace.launch_for(&root, "src/handlers/files.rs").unwrap();
         assert_eq!((launch.package.as_str(), launch.bin.as_str(), launch.package_dir.as_str()), ("app", "app", ""));
         assert!(launch.has_lockfile);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_declared_binary_for_the_main_file_is_the_only_one() {
+        let root = util::temp_dir("rustspector-test").unwrap();
+        write(&root, "Cargo.toml", "[package]\nname = \"tool-cli\"\nversion = \"0.1.0\"\n[[bin]]\nname = \"tool\"\npath = \"./src/main.rs\"\n");
+        write(&root, "src/main.rs", "fn main() { let _ = std::net::TcpListener::bind(\"0.0.0.0:3000\"); }\n");
+        let workspace = Workspace::load(&root);
+        let launch = workspace.launch_for(&root, "src/main.rs").unwrap();
+        assert_eq!(launch.bin, "tool", "no binary named after the package is invented for a file a declared one builds");
         std::fs::remove_dir_all(root).unwrap();
     }
 
