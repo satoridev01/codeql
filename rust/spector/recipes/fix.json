@@ -66,6 +66,14 @@
       "example": "use std::net::IpAddr;\nfn public(ip: IpAddr) -> bool {\n    match ip {\n        IpAddr::V4(v4) => {\n            let [a, b, ..] = v4.octets();\n            !(v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()\n                || v4.is_broadcast() || v4.is_documentation() || a == 0 || (a == 100 && (64..128).contains(&b)))\n        }\n        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {\n            Some(v4) => public(IpAddr::V4(v4)),\n            None => !(v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00\n                || (v6.segments()[0] & 0xffc0) == 0xfe80),\n        },\n    }\n}"
     },
     {
+      "id": "ssrf-revalidate-redirects",
+      "class": "ssrf",
+      "when": "the route fetches a user-supplied URL, must keep allowing arbitrary public hosts, and its legitimate use follows redirects",
+      "not_when": "the destinations are few and known (an exact allow-list is simpler and stronger), or redirects are never needed (turn them off: ssrf-resolve-and-pin)",
+      "change": "Turn the client's automatic redirects off and follow them by hand with a hop limit, repeating the whole check on every hop: only http and https, resolve the host, refuse it when any address is not public, pin the connection to the checked address, then send. Join a relative Location against the current URL.",
+      "example": "async fn fetch_public(raw: &str) -> Result<String, String> {\n    let mut url = reqwest::Url::parse(raw).map_err(|e| e.to_string())?;\n    for _ in 0..5 {\n        if !matches!(url.scheme(), \"http\" | \"https\") {\n            return Err(\"scheme refused\".into());\n        }\n        let addrs = url.socket_addrs(|| None).map_err(|e| e.to_string())?;\n        if addrs.is_empty() || addrs.iter().any(|a| !public(a.ip())) {\n            return Err(\"destination refused\".into());\n        }\n        let mut client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());\n        if let Some(host) = url.host_str() {\n            client = client.resolve(host, addrs[0]);\n        }\n        let response = client.build().map_err(|e| e.to_string())?.get(url.clone()).send().await.map_err(|e| e.to_string())?;\n        match response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) {\n            Some(location) if response.status().is_redirection() => url = url.join(location).map_err(|e| e.to_string())?,\n            _ => return response.text().await.map_err(|e| e.to_string()),\n        }\n    }\n    Err(\"too many redirects\".into())\n}"
+    },
+    {
       "id": "allocation-upper-bound",
       "class": "uncontrolled-allocation",
       "when": "a size, count or length from the request decides how much is allocated (`Vec::with_capacity`, `vec![x; n]`, `String::with_capacity`, `reserve`, `resize`, `repeat`)",
