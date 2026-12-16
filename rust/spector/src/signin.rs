@@ -34,6 +34,48 @@ pub struct Plan {
 pub const SEED_USERNAME: &str = "spectoradmin";
 pub const SEED_EMAIL: &str = "spectoradmin@example.com";
 pub const SEED_PASSWORD: &str = "Spector-Seed-7f3a9c-Aa1!";
+/// The access token the verifier gives a program that guards its API with one of its settings.
+pub const SEED_TOKEN: &str = "spectorseedtoken9c1e7b2d4f6a8c0e2b4d6f8a1c3e5f7a9b1d3f5e7c9a2b4d6";
+
+/// Services whose keys a program holds to call them: never the program's own access token.
+const THIRD_PARTY: &[&str] = &[
+    "OPENAI", "ANTHROPIC", "CLAUDE", "GEMINI", "GROK", "DEVIN", "MISTRAL", "COHERE", "HF", "HUGGINGFACE", "OPENROUTER",
+    "TELEGRAM", "DISCORD", "SLACK", "TWILIO", "SENDGRID", "RESEND", "POSTMARK", "MAILGUN", "CLOUDFLARE", "VERCEL",
+    "NETLIFY", "SENTRY", "DATADOG", "NEWRELIC", "PAYPAL", "SHOPIFY", "NOTION", "LINEAR", "JIRA", "GITLAB", "BITBUCKET",
+    "SPOTIFY", "YOUTUBE", "TWITTER", "X", "FACEBOOK", "META", "WHATSAPP", "MAPBOX", "ALGOLIA", "PINECONE", "QDRANT",
+    "WEAVIATE", "BRAVE", "SERP", "SERPAPI", "TAVILY", "EXA", "JINA", "VOYAGE", "REPLICATE", "TOGETHER", "GROQ", "DEEPSEEK",
+];
+const TOKEN_ENDINGS: &[&str] =
+    &["AUTH_TOKEN", "API_TOKEN", "ACCESS_TOKEN", "ACCESS_KEY", "API_KEY", "ADMIN_TOKEN", "BEARER_TOKEN", "SECRET_TOKEN"];
+
+/// The settings that hold the program's own access token, set to the seed token: a bare
+/// `API_KEY`, `AUTH_TOKEN`, `ACCESS_KEY` … or one prefixed with the program's own name
+/// (`OPENRUSTBOT_ACCESS_KEY` for `openrustbot`), never a key for another service.
+pub fn token_settings(variables: &[String], program_names: &[&str]) -> Vec<(String, String)> {
+    let own: Vec<String> = program_names
+        .iter()
+        .flat_map(|name| name.split(['-', '_']).map(str::to_ascii_uppercase).collect::<Vec<_>>())
+        .filter(|token| token.len() >= 3)
+        .collect();
+    variables
+        .iter()
+        .filter(|name| {
+            let tokens: Vec<&str> = name.split('_').collect();
+            let ending = TOKEN_ENDINGS.iter().find(|ending| name.ends_with(*ending));
+            let Some(ending) = ending else { return false };
+            let bare = name.as_str() == *ending;
+            let prefixed = tokens.first().is_some_and(|first| own.iter().any(|token| token == first));
+            (bare || prefixed)
+                && !tokens.iter().any(|token| THIRD_PARTY.contains(token) || SERVICE_TOKENS.contains(token))
+        })
+        .map(|name| (name.clone(), SEED_TOKEN.to_string()))
+        .collect()
+}
+
+/// The headers that present the seed token, the ways programs commonly read one.
+pub fn token_headers() -> Vec<(String, String)> {
+    vec![("Authorization".to_string(), format!("Bearer {SEED_TOKEN}")), ("X-API-Key".to_string(), SEED_TOKEN.to_string())]
+}
 
 /// Credentials of another service the program connects to, never an account of its own.
 const SERVICE_TOKENS: &[&str] = &[
@@ -311,6 +353,16 @@ mod tests {
         assert!(seeded.contains(&("APP_ADMIN_EMAIL".to_string(), SEED_EMAIL.to_string())));
         assert!(!seeded.iter().any(|(name, _)| name == "DATABASE_PASSWORD" || name == "SMTP_PASS" || name == "ADMIN_TOKEN"));
         assert!(seed_settings(&["ADMIN_EMAIL".to_string()]).is_empty(), "an identity alone opens no session");
+    }
+
+    #[test]
+    fn the_programs_own_access_token_is_seeded() {
+        let variables: Vec<String> = ["OPENRUSTBOT_ACCESS_KEY", "OPENAI_API_KEY", "API_KEY", "GITHUB_TOKEN", "TODEX_AGENTD_AUTH_TOKEN", "PORT"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let names: Vec<String> = token_settings(&variables, &["openrustbot-server", "todex"]).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, vec!["OPENRUSTBOT_ACCESS_KEY", "API_KEY", "TODEX_AGENTD_AUTH_TOKEN"]);
     }
 
     #[test]

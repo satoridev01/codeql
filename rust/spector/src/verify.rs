@@ -332,14 +332,16 @@ fn run_group(
     read.extend(example_env.iter().map(|(name, _)| name.clone()));
     read.sort();
     read.dedup();
-    let seeds = crate::signin::seed_settings(&read);
+    let accounts = crate::signin::seed_settings(&read);
+    let tokens = crate::signin::token_settings(&read, &[launch.package.as_str(), launch.bin.as_str()]);
+    let seeds: Vec<(String, String)> = accounts.iter().chain(tokens.iter()).cloned().collect();
     for (name, value) in &seeds {
         example_env.retain(|(known, _)| known != name);
         example_env.push((name.clone(), value.clone()));
     }
     if !seeds.is_empty() {
         notes.push(format!(
-            "the program's own first account was seeded with a sandbox password through {}",
+            "the program's own account and access-token settings were seeded with sandbox values: {}",
             seeds.iter().map(|(name, _)| format!("`{name}`")).collect::<Vec<_>>().join(", ")
         ));
     }
@@ -387,7 +389,7 @@ fn run_group(
     let mut lease: Option<callback::Lease> = None;
     let switches = crate::switches::find(root, &launch.workspace_dir);
     let signin_plan = crate::signin::plan(&crate::routes::Project::load(root)).map(|mut plan| {
-        plan.seeded = !seeds.is_empty();
+        plan.seeded = !accounts.is_empty();
         plan
     });
     if let Some(plan) = &signin_plan {
@@ -525,16 +527,27 @@ fn run_group(
         // (the route is guarded by middleware rather than an extractor), or a body encoding
         // the route does not accept.
         if exploitation.outcome == "not-reproduced" && session.auth.is_empty() && session.answered_with(&[401, 403]) {
+            let mut signed = false;
             if let Some(plan) = &signin_plan {
                 match session.sign_in(plan) {
                     Ok(()) => {
                         progress.debug(format!("answered 401/403: signed in through {} and trying again", plan.describe()));
-                        let (retried, retried_hit) = exploit::verify(&mut session);
-                        exploitation = retried;
-                        hit = retried_hit;
+                        signed = true;
                     }
                     Err(error) => progress.debug(error),
                 }
+            }
+            if !signed && !tokens.is_empty() {
+                // The program guards its API with an access token from its settings: the
+                // seeded one, presented the common ways.
+                progress.debug("answered 401/403: presenting the seeded access token and trying again");
+                session.auth = crate::signin::token_headers();
+                signed = true;
+            }
+            if signed {
+                let (retried, retried_hit) = exploit::verify(&mut session);
+                exploitation = retried;
+                hit = retried_hit;
             }
         }
         if exploitation.outcome == "not-reproduced" && session.answered_with(&[415]) {
