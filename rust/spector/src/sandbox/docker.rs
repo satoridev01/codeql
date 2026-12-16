@@ -45,6 +45,7 @@ RUN apt-get update -qq \
       iputils-ping dnsutils netcat-openbsd traceroute whois iproute2 procps file zip unzip xz-utils jq \
       wget openssl sqlite3 \
       libdbus-1-dev libasound2-dev libudev-dev libheif-dev \
+      protobuf-compiler libprotobuf-dev cmake clang libclang-dev libglib2.0-dev libpq-dev libsqlite3-dev libzstd-dev \
  && rm -rf /var/lib/apt/lists/*
 "#;
 

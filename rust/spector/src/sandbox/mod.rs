@@ -345,6 +345,21 @@ pub fn build_failure(output: &str, exit_code: Option<i32>) -> String {
             block.push(lines[index]);
             index += 1;
         }
+        // A build script that failed says why on its standard error, after a blank line and
+        // `Caused by:`: what it looked for (`protoc`, a pkg-config library, a tool).
+        if line.contains("failed to run custom build command") {
+            if let Some(start) = lines[index..].iter().take(200).position(|line| line.trim() == "--- stderr") {
+                let stderr: Vec<&str> = lines[index + start + 1..]
+                    .iter()
+                    .take_while(|line| !line.starts_with("error") && !line.starts_with("warning: build failed"))
+                    .filter(|line| !line.trim().is_empty())
+                    .take(8)
+                    .copied()
+                    .collect();
+                block.push("  --- stderr");
+                block.extend(stderr);
+            }
+        }
         blocks.push(block.join("\n"));
     }
     let killed = exit_code == Some(137) || output.contains("signal: 9") || output.contains("SIGKILL");
@@ -490,6 +505,14 @@ pub fn credentials_in(listing: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_build_script_says_what_it_missed() {
+        let output = "   Compiling lance-encoding v0.24.1\nerror: failed to run custom build command for `lance-encoding v0.24.1`\n\nCaused by:\n  process didn't exit successfully: `/target/debug/build/lance-encoding-1/build-script-build` (exit status: 1)\n  --- stdout\n  cargo:rerun-if-changed=protos\n\n  --- stderr\n  Error: Custom { kind: NotFound, error: \"Could not find `protoc`. If `protoc` is installed, try setting the `PROTOC` environment variable.\" }\nwarning: build failed, waiting for other jobs to finish...\n";
+        let text = build_failure(output, Some(101));
+        assert!(text.contains("Could not find `protoc`"), "{text}");
+        assert!(text.starts_with("error: failed to run custom build command for `lance-encoding v0.24.1`"), "{text}");
+    }
 
     #[test]
     fn finds_the_token_a_program_wrote_since_it_started() {
