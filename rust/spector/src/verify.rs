@@ -366,7 +366,7 @@ fn run_group(
     read.extend(example_env.iter().map(|(name, _)| name.clone()));
     read.sort();
     read.dedup();
-    let accounts = crate::signin::seed_settings(&read);
+    let accounts = crate::signin::seed_settings(&read, &[launch.package.as_str(), launch.bin.as_str()]);
     let tokens = crate::signin::token_settings(&read, &[launch.package.as_str(), launch.bin.as_str()]);
     let seeds: Vec<(String, String)> = accounts.iter().chain(tokens.iter()).cloned().collect();
     for (name, value) in &seeds {

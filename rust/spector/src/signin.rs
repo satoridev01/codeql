@@ -19,6 +19,8 @@ pub struct Step {
     pub path: String,
     pub json: bool,
     pub fields: Vec<Field>,
+    /// The handler parses its body itself: the fields are a guess.
+    pub untyped: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -107,10 +109,16 @@ const SIGN_IN_PASSWORD_WORDS: &[&str] =
 /// seed identity and password: a password setting (`ADMIN_PASSWORD`, `APP_SUPERUSER_PASS`)
 /// and the identity settings of the same account (`ADMIN_EMAIL`, `ADMIN_USERNAME`, `ADMIN`).
 /// Nothing without a password setting: an identity alone opens no session.
-pub fn seed_settings(variables: &[String]) -> Vec<(String, String)> {
+pub fn seed_settings(variables: &[String], program_names: &[&str]) -> Vec<(String, String)> {
+    let own: Vec<String> = program_names
+        .iter()
+        .flat_map(|name| name.split(['-', '_']).map(str::to_ascii_uppercase).collect::<Vec<_>>())
+        .filter(|token| token.len() >= 3)
+        .collect();
     let account = |name: &str| {
         let tokens: Vec<&str> = name.split('_').collect();
-        !tokens.iter().any(|token| SERVICE_TOKENS.contains(token)) && ACCOUNT_STEMS.iter().any(|stem| name.contains(stem))
+        let program_password = tokens.len() == 2 && own.iter().any(|token| token == tokens[0]);
+        !tokens.iter().any(|token| SERVICE_TOKENS.contains(token)) && (program_password || ACCOUNT_STEMS.iter().any(|stem| name.contains(stem)))
     };
     let password = |name: &str| ["PASSWORD", "PASS", "PASSWD", "PWD"].iter().any(|suffix| name.ends_with(&format!("_{suffix}")) || name.ends_with(suffix));
     let sign_in = |name: &str| {
@@ -201,12 +209,18 @@ fn step(project: &Project, route: &Route) -> Option<Step> {
             return None;
         }
         let field = |name: &str| Field { name: name.to_string(), ty: "String".to_string(), optional: false };
-        return Some(Step { method: "POST".to_string(), path: route.path.clone(), json: true, fields: vec![field("username"), field("email"), field("password")] });
+        return Some(Step {
+            method: "POST".to_string(),
+            path: route.path.clone(),
+            json: true,
+            fields: vec![field("username"), field("email"), field("password")],
+            untyped: true,
+        });
     };
     if !body.fields.iter().any(|field| credential(&field.name) == Some("password")) {
         return None;
     }
-    Some(Step { method: "POST".to_string(), path: route.path.clone(), json: body.extractor == Extractor::Json, fields: body.fields.clone() })
+    Some(Step { method: "POST".to_string(), path: route.path.clone(), json: body.extractor == Extractor::Json, fields: body.fields.clone(), untyped: false })
 }
 
 /// The program's registration and login, when its source has a login route that reads a
@@ -478,6 +492,16 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, S
     // A program that protects its forms against CSRF hands the token out on the form's page.
     let csrf = fetch_csrf(sandbox, &plan.login);
     let opened_with = |session: Vec<(String, String)>| with_csrf(session, &csrf);
+    // What each step was answered, for the reason when no session opens.
+    let mut answers: Vec<String> = Vec::new();
+    let limited = |answers: &[String]| {
+        let protection = if csrf.token.is_some() { "; the login page handed out an anti-CSRF token" } else { "" };
+        format!(
+            "signing in through {} opened no session: the login answered 429, it limits sign-in attempts ({}{protection})",
+            plan.describe(),
+            answers.join(", ")
+        )
+    };
     // A program without an account yet creates its first one through its setup route: the
     // seed identity becomes its administrator, signed in as the seeded account is below.
     let mut set_up = false;
@@ -488,6 +512,7 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, S
         };
         let first = Account { username: SEED_USERNAME.to_string(), email: SEED_EMAIL.to_string(), password: SEED_PASSWORD.to_string() };
         let response = sandbox.send(&request_with(setup, &first, false, &form));
+        answers.push(format!("setup {} {} answered {}", setup.method, setup.path, response.status));
         set_up = response.status / 100 == 2 || is_redirect(response.status);
         // Some setups open the administrator's session at once.
         let session = session_of(&response);
@@ -500,21 +525,20 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, S
         // The seeded identity, then the fixed ones a program that reads only a password
         // setting gives its first account (`admin`, `admin@example.com`).
         let identities = [(SEED_USERNAME, SEED_EMAIL), ("admin", "admin@example.com"), ("administrator", "administrator@example.com"), ("root", "root@example.com")];
-        for (username, email) in identities {
+        for (index, (username, email)) in identities.into_iter().enumerate() {
             let seed = Account { username: username.to_string(), email: email.to_string(), password: SEED_PASSWORD.to_string() };
             for use_email in [false, true] {
-                let response = sandbox.send(&request_with(&plan.login, &seed, use_email, &csrf));
-                if response.status / 100 == 2 || is_redirect(response.status) {
-                    let session = session_of(&response);
-                    if !session.is_empty() {
-                        return Ok((opened_with(session), Privilege::High));
+                // The password alone (a program with one password and no accounts) only once.
+                for spec in login_requests(&plan.login, &seed, use_email, &csrf, index == 0) {
+                    match tried(sandbox, &spec) {
+                        Tried::Session(session) => return Ok((opened_with(session), Privilege::High)),
+                        Tried::Limited => return Err(limited(&answers)),
+                        Tried::Refused(_) => {}
                     }
                 }
             }
         }
     }
-    // What each step was answered, for the reason when no session opens.
-    let mut answers: Vec<String> = Vec::new();
     let mut opened = Vec::new();
     if let Some(register) = &plan.register {
         // The registration form is often served on a page of its own (`/users/sign_up`), not on
@@ -529,14 +553,12 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, S
         opened = session_of(&response);
     }
     for use_email in [false, true] {
-        let response = sandbox.send(&request_with(&plan.login, &account, use_email, &csrf));
-        if !use_email {
-            answers.push(format!("login answered {}", response.status));
-        }
-        if response.status / 100 == 2 || is_redirect(response.status) {
-            let session = session_of(&response);
-            if !session.is_empty() {
-                return Ok((opened_with(session), Privilege::Low));
+        for spec in login_requests(&plan.login, &account, use_email, &csrf, false) {
+            match tried(sandbox, &spec) {
+                Tried::Session(session) => return Ok((opened_with(session), Privilege::Low)),
+                Tried::Limited => return Err(limited(&answers)),
+                Tried::Refused(status) if !use_email => answers.push(format!("login answered {status}")),
+                Tried::Refused(_) => {}
             }
         }
     }
@@ -546,16 +568,55 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, S
     // A first account the program creates with a password of its own: the published first-run
     // defaults, as JSSpector tries them. Few, since a login that counts failures locks.
     for spec in default_attempts(plan, &csrf) {
-        let response = sandbox.send(&spec);
-        if response.status / 100 == 2 || is_redirect(response.status) {
-            let session = session_of(&response);
-            if !session.is_empty() {
-                return Ok((opened_with(session), Privilege::High));
-            }
+        match tried(sandbox, &spec) {
+            Tried::Session(session) => return Ok((opened_with(session), Privilege::High)),
+            Tried::Limited => return Err(limited(&answers)),
+            Tried::Refused(_) => {}
         }
     }
     let protection = if csrf.token.is_some() { "; the login page handed out an anti-CSRF token" } else { "" };
     Err(format!("signing in through {} opened no session ({}{protection})", plan.describe(), answers.join(", ")))
+}
+
+/// What a sign-in request got.
+enum Tried {
+    Session(Vec<(String, String)>),
+    /// Answered 429: the program limits sign-in attempts, and more of them only lock it longer.
+    Limited,
+    Refused(u16),
+}
+
+fn tried(sandbox: &mut dyn Sandbox, spec: &RequestSpec) -> Tried {
+    let response = sandbox.send(spec);
+    if response.status == 429 {
+        return Tried::Limited;
+    }
+    if response.status / 100 == 2 || is_redirect(response.status) {
+        let session = session_of(&response);
+        if !session.is_empty() {
+            return Tried::Session(session);
+        }
+    }
+    Tried::Refused(response.status)
+}
+
+/// The requests a login is tried with for `account`: the step's own, and, for a handler that
+/// parses its body itself (`body: String`), the password alone, as `text/plain` and as the only
+/// field of a JSON object, when `alone` asks for it.
+fn login_requests(step: &Step, account: &Account, use_email: bool, csrf: &Csrf, alone: bool) -> Vec<RequestSpec> {
+    let own = request_with(step, account, use_email, csrf);
+    let mut requests = vec![own.clone()];
+    if step.untyped && alone && !use_email && csrf.token.is_none() {
+        let mut plain = own.clone();
+        plain.headers.retain(|(key, _)| !key.eq_ignore_ascii_case("content-type"));
+        plain.headers.push(("Content-Type".to_string(), "text/plain".to_string()));
+        plain.body = Some(account.password.clone());
+        let mut minimal = own;
+        minimal.body = Some(serde_json::json!({ "password": account.password }).to_string());
+        requests.push(plain);
+        requests.push(minimal);
+    }
+    requests
 }
 
 /// First-run passwords programs ship and expect their operator to change, the empty one for a
@@ -623,7 +684,7 @@ mod tests {
         assert_eq!(csrf.token.as_deref(), Some("t0k3n-AAAAAAAA"));
         assert_eq!(csrf.field.as_deref(), Some("csrf"));
         let field = |name: &str| Field { name: name.to_string(), ty: "String".to_string(), optional: false };
-        let login = Step { method: "POST".into(), path: "/login".into(), json: false, fields: vec![field("csrf"), field("login"), field("password")] };
+        let login = Step { method: "POST".into(), path: "/login".into(), json: false, fields: vec![field("csrf"), field("login"), field("password")], untyped: false };
         let account = Account { username: "u1".into(), email: "u1@example.com".into(), password: "pw".into() };
         let spec = request_with(&login, &account, false, &csrf);
         assert!(spec.body.as_deref().unwrap().contains("csrf=t0k3n-AAAAAAAA"), "{:?}", spec.body);
@@ -647,7 +708,7 @@ mod tests {
     #[test]
     fn the_first_run_defaults_are_tried_last_and_few() {
         let field = |name: &str| Field { name: name.to_string(), ty: "String".to_string(), optional: false };
-        let login = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("login"), field("password")] };
+        let login = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("login"), field("password")], untyped: false };
         let attempts = default_attempts(&Plan { register: None, setup: None, login, seeded: false }, &Csrf::default());
         assert!(attempts.len() <= 12, "{}", attempts.len());
         let bodies: Vec<serde_json::Value> = attempts.iter().map(|spec| serde_json::from_str(spec.body.as_deref().unwrap()).unwrap()).collect();
@@ -655,7 +716,7 @@ mod tests {
         assert!(bodies.iter().any(|body| body["password"] == "123456" && body["login"] == "admin@example.com"));
         assert!(bodies.iter().any(|body| body["password"] == ""));
         // A `username` field takes no email: one request per password.
-        let named = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("username"), field("password")] };
+        let named = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("username"), field("password")], untyped: false };
         assert_eq!(default_attempts(&Plan { register: None, setup: None, login: named, seeded: false }, &Csrf::default()).len(), DEFAULT_PASSWORDS.len());
     }
 
@@ -716,6 +777,13 @@ mod tests {
         let body = request(&plan.login, &account, false).body.unwrap();
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!((value["username"].as_str(), value["password"].as_str()), (Some("u1"), Some("pw")));
+        // A handler that parses its body itself may take the password alone.
+        let tries = login_requests(&plan.login, &account, false, &Csrf::default(), true);
+        assert_eq!(tries.len(), 3);
+        assert_eq!(tries[1].body.as_deref(), Some("pw"));
+        assert!(tries[1].headers.contains(&("Content-Type".to_string(), "text/plain".to_string())));
+        assert_eq!(tries[2].body.as_deref(), Some("{\"password\":\"pw\"}"));
+        assert_eq!(login_requests(&plan.login, &account, true, &Csrf::default(), true).len(), 1);
     }
 
     #[test]
@@ -724,14 +792,17 @@ mod tests {
             .iter()
             .map(|name| name.to_string())
             .collect();
-        let seeded = seed_settings(&variables);
+        let seeded = seed_settings(&variables, &[]);
         assert!(seeded.contains(&("APP_ADMIN_PASSWORD".to_string(), SEED_PASSWORD.to_string())));
         assert!(seeded.contains(&("APP_ADMIN_EMAIL".to_string(), SEED_EMAIL.to_string())));
         assert!(!seeded.iter().any(|(name, _)| name == "DATABASE_PASSWORD" || name == "SMTP_PASS" || name == "ADMIN_TOKEN"));
-        assert!(seed_settings(&["ADMIN_EMAIL".to_string()]).is_empty(), "an identity alone opens no session");
+        assert!(seed_settings(&["ADMIN_EMAIL".to_string()], &[]).is_empty(), "an identity alone opens no session");
         // A program with a single password and no accounts.
         let single: Vec<String> = ["INITIAL_PASSWORD", "REDIS_PASSWORD", "OPENAI_API_KEY"].iter().map(|name| name.to_string()).collect();
-        assert_eq!(seed_settings(&single), vec![("INITIAL_PASSWORD".to_string(), SEED_PASSWORD.to_string())]);
+        assert_eq!(seed_settings(&single, &[]), vec![("INITIAL_PASSWORD".to_string(), SEED_PASSWORD.to_string())]);
+        // The program's own password setting (`CHHOTO_PASSWORD` of `chhoto-url`).
+        let own: Vec<String> = ["CHHOTO_PASSWORD", "CHHOTO_URL", "DB_PASSWORD"].iter().map(|name| name.to_string()).collect();
+        assert_eq!(seed_settings(&own, &["chhoto-url"]), vec![("CHHOTO_PASSWORD".to_string(), SEED_PASSWORD.to_string())]);
     }
 
     #[test]
