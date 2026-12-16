@@ -48,7 +48,9 @@ impl Service {
     /// is preferred over a download.
     pub fn images(self) -> (&'static str, &'static [&'static str]) {
         match self {
-            Service::Postgres => ("postgres", &["16-alpine", "16", "17-alpine", "17", "15-alpine", "15", "alpine", "latest"]),
+            // The official image with the `vector` extension: a program that creates it at
+            // startup (embeddings, semantic search) starts; the others do not notice.
+            Service::Postgres => ("pgvector/pgvector", &["pg16", "pg17", "pg18", "pg15"]),
             Service::Mysql => ("mysql", &["8.4", "8.0", "8", "lts", "latest"]),
             Service::Redis => ("redis", &["7-alpine", "7", "alpine", "8-alpine", "8", "latest"]),
             Service::Mongo => ("mongo", &["7", "7.0", "8", "8.0", "6", "latest"]),
