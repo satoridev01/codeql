@@ -474,6 +474,8 @@ fn run_group(
 
         // A request shape a model suggested, when the built-in ones do not reach the sink.
         let rescued: Option<Candidate>;
+        // The same request with the other body encoding, after a 415.
+        let reencoded: Option<Candidate>;
         let mut session = Session::new(sandbox.as_mut(), candidate, progress, "original");
         // A handler that authenticates its caller refuses the attack without a session: the
         // program's own registration and login open one first.
@@ -486,6 +488,51 @@ fn run_group(
             }
         }
         let (mut exploitation, mut hit) = exploit::verify(&mut session);
+        // What the answers said, before anything costlier: a refusal for want of a session
+        // (the route is guarded by middleware rather than an extractor), or a body encoding
+        // the route does not accept.
+        if exploitation.outcome == "not-reproduced" && session.auth.is_empty() && session.answered_with(&[401, 403]) {
+            if let Some(plan) = &signin_plan {
+                match session.sign_in(plan) {
+                    Ok(()) => {
+                        progress.debug(format!("answered 401/403: signed in through {} and trying again", plan.describe()));
+                        let (retried, retried_hit) = exploit::verify(&mut session);
+                        exploitation = retried;
+                        hit = retried_hit;
+                    }
+                    Err(error) => progress.debug(error),
+                }
+            }
+        }
+        if exploitation.outcome == "not-reproduced" && session.answered_with(&[415]) {
+            let other = match candidate.input.as_ref().map(|plan| plan.location) {
+                Some(crate::model::InputLocation::Json) => Some("form"),
+                Some(crate::model::InputLocation::Form) => Some("json"),
+                _ => None,
+            };
+            if let Some(other) = other {
+                let hint = crate::hint::Hint {
+                    method: None,
+                    route: None,
+                    location: Some(other.to_string()),
+                    name: None,
+                    siblings: Default::default(),
+                    setup: Vec::new(),
+                };
+                if let Some(shaped) = crate::hint::apply(candidate, &hint) {
+                    progress.debug(format!("answered 415: trying the body as {other}"));
+                    reencoded = Some(shaped);
+                    session.candidate = reencoded.as_ref().unwrap_or(candidate);
+                    let (retried, retried_hit) = exploit::verify(&mut session);
+                    if retried.is_verified() {
+                        exploitation = retried;
+                        hit = retried_hit;
+                    } else {
+                        session.candidate = candidate;
+                    }
+                }
+            }
+        }
         if exploitation.is_verified() && !session.auth.is_empty() {
             if let Some(plan) = &signin_plan {
                 exploitation.how = exploitation.how.take().map(|how| {
