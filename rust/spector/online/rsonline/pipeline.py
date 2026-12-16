@@ -258,6 +258,9 @@ class Pipeline:
             "SPECTOR_BUILD_JOBS": str(self.options.build_jobs),
             "SPECTOR_BUILD_MEMORY": self.options.build_memory,
             "NO_COLOR": "1",
+            # Every request and what it showed (status, effect, sink): the log says why an
+            # attack did not reach its sink, which is where most findings stop.
+            "SPECTOR_DEBUG": "1",
         })
         if self.options.cpu_shares:
             env["SPECTOR_CPU_SHARES"] = str(self.options.cpu_shares)
@@ -274,7 +277,7 @@ class Pipeline:
     def _write_log(self, job: Job, stage: str, argv: Sequence[str], finished: util.Finished) -> None:
         text = "$ %s\n[exit %s, %.0f s%s]\n\n%s\n" % (
             " ".join(argv), finished.code, finished.seconds, ", time limit" if finished.timed_out else "",
-            util.redact(util.tail(finished.stderr, 400), self.secrets))
+            util.redact(util.tail(finished.stderr, 4000 if stage == "verify" else 400), self.secrets))
         util.write_text(self.store.run_path("logs", "%s.%s.log" % (job.slug, stage)), text)
 
     def release(self, job: Job) -> None:
