@@ -954,7 +954,8 @@ fn config_from_example(message: &str, root: &Path, launch: &Launch, provided: &[
     let separators = |character: char| character.is_whitespace() || matches!(character, '"' | '\'' | '`' | ':' | ',' | '(' | ')' | '[' | ']' | '=');
     // A panic on a missing file names no file: the source at the panic's location does.
     let mut text = message.to_string();
-    if message.contains("NotFound") || message.to_ascii_lowercase().contains("no such file") {
+    let missing = message.contains("NotFound") || message.to_ascii_lowercase().contains("no such file");
+    if missing {
         text.push('\n');
         text.push_str(&source_at_panic(message, root, launch).unwrap_or_default());
     }
@@ -998,6 +999,47 @@ fn config_from_example(message: &str, root: &Path, launch: &Launch, provided: &[
                     }
                 }
             }
+        }
+    }
+    // A file not found whose name the message and the source around the panic do not spell
+    // (the path is a setting's default, set elsewhere): the configuration the repository ships
+    // an example of, beside the program, that does not exist yet.
+    if !missing {
+        return None;
+    }
+    for directory in &directories {
+        let Ok(entries) = std::fs::read_dir(root.join(directory)) else { continue };
+        let mut names: Vec<String> = entries.filter_map(|entry| entry.ok()?.file_name().into_string().ok()).collect();
+        names.sort();
+        for name in names {
+            let Some(target) = example_target(&name) else { continue };
+            let source = root.join(join(directory, &name));
+            let target = join(directory, &target);
+            if root.join(&target).exists() || !source.is_file() || source.metadata().map_or(true, |meta| meta.len() > 256 * 1024) {
+                continue;
+            }
+            if let Ok(content) = std::fs::read_to_string(&source) {
+                return Some((target, fill_placeholders(&content, provided)));
+            }
+        }
+    }
+    None
+}
+
+/// The configuration file an example's name stands for (`Config.example.toml` → `Config.toml`,
+/// `app.yaml.sample` → `app.yaml`), when it is one.
+fn example_target(name: &str) -> Option<String> {
+    for marker in ["example", "sample", "dist", "template", "default"] {
+        let target = if let Some(stem) = name.strip_suffix(&format!(".{marker}")) {
+            stem.to_string()
+        } else if let Some((stem, extension)) = name.split_once(&format!(".{marker}.")) {
+            format!("{stem}.{extension}")
+        } else {
+            continue;
+        };
+        let (stem, extension) = target.rsplit_once('.')?;
+        if !stem.is_empty() && CONFIG_EXTENSIONS.contains(&extension) {
+            return Some(target);
         }
     }
     None
@@ -1334,6 +1376,16 @@ mod tests {
         let message = "Error: tidak bisa membaca config.toml\n\nCaused by:\n    No such file or directory (os error 2)";
         assert_eq!(config_from_example(message, &root, &launch, &[]), Some(("server/config.toml".to_string(), "port = 8080\n".to_string())));
         assert_eq!(config_from_example("could not read settings.yaml", &root, &launch, &[]), None);
+        // A panic on a missing file whose name is a setting's default: the example beside the program.
+        let other = util::temp_dir("rustspector-config-default").unwrap();
+        std::fs::create_dir_all(other.join("server")).unwrap();
+        std::fs::write(other.join("server/Config.example.toml"), "listen = \"0.0.0.0:6665\"\n").unwrap();
+        let panic = "thread 'main' panicked at src/state/config.rs:96:285:\ncalled `Result::unwrap()` on an `Err` value: Os { code: 2, kind: NotFound, message: \"No such file or directory\" }";
+        assert_eq!(config_from_example(panic, &other, &launch, &[]), Some(("server/Config.toml".to_string(), "listen = \"0.0.0.0:6665\"\n".to_string())));
+        let _ = std::fs::remove_dir_all(&other);
+        assert_eq!(example_target("app.yaml.sample").as_deref(), Some("app.yaml"));
+        assert_eq!(example_target(".env.example"), None);
+        assert_eq!(example_target("README.example.md"), None);
         let example = "[database]\nurl = \"${DATABASE_URL}\"\n# jwt_secret = \"x\"\n[auth]\njwt_secret = \"change-me-please\"\nname = \"site\"\napi_key: <your key>\n";
         let filled = fill_placeholders(example, &[]);
         assert!(filled.contains("url = \"sqlite::memory:\""), "{filled}");

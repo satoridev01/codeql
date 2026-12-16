@@ -106,6 +106,12 @@ pub fn poc_command(spec: &RequestSpec) -> String {
     command
 }
 
+/// PoC commands (and the text that quotes them) for a program that serves HTTPS with a
+/// certificate of its own.
+pub fn over_tls(text: &str) -> String {
+    text.replace("curl -sS -i ", "curl -k -sS -i ").replace("http://TARGET_HOST", "https://TARGET_HOST")
+}
+
 /// Reads what `curl -i` printed.
 pub fn parse_response(output: &util::Output) -> Response {
     if let Some(error) = &output.spawn_error {
@@ -171,6 +177,14 @@ mod tests {
 
     fn output(stdout: &[u8]) -> util::Output {
         util::Output { code: Some(0), stdout: stdout.to_vec(), ..util::Output::default() }
+    }
+
+    #[test]
+    fn a_poc_for_a_program_serving_https() {
+        let command = poc_command(&RequestSpec::get("/files?name=../x"));
+        let shown = over_tls(&format!("$ {command}\nHTTP/1.1 200 OK"));
+        assert!(shown.starts_with("$ curl -k -sS -i "), "{shown}");
+        assert!(shown.contains("https://TARGET_HOST/files?name=../x") && !shown.contains("http://"), "{shown}");
     }
 
     #[test]

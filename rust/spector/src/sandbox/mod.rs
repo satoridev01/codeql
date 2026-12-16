@@ -161,6 +161,11 @@ pub trait Sandbox {
         false
     }
 
+    /// Whether the program serves HTTPS, so its requests and PoCs use `https://`.
+    fn tls(&self) -> bool {
+        false
+    }
+
     /// How the program ended, when it did and the runtime recorded it: its exit status, or
     /// 128 plus the signal that ended it.
     fn exit_status(&mut self) -> Option<i32> {

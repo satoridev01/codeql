@@ -78,6 +78,8 @@ pub struct DockerSandbox {
     target: Target,
     options: Options,
     port: Option<u16>,
+    /// The program answers HTTPS on its port (a self-signed certificate is accepted).
+    tls: bool,
     networks_ready: bool,
     source_loaded: bool,
     fetched: bool,
@@ -226,6 +228,7 @@ impl DockerSandbox {
             target,
             options,
             port: None,
+            tls: false,
             networks_ready: false,
             source_loaded: false,
             fetched: false,
@@ -854,22 +857,35 @@ impl Sandbox for DockerSandbox {
             // with 404: a port whose `/` is something else is the application's.
             let private = crate::sandbox::loopback_ports(&table.out());
             listening.sort_by_key(|port| (*port != APP_PORT, private.contains(port)));
-            let mut answering: Option<u16> = None;
+            let mut answering: Option<(u16, bool)> = None;
             for port in &listening {
                 self.port = Some(*port);
-                let answer = self.send(&RequestSpec::get("/"));
-                if answer.answered() && (answer.status != 404 || listening.len() == 1) {
+                // HTTP, then HTTPS when the port took the connection but did not speak HTTP.
+                let mut reply = None;
+                for tls in [false, true] {
+                    self.tls = tls;
+                    let answer = self.send(&RequestSpec::get("/"));
+                    if answer.answered() {
+                        reply = Some(answer);
+                        break;
+                    }
+                    if answer.error.as_deref().is_some_and(|error| error.contains("Failed to connect") || error.contains("Connection refused")) {
+                        break;
+                    }
+                }
+                let Some(answer) = reply else { continue };
+                if answer.status != 404 || listening.len() == 1 {
                     return Ok(());
                 }
-                if answer.answered() {
-                    answering.get_or_insert(*port);
-                }
+                answering.get_or_insert((*port, self.tls));
             }
-            if let Some(port) = answering {
+            if let Some((port, tls)) = answering {
                 self.port = Some(port);
+                self.tls = tls;
                 return Ok(());
             }
             self.port = None;
+            self.tls = false;
             if Instant::now() >= deadline {
                 break;
             }
@@ -924,7 +940,11 @@ impl Sandbox for DockerSandbox {
             return Response { error: Some("the program is not running".to_string()), ..Response::default() };
         };
         let mut args = vec!["curl".to_string()];
-        args.extend(driver::curl_args(spec, &format!("http://127.0.0.1:{port}")));
+        if self.tls {
+            args.push("-k".to_string());
+        }
+        let scheme = if self.tls { "https" } else { "http" };
+        args.extend(driver::curl_args(spec, &format!("{scheme}://127.0.0.1:{port}")));
         let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
         // The body, when there is one, is piped on standard input (`exec -i`).
         let body = spec.body.as_ref().map(|body| body.as_bytes());
@@ -983,6 +1003,10 @@ impl Sandbox for DockerSandbox {
             .filter_map(|line| line.strip_prefix(&format!("{root}/")))
             .map(str::to_string)
             .collect()
+    }
+
+    fn tls(&self) -> bool {
+        self.tls
     }
 
     fn exit_status(&mut self) -> Option<i32> {
