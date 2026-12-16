@@ -81,12 +81,13 @@ impl Workspace {
             .package_of(file)
             .ok_or_else(|| format!("no Cargo package contains `{file}`"))?;
         let runner = if owner.bins.is_empty() {
+            // A fuzzing harness is never the program; a dependent that serves comes first.
             let mut dependents: Vec<&Package> = self
                 .packages
                 .iter()
-                .filter(|package| !package.bins.is_empty() && package.dependencies.contains(&owner.name))
+                .filter(|package| !package.bins.is_empty() && package.dependencies.contains(&owner.name) && !is_fuzzing(package))
                 .collect();
-            dependents.sort_by_key(|package| package.dir.len());
+            dependents.sort_by_key(|package| (!serves(root, package), package.dir.len()));
             *dependents.first().ok_or_else(|| {
                 format!(
                     "`{}` is a library and no binary in the repository depends on it, so there is no program to start",
@@ -199,6 +200,23 @@ fn read_package(root: &Path, dir: &str) -> Option<Package> {
     Some(Package { name, dir: dir.to_string(), bins, default_run, dependencies })
 }
 
+/// Whether a package is a fuzzing harness (cargo-fuzz, AFL, honggfuzz), not a program.
+fn is_fuzzing(package: &Package) -> bool {
+    package.dependencies.iter().any(|name| matches!(name.as_str(), "libfuzzer-sys" | "afl" | "honggfuzz" | "bolero"))
+        || package.dir.split('/').any(|part| part == "fuzz")
+        || package.bins.iter().any(|bin| bin.path.contains("fuzz_targets/"))
+}
+
+const SERVER_HINTS: &[&str] =
+    &["HttpServer", "axum::serve", "TcpListener", ".bind(", "rocket::build", "warp::serve", ".listen(", "Server::bind"];
+
+/// Whether one of a package's binaries looks like it serves HTTP.
+fn serves(root: &Path, package: &Package) -> bool {
+    package.bins.iter().any(|bin| {
+        std::fs::read_to_string(root.join(&bin.path)).map(|text| SERVER_HINTS.iter().any(|hint| text.contains(hint))).unwrap_or(false)
+    })
+}
+
 /// The binary to start: `default-run`, the only one, the one that looks like a server, or
 /// the one named after the package.
 fn choose_bin(root: &Path, package: &Package) -> Option<Bin> {
@@ -210,8 +228,6 @@ fn choose_bin(root: &Path, package: &Package) -> Option<Bin> {
     if package.bins.len() <= 1 {
         return package.bins.first().cloned();
     }
-    const SERVER_HINTS: &[&str] =
-        &["HttpServer", "axum::serve", "TcpListener", ".bind(", "rocket::build", "warp::serve", ".listen(", "Server::bind"];
     let serving = package.bins.iter().find(|bin| {
         std::fs::read_to_string(root.join(&bin.path))
             .map(|text| SERVER_HINTS.iter().any(|hint| text.contains(hint)))
@@ -328,6 +344,21 @@ mod tests {
         assert_eq!(launch.workspace_dir, "");
         assert!(!launch.has_lockfile);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_fuzzing_harness_is_not_the_program() {
+        let root = util::temp_dir("rustspector-project").unwrap();
+        write(&root, "Cargo.toml", "[workspace]\nmembers = [\"crates/parser\", \"apps/api\", \"fuzz\"]\n");
+        write(&root, "crates/parser/Cargo.toml", "[package]\nname = \"parser\"\n");
+        write(&root, "crates/parser/src/lib.rs", "pub fn parse() {}\n");
+        write(&root, "fuzz/Cargo.toml", "[package]\nname = \"parser-fuzz\"\n[dependencies]\nlibfuzzer-sys = \"0.4\"\nparser = { path = \"../crates/parser\" }\n[[bin]]\nname = \"parse\"\npath = \"fuzz_targets/parse.rs\"\n");
+        write(&root, "fuzz/fuzz_targets/parse.rs", "fn main() {}\n");
+        write(&root, "apps/api/Cargo.toml", "[package]\nname = \"api\"\n[dependencies]\nparser = { path = \"../../crates/parser\" }\n");
+        write(&root, "apps/api/src/main.rs", "fn main() { let _ = std::net::TcpListener::bind(\"0.0.0.0:3000\"); }\n");
+        let launch = Workspace::load(&root).launch_for(&root, "crates/parser/src/lib.rs").unwrap();
+        assert_eq!(launch.package, "api");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
