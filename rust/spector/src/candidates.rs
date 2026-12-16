@@ -610,7 +610,7 @@ fn plan_input(site: &SourceSite, steps: &[Step], sources: &mut Sources, numbers:
         let Ok(other_location) = location_of(&other.extractor) else { continue };
         for field in &other.fields {
             if !field.optional && !siblings.iter().any(|known| known.name == field.name && known.location == other_location) {
-                siblings.push(Sibling { location: other_location, name: field.name.clone(), ty: field.ty.clone() });
+                siblings.push(Sibling { location: other_location, name: field.name.clone(), ty: field.ty.clone(), value: None });
             }
         }
     }

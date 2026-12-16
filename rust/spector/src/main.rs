@@ -12,6 +12,7 @@ mod codeql;
 mod driver;
 mod exploit;
 mod fix;
+mod hint;
 mod instrument;
 mod license;
 mod marker;

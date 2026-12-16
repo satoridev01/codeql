@@ -445,11 +445,21 @@ enum ModelError {
 /// One request to the model through the `claude` CLI: one turn, no tools, no settings, an
 /// empty working directory. `LLM_API_KEY` and `LLM_BASE_URL` select the endpoint.
 fn ask_model(prompt: &str, options: &FixOptions) -> Result<String, ModelError> {
+    ask_with(SYSTEM_PROMPT, prompt, options)
+}
+
+/// One turn of the model with `system` as its system prompt and no tools; `None` when it
+/// gave no answer.
+pub fn ask(system: &str, prompt: &str, options: &FixOptions) -> Option<String> {
+    ask_with(system, prompt, options).ok()
+}
+
+fn ask_with(system: &str, prompt: &str, options: &FixOptions) -> Result<String, ModelError> {
     let directory = util::temp_dir("rustspector-llm").map_err(|error| ModelError::Stop(format!("no working directory for the model: {error}")))?;
     let mut command = Command::new("claude");
     command
         .args(["-p", "--output-format", "text", "--max-turns", "1", "--tools", "", "--no-session-persistence"])
-        .args(["--disable-slash-commands", "--strict-mcp-config", "--setting-sources", "", "--system-prompt", SYSTEM_PROMPT])
+        .args(["--disable-slash-commands", "--strict-mcp-config", "--setting-sources", "", "--system-prompt", system])
         .current_dir(&directory)
         .env_remove("ANTHROPIC_MODEL");
     if let Some(model) = &options.model {

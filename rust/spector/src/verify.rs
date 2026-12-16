@@ -363,6 +363,7 @@ fn run_group(
     let mut serving = false;
     let mut moved = false;
     let mut granted: Vec<String> = Vec::new();
+    let mut hints = 0;
     // Satori's callback service names the marker when the account's token is at hand.
     let mut callbacks = std::env::var("SATORI_TOKEN").is_ok_and(|token| !token.trim().is_empty());
     let mut lease: Option<callback::Lease> = None;
@@ -467,6 +468,8 @@ fn run_group(
             }
         }
 
+        // A request shape a model suggested, when the built-in ones do not reach the sink.
+        let rescued: Option<Candidate>;
         let mut session = Session::new(sandbox.as_mut(), candidate, progress, "original");
         // A handler that authenticates its caller refuses the attack without a session: the
         // program's own registration and login open one first.
@@ -514,6 +517,32 @@ fn run_group(
             if !switched {
                 for switch in &switches {
                     session.sandbox.remove_env(&switch.name);
+                }
+            }
+        }
+        if exploitation.outcome == "not-reproduced" && hints < MAX_HINTS && !progress.exhausted() {
+            if let Some(model) = options.fix.as_ref().filter(|fix| fix.llm) {
+                let answered = exploit::answer_to_harmless(&mut session).unwrap_or_default();
+                let shaped = crate::hint::ask(root, candidate, &answered, model).and_then(|hint| crate::hint::apply(candidate, &hint));
+                hints += 1;
+                if let Some(shaped) = shaped {
+                    progress.debug(format!(
+                        "trying the request shape a model suggested: {} {}",
+                        shaped.entry.method.as_deref().unwrap_or("ANY"),
+                        shaped.entry.route.as_deref().unwrap_or("?")
+                    ));
+                    rescued = Some(shaped);
+                    session.candidate = rescued.as_ref().unwrap_or(candidate);
+                    let (retried, retried_hit) = exploit::verify(&mut session);
+                    if retried.is_verified() {
+                        exploitation = retried;
+                        hit = retried_hit;
+                        exploitation.how = exploitation.how.take().map(|how| {
+                            format!("{how}; the request's shape (route, input, other fields) was suggested by a model after the built-in shapes did not reach the sink")
+                        });
+                    } else {
+                        session.candidate = candidate;
+                    }
                 }
             }
         }
@@ -647,6 +676,9 @@ fn observable(candidate: &Candidate) -> bool {
     let name = name.rsplit('.').next().unwrap_or(name);
     !matches!(name, "metadata" | "symlink_metadata" | "exists" | "try_exists" | "is_file" | "is_dir" | "is_symlink" | "canonicalize")
 }
+
+/// The most request shapes a model is asked for in one repository.
+const MAX_HINTS: usize = 3;
 
 /// The most directories a program is given to write into.
 const MAX_WRITABLE: usize = 4;

@@ -141,6 +141,9 @@ pub struct Sibling {
     pub name: String,
     /// The Rust type as written, used to pick a value the extractor will deserialize.
     pub ty: String,
+    /// A value to send instead of one picked by type (a model's request hint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
 }
 
 /// How the tainted value is delivered. This is the adapter's own planning data; it travels
