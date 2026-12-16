@@ -373,6 +373,26 @@ pub fn listening_ports(proc_net_tcp: &str) -> Vec<u16> {
     ports
 }
 
+/// The listening ports bound to the loopback address only (`127.0.0.1`, `::1`): what a
+/// program keeps for itself, such as a health or metrics endpoint, while it serves on all.
+pub fn loopback_ports(proc_net_tcp: &str) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for line in proc_net_tcp.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 4 || fields[3] != "0A" {
+            continue;
+        }
+        let Some((address, port)) = fields[1].rsplit_once(':') else { continue };
+        let loopback = address.eq_ignore_ascii_case("0100007F") || address.eq_ignore_ascii_case("00000000000000000000000001000000");
+        if let (true, Ok(port)) = (loopback, u16::from_str_radix(port, 16)) {
+            if !ports.contains(&port) {
+                ports.push(port);
+            }
+        }
+    }
+    ports
+}
+
 /// Environment every started program gets, before the repository's own example values.
 pub fn base_env(port: u16, host: &str) -> Vec<(String, String)> {
     [
@@ -396,6 +416,13 @@ pub fn base_env(port: u16, host: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_loopback_listeners_apart() {
+        let table = "  sl  local_address rem_address   st\n   0: 0100007F:270F 00000000:0000 0A 0\n   1: 00000000:11D7 00000000:0000 0A 0\n";
+        assert_eq!(loopback_ports(table), vec![9999]);
+        assert_eq!(listening_ports(table), vec![4567, 9999]);
+    }
 
     #[test]
     fn reads_listening_sockets() {

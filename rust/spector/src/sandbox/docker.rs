@@ -804,13 +804,25 @@ impl Sandbox for DockerSandbox {
                 )));
             }
             listening = listening_ports(&table.out());
-            // The port the program was asked to use first, then any other listener.
-            listening.sort_by_key(|port| *port != APP_PORT);
+            // The port the program was asked to use first, then any other listener. A program
+            // may also serve a health or metrics endpoint on another port, which answers `/`
+            // with 404: a port whose `/` is something else is the application's.
+            let private = crate::sandbox::loopback_ports(&table.out());
+            listening.sort_by_key(|port| (*port != APP_PORT, private.contains(port)));
+            let mut answering: Option<u16> = None;
             for port in &listening {
                 self.port = Some(*port);
-                if self.send(&RequestSpec::get("/")).answered() {
+                let answer = self.send(&RequestSpec::get("/"));
+                if answer.answered() && (answer.status != 404 || listening.len() == 1) {
                     return Ok(());
                 }
+                if answer.answered() {
+                    answering.get_or_insert(*port);
+                }
+            }
+            if let Some(port) = answering {
+                self.port = Some(port);
+                return Ok(());
             }
             self.port = None;
             if Instant::now() >= deadline {
