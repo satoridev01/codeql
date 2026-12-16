@@ -462,7 +462,9 @@ fn scan(args: ScanArgs) -> Result<u8> {
                 threat_models: args.threat_models.clone(),
                 no_models: args.no_models,
                 ql_root: args.ql_root.clone(),
-                packs: args.packs.clone(),
+                // Resolved once, here: a controller swaps in newly built packs by moving a
+                // symbolic link, and one scan must use one version throughout.
+                packs: args.packs.as_ref().map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone())),
                 runtime: match args.scan_runtime {
                     ScanRuntimeArg::Host => codeql::ScanRuntime::Host,
                     ScanRuntimeArg::Docker => codeql::ScanRuntime::Docker,

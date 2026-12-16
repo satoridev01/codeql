@@ -148,7 +148,7 @@ def options_from(args: argparse.Namespace) -> Options:
         review_timeout=args.peer_review_timeout, satori_sync=args.satori_sync, satori_profile=args.satori_profile,
         satori_cli=args.satori_cli, analyze_uncontactable=args.analyze_uncontactable,
         analyze_reported=args.analyze_reported, verify_intentionally_vulnerable=args.verify_intentionally_vulnerable,
-        packs=str(Path(args.packs).expanduser().resolve()) if args.packs else None, min_free_gb=args.min_free_gb,
+        packs=str(Path(args.packs).expanduser().absolute()) if args.packs else None, min_free_gb=args.min_free_gb,
         run_minutes=args.run_minutes, drain_minutes=args.run_drain_minutes, skip_preflight=args.skip_preflight)
 
 
