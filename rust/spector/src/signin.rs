@@ -324,7 +324,38 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<Vec<(String, St
     if !opened.is_empty() {
         return Ok(opened);
     }
+    // A first account the program creates with a password of its own: the published first-run
+    // defaults, as JSSpector tries them. Few, since a login that counts failures locks.
+    for spec in default_attempts(plan) {
+        let response = sandbox.send(&spec);
+        if response.status / 100 == 2 {
+            let session = session_of(&response);
+            if !session.is_empty() {
+                return Ok(session);
+            }
+        }
+    }
     Err(format!("signing in through {} opened no session", plan.describe()))
+}
+
+/// First-run passwords programs ship and expect their operator to change, the empty one for a
+/// first start that accepts any password.
+const DEFAULT_PASSWORDS: &[&str] = &["admin", "123456", "password", "changeme", "admin123", ""];
+
+/// The login requests that try the first-run defaults: the `admin` account with each default
+/// password, by name and, when the login reads a name, by email as well.
+fn default_attempts(plan: &Plan) -> Vec<RequestSpec> {
+    // An identifier field that takes either (`login`, `identifier`, `user`): the email too.
+    let either = plan.login.fields.iter().any(|field| credential(&field.name) == Some("username") && !field.name.to_ascii_lowercase().contains("name"));
+    let mut attempts = Vec::new();
+    for password in DEFAULT_PASSWORDS {
+        let account = Account { username: "admin".to_string(), email: "admin@example.com".to_string(), password: password.to_string() };
+        attempts.push(request(&plan.login, &account, false));
+        if either {
+            attempts.push(request(&plan.login, &account, true));
+        }
+    }
+    attempts
 }
 
 #[cfg(test)]
@@ -358,6 +389,21 @@ mod tests {
         assert_eq!(value["email"], "u1@example.com");
         assert_eq!(value["password"], "pw");
         assert!(value.get("display_name").is_some_and(|name| name == "Spector"));
+    }
+
+    #[test]
+    fn the_first_run_defaults_are_tried_last_and_few() {
+        let field = |name: &str| Field { name: name.to_string(), ty: "String".to_string(), optional: false };
+        let login = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("login"), field("password")] };
+        let attempts = default_attempts(&Plan { register: None, login, seeded: false });
+        assert!(attempts.len() <= 12, "{}", attempts.len());
+        let bodies: Vec<serde_json::Value> = attempts.iter().map(|spec| serde_json::from_str(spec.body.as_deref().unwrap()).unwrap()).collect();
+        assert_eq!((bodies[0]["login"].as_str(), bodies[0]["password"].as_str()), (Some("admin"), Some("admin")));
+        assert!(bodies.iter().any(|body| body["password"] == "123456" && body["login"] == "admin@example.com"));
+        assert!(bodies.iter().any(|body| body["password"] == ""));
+        // A `username` field takes no email: one request per password.
+        let named = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("username"), field("password")] };
+        assert_eq!(default_attempts(&Plan { register: None, login: named, seeded: false }).len(), DEFAULT_PASSWORDS.len());
     }
 
     #[test]
