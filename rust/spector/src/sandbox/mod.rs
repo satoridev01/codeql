@@ -463,7 +463,13 @@ pub fn credentials_in(listing: &str) -> Vec<(String, String)> {
             Some((path.to_string(), value))
         })
         .filter(|(path, value)| {
-            !path.ends_with(".rs")
+            // A file of its own is presented as a bearer token only when its name says it is one
+            // (`daemon.token`, `admin.token`, `api_key`): a `secret.key` signs tokens and a
+            // `password` file is a password, neither is accepted as a bearer token.
+            let name = path.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+            let bearer = path.ends_with("#config") || name.contains("token") || name.contains("api") && name.contains("key");
+            bearer
+                && !path.ends_with(".rs")
                 && (8..=256).contains(&value.len())
                 && value.bytes().all(|byte| byte.is_ascii_graphic())
         })
@@ -512,6 +518,8 @@ mod tests {
                        /data/notes.txt\tsome text with spaces";
         let configured = credentials_in(listing);
         assert_eq!(configured.iter().map(|(_, value)| value.as_str()).collect::<Vec<_>>(), vec!["5f2c9a1e7b3d4c6a8e0f1a2b", "k_1234567890abcdef"]);
+        assert!(credentials_in("/app/data/secret.key\tc2VjcmV0LXNpZ25pbmcta2V5\n/root/.app/initial_password\tHunter22Hunter22").is_empty());
+        assert_eq!(credentials_in("/data/api_key\tak_0123456789abcdef").len(), 1);
         assert!(found[0].0.ends_with("home/.xita/daemon.token"));
         assert_eq!(found[0].1, "9f86d081884c7d659a2feaa0c55ad015");
         let _ = std::fs::remove_dir_all(&root);
