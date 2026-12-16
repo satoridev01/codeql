@@ -429,25 +429,55 @@ pub fn base_env(port: u16, host: &str) -> Vec<(String, String)> {
 /// A shell script that lists, as `path<TAB>content`, the small files under `directories` newer
 /// than `started` and named like a credential.
 pub fn credential_script(directories: &str, started: &str) -> String {
-    format!(
-        "for d in {directories}; do [ -d \"$d\" ] && find \"$d\" -maxdepth 5 -type f -size -2k -newer {started} \\( -iname '*token*' -o -iname '*secret*' -o -iname '*api*key*' -o -iname '*password*' -o -iname '*credential*' -o -iname '*passwd*' \\) 2>/dev/null; done | sort -u | head -8 | while read -r f; do printf '%s\\t%s\\n' \"$f\" \"$(head -c 400 \"$f\" | tr -d '\\r\\n')\"; done"
-    )
+    // Two listings, `path<TAB>value`: the small files named like a credential (a token alone in
+    // a file), then the lines of the configuration files the program wrote that set a key named
+    // like a token (`api_token = "…"`), marked `path#config`.
+    const SCRIPT: &str = r#"for d in DIRS; do [ -d "$d" ] && find "$d" -maxdepth 5 -type f -size -2k -newer STARTED \( -iname '*token*' -o -iname '*secret*' -o -iname '*api*key*' -o -iname '*password*' -o -iname '*credential*' -o -iname '*passwd*' \) 2>/dev/null; done | sort -u | head -8 | while read -r f; do printf '%s\t%s\n' "$f" "$(head -c 400 "$f" | tr -d '\r\n')"; done; for d in DIRS; do [ -d "$d" ] && find "$d" -maxdepth 5 -type f -size -64k -newer STARTED \( -iname '*.toml' -o -iname '*.json' -o -iname '*.yaml' -o -iname '*.yml' -o -iname '*.ini' -o -iname '*.conf' -o -iname '*.env' -o -iname '.env' \) 2>/dev/null; done | sort -u | head -12 | while read -r f; do grep -i -E '(token|api[_-]?key)["'"'"']?[[:space:]]*[:=]' "$f" 2>/dev/null | head -4 | while IFS= read -r line; do printf '%s#config\t%s\n' "$f" "$line"; done; done"#;
+    SCRIPT.replace("DIRS", directories).replace("STARTED", started)
+}
+
+/// The value a configuration line sets (`api_token = "abc"`, `"apiToken": "abc",`, `TOKEN=abc`),
+/// when its key names a token or an API key, never a token that refreshes another or guards
+/// against forged requests.
+fn configured_value(line: &str) -> Option<String> {
+    let (key, value) = line.split_once([':', '='])?;
+    let key = key.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+    if !(key.contains("token") || key.contains("api_key") || key.contains("apikey") || key.contains("api-key"))
+        || ["refresh", "csrf", "xsrf", "expires", "ttl", "url", "path", "file", "type"].iter().any(|word| key.contains(word))
+    {
+        return None;
+    }
+    Some(value.trim().trim_end_matches(',').trim().trim_matches(['"', '\'']).to_string())
 }
 
 /// The credentials in `path<TAB>content` lines: one-line values that look like a token (8 to
-/// 256 characters, no white space), the ones named `token` first.
+/// 256 characters, no white space); those in a file named `token` first, then the ones a
+/// configuration file the program wrote sets, then the rest.
 pub fn credentials_in(listing: &str) -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = listing
         .lines()
         .filter_map(|line| line.split_once('\t'))
-        .map(|(path, value)| (path.trim().to_string(), value.trim().to_string()))
+        .filter_map(|(path, content)| {
+            let path = path.trim();
+            let value = if path.ends_with("#config") { configured_value(content)? } else { content.trim().to_string() };
+            Some((path.to_string(), value))
+        })
         .filter(|(path, value)| {
             !path.ends_with(".rs")
                 && (8..=256).contains(&value.len())
                 && value.bytes().all(|byte| byte.is_ascii_graphic())
         })
         .collect();
-    found.sort_by_key(|(path, _)| !path.rsplit('/').next().unwrap_or_default().to_ascii_lowercase().contains("token"));
+    found.sort_by_key(|(path, _)| {
+        let name = path.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+        if name.contains("token") && !path.ends_with("#config") {
+            0
+        } else if path.ends_with("#config") {
+            1
+        } else {
+            2
+        }
+    });
     found
 }
 
@@ -475,6 +505,13 @@ mod tests {
         let output = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
         let found = credentials_in(&String::from_utf8_lossy(&output.stdout));
         assert_eq!(found.len(), 1, "{found:?}");
+        // A configuration file the program wrote with its token in it.
+        let listing = "/root/.orca/config.toml#config\tapi_token = \"5f2c9a1e7b3d4c6a8e0f1a2b\"\n\
+                       /root/.orca/config.toml#config\trefresh_token = \"zzzzzzzzzzzzzzzz\"\n\
+                       /data/settings.json#config\t  \"apiKey\": \"k_1234567890abcdef\",\n\
+                       /data/notes.txt\tsome text with spaces";
+        let configured = credentials_in(listing);
+        assert_eq!(configured.iter().map(|(_, value)| value.as_str()).collect::<Vec<_>>(), vec!["5f2c9a1e7b3d4c6a8e0f1a2b", "k_1234567890abcdef"]);
         assert!(found[0].0.ends_with("home/.xita/daemon.token"));
         assert_eq!(found[0].1, "9f86d081884c7d659a2feaa0c55ad015");
         let _ = std::fs::remove_dir_all(&root);

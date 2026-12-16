@@ -647,6 +647,21 @@ fn run_group(
                 exploitation = retried;
                 hit = retried_hit;
             }
+            // A seeded token the program does not read (its client reads that setting, and the
+            // server keeps a token of its own): the one the program wrote, when it wrote one.
+            if via == "seeded-token" && exploitation.outcome == "not-reproduced" && session.answered_with(&[401, 403]) {
+                if let Some((path, token)) = session.sandbox.created_credentials().into_iter().next() {
+                    progress.debug(format!("the seeded token was refused: presenting the token the program wrote to {path} and trying again"));
+                    session.auth = crate::signin::headers_for_token(&token);
+                    session.written_token = true;
+                    let (retried, retried_hit) = exploit::verify(&mut session);
+                    if retried.is_verified() {
+                        enabled_by.push("written-token".to_string());
+                    }
+                    exploitation = retried;
+                    hit = retried_hit;
+                }
+            }
         }
         if exploitation.outcome == "not-reproduced" && session.answered_with(&[415]) {
             let other = match candidate.input.as_ref().map(|plan| plan.location) {
