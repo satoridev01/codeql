@@ -1,0 +1,252 @@
+//! Signing in before an attack on a route behind authentication, as JSSpector and the
+//! PySpector fork do: the program's own registration and login routes, read from its source,
+//! create a throwaway account and open a session with it; the attack then carries the session
+//! (a bearer token from the login's JSON answer, or its cookies).
+//!
+//! Only credential and identity fields are filled (a password and its confirmation, an e-mail
+//! address, a user name); a field the handler requires beyond those gets a neutral value of
+//! its type. The account never sets a role, a flag or any attribute a visitor could not choose.
+
+use crate::driver::RequestSpec;
+use crate::routes::{Extractor, Field, Project, Route};
+use crate::sandbox::Sandbox;
+use crate::util;
+
+/// One request of the sign-in: a route and the body fields its handler reads.
+#[derive(Debug, Clone)]
+pub struct Step {
+    pub method: String,
+    pub path: String,
+    pub json: bool,
+    pub fields: Vec<Field>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Plan {
+    pub register: Option<Step>,
+    pub login: Step,
+}
+
+impl Plan {
+    /// The routes, for a report: `POST /register, POST /login`.
+    pub fn describe(&self) -> String {
+        let mut steps: Vec<String> = self.register.iter().map(|step| format!("{} {}", step.method, step.path)).collect();
+        steps.push(format!("{} {}", self.login.method, self.login.path));
+        steps.join(", ")
+    }
+}
+
+fn credential(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("pass") || lower.contains("pwd") {
+        Some("password")
+    } else if lower.contains("mail") {
+        Some("email")
+    } else if ["first", "last", "full", "display"].iter().any(|word| lower.contains(word)) {
+        Some("display")
+    } else if ["user", "login", "name", "nick", "handle", "identifier", "account"].iter().any(|word| lower.contains(word)) {
+        Some("username")
+    } else {
+        None
+    }
+}
+
+fn last_segments(path: &str) -> String {
+    path.to_ascii_lowercase()
+}
+
+fn is_login(path: &str) -> bool {
+    let path = last_segments(path);
+    !path.contains("logout")
+        && !path.contains("sign-out")
+        && ["login", "signin", "sign-in", "sign_in", "/token", "/session", "authenticate"].iter().any(|word| path.contains(word))
+}
+
+fn is_register(path: &str) -> bool {
+    let path = last_segments(path);
+    ["register", "signup", "sign-up", "sign_up", "/users", "/accounts"].iter().any(|word| path.ends_with(word) || path.contains(&format!("{word}/")))
+        || ["register", "signup", "sign-up", "sign_up"].iter().any(|word| path.contains(word))
+}
+
+/// The step a route stands for, when its handler reads a JSON or form body with a password.
+fn step(project: &Project, route: &Route) -> Option<Step> {
+    if !(route.method == "POST" || route.method == "ANY") || route.path.contains(['{', '<', ':', '*']) {
+        return None;
+    }
+    let params = project.params_of(&route.handler);
+    let body = params.iter().find(|param| matches!(param.extractor, Extractor::Json | Extractor::Form) && !param.fields.is_empty())?;
+    if !body.fields.iter().any(|field| credential(&field.name) == Some("password")) {
+        return None;
+    }
+    Some(Step { method: "POST".to_string(), path: route.path.clone(), json: body.extractor == Extractor::Json, fields: body.fields.clone() })
+}
+
+/// The program's registration and login, when its source has a login route that reads a
+/// password from its body.
+pub fn plan(project: &Project) -> Option<Plan> {
+    let routes = project.routes();
+    let login = routes.iter().filter(|route| is_login(&route.path)).find_map(|route| step(project, route))?;
+    let register = routes
+        .iter()
+        .filter(|route| is_register(&route.path) && route.path != login.path)
+        .find_map(|route| step(project, route));
+    Some(Plan { register, login })
+}
+
+struct Account {
+    username: String,
+    email: String,
+    password: String,
+}
+
+fn request(step: &Step, account: &Account, use_email: bool) -> RequestSpec {
+    let mut object = serde_json::Map::new();
+    for field in &step.fields {
+        let value = match credential(&field.name) {
+            Some("password") => serde_json::Value::String(account.password.clone()),
+            Some("email") => serde_json::Value::String(account.email.clone()),
+            Some("display") => serde_json::Value::String("Spector".to_string()),
+            Some(_) if use_email && !field.name.to_ascii_lowercase().contains("name") => serde_json::Value::String(account.email.clone()),
+            Some(_) => serde_json::Value::String(account.username.clone()),
+            None if field.optional => continue,
+            None => crate::candidates::benign_value(&field.ty),
+        };
+        object.insert(field.name.clone(), value);
+    }
+    let (content_type, body) = if step.json {
+        ("application/json", serde_json::Value::Object(object).to_string())
+    } else {
+        let pairs: Vec<String> = object
+            .iter()
+            .map(|(key, value)| {
+                let text = match value {
+                    serde_json::Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                format!("{}={}", util::percent_encode(key), util::percent_encode(&text))
+            })
+            .collect();
+        ("application/x-www-form-urlencoded", pairs.join("&"))
+    };
+    RequestSpec {
+        method: step.method.clone(),
+        path: step.path.clone(),
+        headers: vec![("Content-Type".to_string(), content_type.to_string())],
+        body: Some(body),
+    }
+}
+
+/// A bearer token in a JSON answer: the value of a key that names one, up to three levels deep.
+fn token_in(value: &serde_json::Value, depth: usize) -> Option<String> {
+    let serde_json::Value::Object(object) = value else { return None };
+    for (key, item) in object {
+        let lower = key.to_ascii_lowercase().replace(['_', '-'], "");
+        if ["token", "accesstoken", "jwt", "idtoken", "authtoken", "sessiontoken", "bearer"].contains(&lower.as_str()) {
+            if let Some(text) = item.as_str().filter(|text| text.len() >= 8 && !text.contains(char::is_whitespace)) {
+                return Some(text.to_string());
+            }
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    object.values().find_map(|item| token_in(item, depth - 1))
+}
+
+/// The session a response opened: its bearer token, its cookies, or both.
+fn session_of(response: &crate::driver::Response) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&response.body) {
+        if let Some(token) = token_in(&value, 3) {
+            headers.push(("Authorization".to_string(), format!("Bearer {token}")));
+        }
+    }
+    let cookies: Vec<String> = response
+        .headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("set-cookie"))
+        .filter_map(|(_, value)| value.split(';').next().map(str::trim).filter(|pair| pair.contains('=')).map(str::to_string))
+        .collect();
+    if !cookies.is_empty() {
+        headers.push(("Cookie".to_string(), cookies.join("; ")));
+    }
+    headers
+}
+
+/// Registers a throwaway account (when the program has a registration route) and signs in
+/// with it. The headers that carry the session, or why none was opened.
+pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<Vec<(String, String)>, String> {
+    let nonce = util::hex(&util::random_bytes(4));
+    let account = Account {
+        username: format!("spector{nonce}"),
+        email: format!("spector{nonce}@example.com"),
+        password: format!("Spector-{nonce}-Aa1!"),
+    };
+    let mut opened = Vec::new();
+    if let Some(register) = &plan.register {
+        let response = sandbox.send(&request(register, &account, false));
+        // Some programs open the session at registration already.
+        opened = session_of(&response);
+    }
+    for use_email in [false, true] {
+        let response = sandbox.send(&request(&plan.login, &account, use_email));
+        if response.status / 100 == 2 {
+            let session = session_of(&response);
+            if !session.is_empty() {
+                return Ok(session);
+            }
+        }
+    }
+    if !opened.is_empty() {
+        return Ok(opened);
+    }
+    Err(format!("signing in through {} opened no session", plan.describe()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_registration_and_the_login_of_a_program() {
+        let source = r#"
+            use axum::{routing::{get, post}, Json, Router};
+            #[derive(serde::Deserialize)] struct Credentials { username: String, password: String }
+            #[derive(serde::Deserialize)] struct NewUser { username: String, email: String, password: String, display_name: Option<String> }
+            async fn login(Json(body): Json<Credentials>) -> String { String::new() }
+            async fn register(Json(body): Json<NewUser>) -> String { String::new() }
+            async fn logout() -> String { String::new() }
+            pub fn app() -> Router {
+                Router::new()
+                    .route("/api/auth/login", post(login))
+                    .route("/api/auth/register", post(register))
+                    .route("/api/auth/logout", post(logout))
+            }
+        "#;
+        let project = Project::from_sources(vec![("src/main.rs".to_string(), source.to_string())]);
+        let plan = plan(&project).expect("a sign-in plan");
+        assert_eq!(plan.login.path, "/api/auth/login");
+        assert_eq!(plan.register.as_ref().map(|step| step.path.as_str()), Some("/api/auth/register"));
+        let account = Account { username: "u1".into(), email: "u1@example.com".into(), password: "pw".into() };
+        let body = request(plan.register.as_ref().unwrap(), &account, false).body.unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["username"], "u1");
+        assert_eq!(value["email"], "u1@example.com");
+        assert_eq!(value["password"], "pw");
+        assert!(value.get("display_name").is_some_and(|name| name == "Spector"));
+    }
+
+    #[test]
+    fn a_session_is_a_token_or_cookies() {
+        let response = crate::driver::Response {
+            status: 200,
+            headers: vec![("Set-Cookie".into(), "sid=abc123; HttpOnly; Path=/".into())],
+            body: r#"{"data": {"access_token": "eyJhbGciOiJIUzI1NiJ9.e30.x"}}"#.into(),
+            error: None,
+        };
+        let session = session_of(&response);
+        assert_eq!(session[0], ("Authorization".to_string(), "Bearer eyJhbGciOiJIUzI1NiJ9.e30.x".to_string()));
+        assert_eq!(session[1], ("Cookie".to_string(), "sid=abc123".to_string()));
+        assert!(session_of(&crate::driver::Response { status: 200, headers: vec![], body: "ok".into(), error: None }).is_empty());
+    }
+}

@@ -207,6 +207,15 @@ impl Project {
         })
     }
 
+    /// The parameters of a handler, with the fields of their request types.
+    pub fn params_of(&self, handler: &Handler) -> Vec<ParamInfo> {
+        self.fns
+            .iter()
+            .find(|entry| identity(&entry.handler) == identity(handler))
+            .map(|entry| entry.params.iter().map(|param| param.info.clone()).collect())
+            .unwrap_or_default()
+    }
+
     /// Routes whose handler is this function (same file and name) or closure (same file and start).
     pub fn routes_to(&self, handler: &Handler) -> Vec<Route> {
         let reaches = |route: &&Route| identity(&route.handler) == identity(handler);

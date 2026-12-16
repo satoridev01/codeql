@@ -247,7 +247,7 @@ fn prove(session: &mut Session, hit: &Attempt, benign: &Benign, target: &FixTarg
 
     for round in ["first", "second"] {
         session.variant = "patched".to_string();
-        session.sandbox.start("patched").map_err(stage)?;
+        session.start("patched").map_err(stage)?;
         // The exact request, with fresh values. An unanswered request proves nothing.
         let replay = exploit::attempt(session, &hit.shape).map_err(|stop| format!("the exploit could not be replayed against the change: {}", describe(&stop)))?;
         if !replay.response.answered() {
@@ -292,7 +292,7 @@ fn prove(session: &mut Session, hit: &Attempt, benign: &Benign, target: &FixTarg
             // Back to the original: the exploit must work again, or something other than
             // the change (state the first run left behind) stopped it.
             session.variant = "original".to_string();
-            session.sandbox.start("original").map_err(stage)?;
+            session.start("original").map_err(stage)?;
             let again = exploit::attempt(session, &hit.shape).map_err(|stop| format!("the exploit could not be replayed on the original source: {}", describe(&stop)))?;
             if !(again.effect && again.bound) {
                 return Err("with the original source restored the exploit did not reproduce, so persistent state rather than the change may have stopped it".to_string());

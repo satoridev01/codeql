@@ -367,6 +367,10 @@ fn run_group(
     let mut callbacks = std::env::var("SATORI_TOKEN").is_ok_and(|token| !token.trim().is_empty());
     let mut lease: Option<callback::Lease> = None;
     let switches = crate::switches::find(root, &launch.workspace_dir);
+    let signin_plan = crate::signin::plan(&crate::routes::Project::load(root));
+    if let Some(plan) = &signin_plan {
+        progress.debug(format!("sign-in for routes behind authentication: {}", plan.describe()));
+    }
     let mut stopped_after_first = false;
     for index in &active {
         let candidate = &file.candidates[*index];
@@ -464,7 +468,24 @@ fn run_group(
         }
 
         let mut session = Session::new(sandbox.as_mut(), candidate, progress, "original");
+        // A handler that authenticates its caller refuses the attack without a session: the
+        // program's own registration and login open one first.
+        if candidate.auth.starts_with("extractor:") {
+            if let Some(plan) = &signin_plan {
+                match session.sign_in(plan) {
+                    Ok(()) => progress.debug(format!("signed in through {}", plan.describe())),
+                    Err(error) => progress.debug(error),
+                }
+            }
+        }
         let (mut exploitation, mut hit) = exploit::verify(&mut session);
+        if exploitation.is_verified() && !session.auth.is_empty() {
+            if let Some(plan) = &signin_plan {
+                exploitation.how = exploitation.how.take().map(|how| {
+                    format!("{how}; the requests carried the session of an account the verifier registered and signed in with ({})", plan.describe())
+                });
+            }
+        }
         // A route a configuration switch turns on refuses the attack until it is set: once
         // more with the switches the source compares to literals, and only then.
         let mut switched = false;
@@ -476,7 +497,7 @@ fn run_group(
             for switch in &switches {
                 session.sandbox.set_env(&switch.name, switch.value());
             }
-            if session.sandbox.start("original").is_ok() {
+            if session.start("original").is_ok() {
                 let (retried, retried_hit) = exploit::verify(&mut session);
                 if retried.is_verified() {
                     exploitation = retried;
