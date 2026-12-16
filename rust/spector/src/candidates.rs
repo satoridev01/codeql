@@ -246,7 +246,8 @@ fn candidate(
                     ));
                 }
             }
-            match plan_input(site, steps, sources) {
+            // A size is a number: for an allocation, a numeric input is the one to drive.
+            match plan_input(site, steps, sources, class == "uncontrolled-allocation") {
                 Ok(plan) => input = Some(plan),
                 Err(reason) => undrivable = undrivable.or(Some(reason)),
             }
@@ -522,7 +523,7 @@ fn not_text(ty: &str) -> String {
 
 /// Works out where the attacker's value goes: the extractor gives the part of the request,
 /// and the trace gives the field.
-fn plan_input(site: &SourceSite, steps: &[Step], sources: &mut Sources) -> Result<InputPlan, String> {
+fn plan_input(site: &SourceSite, steps: &[Step], sources: &mut Sources, numbers: bool) -> Result<InputPlan, String> {
     let param = site.param.as_ref().ok_or_else(|| "the source is not a handler parameter".to_string())?;
     let location = location_of(&param.extractor)?;
     let snippets: Vec<String> = steps.iter().filter_map(|step| sources.snippet(&step.location)).collect();
@@ -560,7 +561,7 @@ fn plan_input(site: &SourceSite, steps: &[Step], sources: &mut Sources) -> Resul
         }
         // Fields that can only hold a number are not where the attacker's text goes.
         let typed = |name: &str| param.fields.iter().find(|field| field.name == name).map(|field| field.ty.as_str());
-        if let Some(first) = names.first().cloned() {
+        if let Some(first) = names.first().cloned().filter(|_| !numbers) {
             names.retain(|name| !typed(name).is_some_and(cannot_hold_text));
             if names.is_empty() {
                 return Err(not_text(typed(&first).unwrap_or_default()));
@@ -587,7 +588,7 @@ fn plan_input(site: &SourceSite, steps: &[Step], sources: &mut Sources) -> Resul
             Some(_) => tuple_elements(&param.inner_type).get(used).cloned().unwrap_or_default(),
             None => param.inner_type.clone(),
         };
-        if cannot_hold_text(&element) {
+        if cannot_hold_text(&element) && !numbers {
             return Err(not_text(&element));
         }
     } else if location == InputLocation::Query || location == InputLocation::Form {
@@ -784,7 +785,7 @@ mod tests {
             end_line: line,
             end_col: col + needle.len(),
         };
-        let planned = plan_input(&site, &[Step { location, message: String::new() }], &mut sources);
+        let planned = plan_input(&site, &[Step { location, message: String::new() }], &mut sources, false);
         let _ = std::fs::remove_dir_all(&directory);
         planned
     }

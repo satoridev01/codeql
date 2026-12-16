@@ -155,6 +155,12 @@ pub trait Sandbox {
     /// start on, instead of its package's.
     fn set_workdir(&mut self, directory: String);
 
+    /// How the program ended, when it did and the runtime recorded it: its exit status, or
+    /// 128 plus the signal that ended it.
+    fn exit_status(&mut self) -> Option<i32> {
+        None
+    }
+
     /// Renders an HTML document in a headless browser with no network and returns the
     /// document as its scripts left it. Runtimes without a browser say so.
     fn render_html(&mut self, _html: &str) -> Result<String, String> {

@@ -66,6 +66,14 @@
       "example": "use std::net::IpAddr;\nfn public(ip: IpAddr) -> bool {\n    match ip {\n        IpAddr::V4(v4) => {\n            let [a, b, ..] = v4.octets();\n            !(v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()\n                || v4.is_broadcast() || v4.is_documentation() || a == 0 || (a == 100 && (64..128).contains(&b)))\n        }\n        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {\n            Some(v4) => public(IpAddr::V4(v4)),\n            None => !(v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00\n                || (v6.segments()[0] & 0xffc0) == 0xfe80),\n        },\n    }\n}"
     },
     {
+      "id": "allocation-upper-bound",
+      "class": "uncontrolled-allocation",
+      "when": "a size, count or length from the request decides how much is allocated (`Vec::with_capacity`, `vec![x; n]`, `String::with_capacity`, `reserve`, `resize`, `repeat`)",
+      "not_when": "the size is already checked against a maximum before the allocation",
+      "change": "Check the value against an upper bound before the allocation and answer a larger one with the route's error answer (a 400 or 413), or clamp it with `.min(MAX)` when the route already treats the value as a limit (page sizes). Choose the bound from what the route serves: an ordinary value must be answered exactly as before. Use `checked_mul` when the size is multiplied.",
+      "example": "const MAX_ITEMS: usize = 10_000;\nif count > MAX_ITEMS {\n    return /* the route's error answer */;\n}\nlet mut items = Vec::with_capacity(count);"
+    },
+    {
       "id": "log-escape-line-breaks",
       "class": "log-injection",
       "when": "a value is written into a log message",

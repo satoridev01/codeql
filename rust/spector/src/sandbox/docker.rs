@@ -67,6 +67,8 @@ pub(super) const USER: &str = "10001:10001";
 pub(super) const CARGO_VOLUME: &str = "rustspector-cargo-v1";
 pub(super) const LABEL: &str = "ci.satori.rustspector";
 const APP_PORT: u16 = 8080;
+/// Where the program's exit status is written when it ends.
+const EXIT_FILE: &str = "/spector-sink/exit";
 const MARKER_ALIAS: &str = "spector-marker";
 const PUBLIC_ALIAS: &str = "public.callback.spector.test";
 
@@ -473,9 +475,15 @@ impl DockerSandbox {
         docker(&full, stdin, timeout)
     }
 
+    /// Whether the program runs: its container does, and has not recorded its exit.
     fn running(&self) -> bool {
         let state = docker(&["inspect", "-f", "{{.State.Running}}", &self.name("app")], None, QUICK);
-        state.ok() && state.out().trim() == "true"
+        if !(state.ok() && state.out().trim() == "true") {
+            return false;
+        }
+        let ended = self.exec(&["test", "-e", EXIT_FILE], None, QUICK);
+        // `test` answers 1 while the file is absent; anything else is a failed exec.
+        ended.code == Some(1)
     }
 
     /// Creates the missing build inputs, empty, in the source volume.
@@ -689,7 +697,9 @@ impl Sandbox for DockerSandbox {
         args.extend(["sh".to_string(), "-c".to_string()]);
         let arguments: String = self.target.args.iter().map(|arg| format!(" {}", util::shell_quote(arg))).collect();
         args.push(format!(
-            "cp -a /src/. /app/ && cd {} && exec /spector-bin/{variant}{arguments}",
+            // The container outlives the program and records how it ended, so what the
+            // program left (the sink record, its output) can be read after it died.
+            "cp -a /src/. /app/ && cd {} || exit 1; /spector-bin/{variant}{arguments}; echo $? > {EXIT_FILE}; exec sleep infinity",
             util::shell_quote(&self.start_dir("/app"))
         ));
         // The previous program's container can outlive its removal when the daemon is slow to
@@ -834,6 +844,11 @@ impl Sandbox for DockerSandbox {
             .filter_map(|line| line.strip_prefix(&format!("{root}/")))
             .map(str::to_string)
             .collect()
+    }
+
+    fn exit_status(&mut self) -> Option<i32> {
+        let read = self.exec(&["cat", EXIT_FILE], None, QUICK);
+        read.ok().then(|| read.out().trim().parse().ok()).flatten()
     }
 
     fn take_sink_hits(&mut self) -> Vec<String> {

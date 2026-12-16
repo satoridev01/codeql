@@ -26,6 +26,7 @@ pub enum Family {
     Ssrf,
     LogInjection,
     Xss,
+    Allocation,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -141,7 +142,7 @@ pub const CATALOG: &[ClassInfo] = &[
         cwe: "CWE-770",
         severity: Severity::High,
         name: "Uncontrolled allocation size",
-        drive: Drive::NotYet("no oracle yet: an availability proof needs a memory-limit differential between a large and a small request"),
+        drive: Drive::Driven(Family::Allocation),
         description: "A value an attacker controls chooses the size of an allocation, so one request can exhaust the process's memory.",
         remediation: "Check the size against an upper bound before allocating.",
         cvss_impact: "VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",

@@ -113,7 +113,10 @@ spent.
 ## Scope
 
 Driven end to end: path traversal (read, write, delete), command injection, SQL injection,
-SSRF, log injection and reflected XSS, in axum and actix-web handlers. Log injection is proven
+SSRF, log injection, reflected XSS and uncontrolled allocation, in axum and actix-web handlers.
+An uncontrolled allocation is proven when a request asking for a huge size ends the program
+(killed at the sandbox's memory limit, or aborted on a failed allocation) while the marker in
+front of the planned allocation ran, and a small size is answered with the program running. Log injection is proven
 by a line of the program's own output that starts with a token minted for the request, after a
 line break in the value; the same text without the line break must not start one. Reflected
 XSS is proven by rendering the HTML the program answered with in a headless Chromium that has
@@ -126,7 +129,7 @@ those configuration switches set; a finding proven that way names them as its pr
 
 Reported with the reason they are not driven:
 
-- `regex-injection`, `deserialization`, `uncontrolled-allocation`,
+- `regex-injection`, `deserialization`,
   `invalid-pointer-access`, `use-after-lifetime`: no oracle yet.
 - The configuration and cryptography queries (cleartext logging, storage and transmission,
   plain HTTP, weak algorithms and hashes, disabled certificate checks, cookie attributes,

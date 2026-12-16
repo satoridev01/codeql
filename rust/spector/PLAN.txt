@@ -138,7 +138,7 @@ peer review, Satori synchronization, a dashboard and a status report. See
 
 Reported and not driven (each with its reason in the report):
 
-- regex-injection, deserialization, uncontrolled-allocation,
+- regex-injection, deserialization,
   invalid-pointer-access, use-after-lifetime: no oracle yet;
 - the ten configuration and cryptography queries: static-only by nature;
 - sources that are not handler parameters (command line, environment, files,
