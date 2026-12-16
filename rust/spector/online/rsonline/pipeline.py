@@ -82,8 +82,8 @@ class Options:
     probe_budget: int = 180
     max_candidates: int = 6
     fix: bool = True
-    fix_attempts: int = 2
-    fix_timeout: int = 1200
+    fix_attempts: int = 3
+    fix_timeout: int = 1800
     fix_model: str = "claude-sonnet-5-5"
     peer_review: bool = True
     review_model: str = "claude-opus-5-5"

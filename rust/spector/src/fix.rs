@@ -215,6 +215,25 @@ fn describe(stop: &Stop) -> String {
     }
 }
 
+/// What the next attempt has to do differently, for the kinds of rejection the proof gives.
+fn direction(reason: &str) -> Option<&'static str> {
+    if reason.starts_with("the change does not compile") {
+        Some("Make the change compile: use only items the file can already reach (the standard library and the crates it imports), with their exact names and signatures, and keep the types the surrounding code expects.")
+    } else if reason.starts_with("the exploit still works") || reason.starts_with("the change stops the original request but not") {
+        Some("The value still reached the sink with its effect. Neutralize the value itself on its way to the sink, for every spelling of the attack, instead of matching the request shown.")
+    } else if reason.contains("breaks the route") {
+        Some("The change also refused or altered the legitimate use. Let ordinary values through unchanged, answered with the same status and body as before; refuse only what the attack needs.")
+    } else if reason.starts_with("the program does not start") || reason.starts_with("the program stopped answering") {
+        Some("The program has to start and answer as before: change only the vulnerable code path, not initialization, configuration or signatures.")
+    } else if reason.contains("repeated a change") {
+        Some("Take a different approach, from another fix recipe.")
+    } else if reason.contains("file markers") || reason.contains("the reply") {
+        Some("Reply with the whole text you were given, changed, between the two marker lines, and nothing else.")
+    } else {
+        None
+    }
+}
+
 /// The proof. Returns the controls that held, or the reason the change is rejected.
 fn prove(session: &mut Session, hit: &Attempt, benign: &Benign, target: &FixTarget, text: &str) -> Result<Vec<String>, String> {
     let stage = |error: StageError| match error {
@@ -383,6 +402,11 @@ fn prompt(
         text.push_str("\nEarlier changes were tested and rejected. Do not repeat them; address the reasons.\n<untrusted_rejected_changes>\n");
         for (index, entry) in rejected.iter().enumerate().rev().take(8).rev() {
             text.push_str(&format!("attempt {}: {}\n", index + 1, entry.reason));
+        }
+        let mut directions: Vec<&str> = rejected.iter().rev().take(8).filter_map(|entry| direction(&entry.reason)).collect();
+        directions.dedup();
+        for direction in directions {
+            text.push_str(&format!("=> {direction}\n"));
         }
         for diff in rejected_diffs.iter().rev().take(3).rev() {
             text.push_str(&format!("---\n{}\n", util::clip(diff, 3000)));
@@ -634,6 +658,15 @@ mod tests {
 
     const PRISTINE: &str = "fn read(name: String) -> String {\n    std::fs::read_to_string(name).unwrap_or_default()\n}\n";
     const FIXED: &str = "fn read(name: String) -> String {\n    if name.contains(\"..\") {\n        return String::new();\n    }\n    std::fs::read_to_string(name).unwrap_or_default()\n}\n";
+
+    #[test]
+    fn rejections_become_directions() {
+        assert!(direction("the change does not compile:\nerror[E0425]").unwrap().contains("compile"));
+        assert!(direction("the exploit still works with the change: GET /x (HTTP 200) had its effect again").unwrap().contains("every spelling"));
+        assert!(direction("the change stops the original request but not the `absolute` spelling: GET /x").unwrap().contains("every spelling"));
+        assert!(direction("the change breaks the route: the legitimate request was answered HTTP 400, and HTTP 200 before the change").unwrap().contains("ordinary values"));
+        assert!(direction("the sandbox failed while testing the change: timeout").is_none());
+    }
 
     #[test]
     fn every_class_with_an_oracle_has_fix_recipes() {
