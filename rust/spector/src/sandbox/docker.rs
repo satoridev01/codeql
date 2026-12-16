@@ -88,6 +88,8 @@ pub struct DockerSandbox {
     writable: Vec<String>,
     /// The browser container runs (`render_html`).
     browser_started: bool,
+    /// The files container runs (`files_exec`).
+    files_started: bool,
     notes: Vec<String>,
 }
 
@@ -201,6 +203,7 @@ impl DockerSandbox {
             services: Vec::new(),
             writable: Vec::new(),
             browser_started: false,
+            files_started: false,
             notes: Vec::new(),
         })
     }
@@ -486,6 +489,36 @@ impl DockerSandbox {
         ended.code == Some(1)
     }
 
+    /// Runs a command in the files container: one per sandbox, started when first needed,
+    /// with the source volume and nothing else, no network, no capabilities.
+    fn files_exec(&mut self, args: &[&str], stdin: Option<&[u8]>) -> Output {
+        let name = self.name("files");
+        if !self.files_started {
+            let mut run = vec!["run".to_string(), "-d".to_string(), "--name".to_string(), name.clone()];
+            run.extend(self.labels());
+            run.extend(
+                [
+                    "--network", "none", "--user", USER, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                    "--memory", "256m", "--pids-limit", "64", "-v", &format!("{}:/src", self.name("src")), &self.image,
+                    "sleep", "infinity",
+                ]
+                .iter()
+                .map(|arg| (*arg).to_string()),
+            );
+            if let Err(failure) = run_detached(&run, &name) {
+                return Output { code: None, stdout: Vec::new(), stderr: failure.into_bytes(), timed_out: false, spawn_error: None };
+            }
+            self.files_started = true;
+        }
+        let mut full = vec!["exec"];
+        if stdin.is_some() {
+            full.push("-i");
+        }
+        full.push(&name);
+        full.extend_from_slice(args);
+        docker(&full, stdin, SLOW)
+    }
+
     /// Creates the missing build inputs, empty, in the source volume.
     fn create_inputs(&self, missing: &[crate::sandbox::MissingInput]) -> bool {
         let mut script = String::from("set -e; cd /src");
@@ -587,7 +620,10 @@ impl Sandbox for DockerSandbox {
         }
         let launch = &self.target.launch;
         let script = format!(
-            "cargo build --offline -p {package} --bin {bin} && cp \"/target/debug/{bin}\" \"/spector-bin/{variant}\"",
+            // Copied under another name and renamed: the previous build of the variant may
+            // still be running from that file, which cannot be written while it executes.
+            "cargo build --offline -p {package} --bin {bin} && cp \"/target/debug/{bin}\" \"/spector-bin/.{variant}.new\" \
+             && mv -f \"/spector-bin/.{variant}.new\" \"/spector-bin/{variant}\"",
             package = util::shell_quote(&launch.package),
             bin = util::shell_quote(&launch.bin),
         );
@@ -629,17 +665,12 @@ impl Sandbox for DockerSandbox {
     fn update_source(&mut self, file: &str, content: &str) -> Result<(), StageError> {
         self.ensure_networks()?;
         self.load_source()?;
-        let mut args = vec!["run".to_string(), "--rm".to_string(), "-i".to_string()];
-        args.extend(self.labels());
-        args.extend(
-            ["--network", "none", "--user", USER, "--cap-drop", "ALL", "-v", &format!("{}:/src", self.name("src")), &self.image, "sh", "-c", "cat > \"$1\"", "sh", &format!("/src/{file}")]
-                .iter()
-                .map(|arg| (*arg).to_string()),
-        );
-        // A busy daemon can take minutes to create a container; the write is tried twice.
-        let mut written = docker_owned(&args, Some(content.as_bytes()), SLOW);
+        // Through the files container: a busy daemon can take minutes to create a
+        // container, and a fix's proof writes the file for every attempt.
+        let path = format!("/src/{file}");
+        let mut written = self.files_exec(&["sh", "-c", "cat > \"$1\"", "sh", &path], Some(content.as_bytes()));
         if !written.ok() {
-            written = docker_owned(&args, Some(content.as_bytes()), SLOW);
+            written = self.files_exec(&["sh", "-c", "cat > \"$1\"", "sh", &path], Some(content.as_bytes()));
         }
         if written.ok() {
             Ok(())
@@ -905,7 +936,8 @@ impl Sandbox for DockerSandbox {
     }
 
     fn teardown(&mut self) {
-        let mut containers = vec![self.name("app"), self.name("marker"), self.name("build"), self.name("browser")];
+        let mut containers =
+            vec![self.name("app"), self.name("marker"), self.name("build"), self.name("browser"), self.name("files")];
         containers.extend(Service::ALL.iter().map(|service| self.name(&format!("svc-{}", service.name()))));
         self.services.clear();
         for container in containers {
