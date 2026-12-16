@@ -78,6 +78,23 @@ fn collect(directory: &Path, files: &mut Vec<std::path::PathBuf>) {
 #[derive(Default)]
 struct Finder {
     switches: Vec<Switch>,
+    /// Every variable the code reads with `env::var`/`var_os`.
+    variables: std::collections::BTreeSet<String>,
+}
+
+/// The environment variables the program's workspace reads (`env::var("NAME")`, `var_os`).
+pub fn variables(root: &Path, directory: &str) -> Vec<String> {
+    let base = if directory.is_empty() { root.to_path_buf() } else { root.join(directory) };
+    let mut files = Vec::new();
+    collect(&base, &mut files);
+    let mut found = Finder::default();
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        if let Ok(parsed) = syn::parse_file(&text) {
+            found.visit_file(&parsed);
+        }
+    }
+    found.variables.into_iter().collect()
 }
 
 impl Finder {
@@ -164,6 +181,13 @@ fn pattern_values(pat: &Pat, out: &mut Vec<String>) {
 }
 
 impl<'ast> Visit<'ast> for Finder {
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let Some(name) = variable(&Expr::Call(node.clone())) {
+            self.variables.insert(name);
+        }
+        visit::visit_expr_call(self, node);
+    }
+
     fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
         if matches!(node.op, BinOp::Eq(_) | BinOp::Ne(_)) {
             for (read, compared) in [(&node.left, &node.right), (&node.right, &node.left)] {

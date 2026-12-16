@@ -326,6 +326,23 @@ fn run_group(
         let names: Vec<&str> = wanted.iter().map(|service| service.name()).collect();
         notes.push(format!("`{}` uses {}, which the local runtime does not provide", launch.package, names.join(" and ")));
     }
+    // The program's own first account, from settings it reads, with a sandbox password.
+    let mut example_env = example_env;
+    let mut read: Vec<String> = crate::switches::variables(root, &launch.workspace_dir);
+    read.extend(example_env.iter().map(|(name, _)| name.clone()));
+    read.sort();
+    read.dedup();
+    let seeds = crate::signin::seed_settings(&read);
+    for (name, value) in &seeds {
+        example_env.retain(|(known, _)| known != name);
+        example_env.push((name.clone(), value.clone()));
+    }
+    if !seeds.is_empty() {
+        notes.push(format!(
+            "the program's own first account was seeded with a sandbox password through {}",
+            seeds.iter().map(|(name, _)| format!("`{name}`")).collect::<Vec<_>>().join(", ")
+        ));
+    }
     let target = Target { source: work.clone(), launch: launch.clone(), env: example_env, args: Vec::new(), services: wanted, workdir: None };
     let created: Result<Box<dyn Sandbox>, StageError> = match runtime {
         Runtime::Local => LocalSandbox::new(target, options.sandbox.clone()).map(|sandbox| Box::new(sandbox) as Box<dyn Sandbox>),
@@ -369,7 +386,10 @@ fn run_group(
     let mut callbacks = std::env::var("SATORI_TOKEN").is_ok_and(|token| !token.trim().is_empty());
     let mut lease: Option<callback::Lease> = None;
     let switches = crate::switches::find(root, &launch.workspace_dir);
-    let signin_plan = crate::signin::plan(&crate::routes::Project::load(root));
+    let signin_plan = crate::signin::plan(&crate::routes::Project::load(root)).map(|mut plan| {
+        plan.seeded = !seeds.is_empty();
+        plan
+    });
     if let Some(plan) = &signin_plan {
         progress.debug(format!("sign-in for routes behind authentication: {}", plan.describe()));
     }

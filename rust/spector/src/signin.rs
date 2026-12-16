@@ -25,6 +25,52 @@ pub struct Step {
 pub struct Plan {
     pub register: Option<Step>,
     pub login: Step,
+    /// The program creates an account from settings the verifier seeded (`seed_settings`).
+    pub seeded: bool,
+}
+
+/// The account a program seeds from its own settings, as the PySpector fork sets them: a
+/// sandbox-only identity and password.
+pub const SEED_USERNAME: &str = "spectoradmin";
+pub const SEED_EMAIL: &str = "spectoradmin@example.com";
+pub const SEED_PASSWORD: &str = "Spector-Seed-7f3a9c-Aa1!";
+
+/// Credentials of another service the program connects to, never an account of its own.
+const SERVICE_TOKENS: &[&str] = &[
+    "DB", "DATABASE", "POSTGRES", "PG", "PGADMIN", "MYSQL", "MARIADB", "MONGO", "MONGODB", "REDIS", "RABBIT", "RABBITMQ",
+    "AMQP", "SMTP", "MAIL", "LDAP", "S3", "MINIO", "AWS", "GCP", "AZURE", "KEYCLOAK", "ELASTIC", "ES", "OPENSEARCH",
+    "KAFKA", "NEO4J", "INFLUX", "GRAFANA", "FTP", "SSH", "SFTP", "VAULT", "BROKER", "SUPABASE", "FIREBASE", "OAUTH",
+    "OIDC", "GITHUB", "GOOGLE", "OPENAI", "STRIPE",
+];
+const ACCOUNT_STEMS: &[&str] =
+    &["ADMIN", "SUPERUSER", "SUPER_USER", "ROOT_USER", "OWNER", "DEFAULT_USER", "INITIAL_USER", "SEED_USER", "DEMO_USER", "FIRST_USER"];
+
+/// The settings of the program's own first account among the variables it reads, set to the
+/// seed identity and password: a password setting (`ADMIN_PASSWORD`, `APP_SUPERUSER_PASS`)
+/// and the identity settings of the same account (`ADMIN_EMAIL`, `ADMIN_USERNAME`, `ADMIN`).
+/// Nothing without a password setting: an identity alone opens no session.
+pub fn seed_settings(variables: &[String]) -> Vec<(String, String)> {
+    let account = |name: &str| {
+        let tokens: Vec<&str> = name.split('_').collect();
+        !tokens.iter().any(|token| SERVICE_TOKENS.contains(token)) && ACCOUNT_STEMS.iter().any(|stem| name.contains(stem))
+    };
+    let password = |name: &str| ["PASSWORD", "PASS", "PASSWD", "PWD"].iter().any(|suffix| name.ends_with(&format!("_{suffix}")) || name.ends_with(suffix));
+    let passwords: Vec<&String> = variables.iter().filter(|name| account(name) && password(name)).collect();
+    if passwords.is_empty() {
+        return Vec::new();
+    }
+    let mut settings: Vec<(String, String)> = passwords.iter().map(|name| ((*name).clone(), SEED_PASSWORD.to_string())).collect();
+    for name in variables.iter().filter(|name| account(name) && !password(name)) {
+        let value = if name.ends_with("EMAIL") || name.ends_with("MAIL") {
+            SEED_EMAIL
+        } else if ["USERNAME", "USER", "NAME", "LOGIN", "ADMIN", "SUPERUSER", "OWNER"].iter().any(|suffix| name.ends_with(suffix)) {
+            SEED_USERNAME
+        } else {
+            continue;
+        };
+        settings.push((name.clone(), value.to_string()));
+    }
+    settings
 }
 
 impl Plan {
@@ -90,7 +136,7 @@ pub fn plan(project: &Project) -> Option<Plan> {
         .iter()
         .filter(|route| is_register(&route.path) && route.path != login.path)
         .find_map(|route| step(project, route));
-    Some(Plan { register, login })
+    Some(Plan { register, login, seeded: false })
 }
 
 struct Account {
@@ -182,6 +228,19 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<Vec<(String, St
         email: format!("spector{nonce}@example.com"),
         password: format!("Spector-{nonce}-Aa1!"),
     };
+    // The account the program seeded from the settings the verifier set comes first.
+    if plan.seeded {
+        let seed = Account { username: SEED_USERNAME.to_string(), email: SEED_EMAIL.to_string(), password: SEED_PASSWORD.to_string() };
+        for use_email in [false, true] {
+            let response = sandbox.send(&request(&plan.login, &seed, use_email));
+            if response.status / 100 == 2 {
+                let session = session_of(&response);
+                if !session.is_empty() {
+                    return Ok(session);
+                }
+            }
+        }
+    }
     let mut opened = Vec::new();
     if let Some(register) = &plan.register {
         let response = sandbox.send(&request(register, &account, false));
@@ -234,6 +293,19 @@ mod tests {
         assert_eq!(value["email"], "u1@example.com");
         assert_eq!(value["password"], "pw");
         assert!(value.get("display_name").is_some_and(|name| name == "Spector"));
+    }
+
+    #[test]
+    fn the_programs_own_first_account_is_seeded() {
+        let variables: Vec<String> = ["APP_ADMIN_EMAIL", "APP_ADMIN_PASSWORD", "DATABASE_PASSWORD", "SMTP_PASS", "PORT", "ADMIN_TOKEN"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let seeded = seed_settings(&variables);
+        assert!(seeded.contains(&("APP_ADMIN_PASSWORD".to_string(), SEED_PASSWORD.to_string())));
+        assert!(seeded.contains(&("APP_ADMIN_EMAIL".to_string(), SEED_EMAIL.to_string())));
+        assert!(!seeded.iter().any(|(name, _)| name == "DATABASE_PASSWORD" || name == "SMTP_PASS" || name == "ADMIN_TOKEN"));
+        assert!(seed_settings(&["ADMIN_EMAIL".to_string()]).is_empty(), "an identity alone opens no session");
     }
 
     #[test]
