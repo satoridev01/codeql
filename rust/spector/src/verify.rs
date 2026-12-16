@@ -710,7 +710,14 @@ fn run_group(
                         shaped = next;
                         rounds += 1;
                     }
-                    None => break,
+                    None => {
+                        if rounds == 0 {
+                            // What the program said instead: the next repair to learn.
+                            let said: String = answer.body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+                            progress.debug(format!("answered {} with nothing to repair: {said}", answer.status));
+                        }
+                        break;
+                    }
                 }
             }
             if rounds > 0 {
