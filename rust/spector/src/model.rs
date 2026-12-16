@@ -283,6 +283,9 @@ pub struct Demonstration {
     /// The request, as a copyable command.
     pub command: String,
     pub output: String,
+    /// The whole response to that request, when it carries the output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

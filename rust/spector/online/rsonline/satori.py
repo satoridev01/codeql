@@ -426,6 +426,19 @@ class SyncState:
             change(data)
             util.write_json(self.path, data)
 
+    def same_as_synced(self, repository: str, revision: str, outcomes: Mapping[str, str]) -> Optional[Dict[str, Any]]:
+        """A confirmed synchronization of this repository at this revision with the same
+        findings and the same fix outcomes, else `None`: sending it again would only repeat
+        what Satori shows (a new analysis of the same code proves the same things)."""
+        with self.lock:
+            entries = list(self.load()["synced"].values())
+        for entry in reversed(entries):
+            if (isinstance(entry, dict) and entry.get("confirmed_status") == "TP"
+                    and repository_key(str(entry.get("repository") or "")) == repository_key(repository)
+                    and entry.get("revision") == revision and entry.get("outcomes") == dict(outcomes)):
+                return entry
+        return None
+
     def synced(self, key: str) -> Optional[Dict[str, Any]]:
         """The entry of a synchronization that was confirmed, else `None`."""
         with self.lock:
@@ -525,7 +538,10 @@ def synchronize(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
         return SyncResult(success=False, error="an extra tag may not replace %s" % ", ".join(taken))
     key = sync_key(repository, revision, approved)
     fingerprints = sorted(str(finding.get("fingerprint")) for finding in approved)
-    earlier = state.synced(key)
+    outcomes = {str(finding.get("fingerprint")): str((finding.get("fix") or {}).get("outcome") or "none")
+                if isinstance(finding.get("fix"), Mapping) or finding.get("fix") is None else "none"
+                for finding in approved}
+    earlier = state.synced(key) or state.same_as_synced(repository, revision, outcomes)
     if earlier is not None:
         execution = earlier.get("execution_id")
         return SyncResult(success=True, key=key, duplicate=True, issues=len(approved),
@@ -609,7 +625,8 @@ def synchronize(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
         def mark_synced(data: Dict[str, Any]) -> None:
             data["pending"].pop(key, None)
             data["synced"][key] = {"repository": repository, "revision": revision, "execution_id": execution_id,
-                                   "fingerprints": fingerprints, "confirmed_status": "TP", "synced_at": util.iso()}
+                                   "fingerprints": fingerprints, "outcomes": outcomes, "confirmed_status": "TP",
+                                   "synced_at": util.iso()}
         state.update(mark_synced)
     except SatoriError as error:
         result.error = str(error)

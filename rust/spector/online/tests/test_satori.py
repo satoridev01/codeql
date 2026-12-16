@@ -390,7 +390,7 @@ class SynchronizeTest(StateCase):
         entry = saved["synced"][out.key]
         self.assertEqual({k: v for k, v in entry.items() if k != "synced_at"},
                          {"repository": REPO, "revision": REV, "execution_id": "rep-1", "confirmed_status": "TP",
-                          "fingerprints": ["rss1-1", "rss1-2"]})
+                          "fingerprints": ["rss1-1", "rss1-2"], "outcomes": {"rss1-1": "proven", "rss1-2": "proven"}})
         self.assertRegex(entry["synced_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
 
     def test_the_same_evidence_is_never_synchronized_twice(self):
@@ -402,8 +402,14 @@ class SynchronizeTest(StateCase):
         self.assertEqual((again.duplicate, again.key, again.issues, again.execution_id), (True, first.key, 1, "rep-1"))
         self.assertEqual(len(fake.calls), calls)                        # Satori is not even asked
         self.assertEqual(len(fake.reports), 1)
-        # other evidence of the same repository is another execution
-        other = self.sync(fake, finding(decision="publish_unfixed"))
+        # A new analysis of the same code that proves the same things (another review, another
+        # diff) adds nothing Satori does not show: it is not sent again.
+        rerun = self.sync(fake, finding(decision="publish_unfixed"))
+        self.assertEqual((rerun.success, rerun.duplicate, rerun.execution_id), (True, True, "rep-1"))
+        # What changes the outcome (a fix proven, or no longer) is another execution.
+        unfixed = finding(decision="publish_unfixed")
+        unfixed["fix"] = {"outcome": "unproven", "reason": "no candidate change passed the proof"}
+        other = self.sync(fake, unfixed)
         self.assertEqual((other.success, other.duplicate, other.execution_id), (True, False, "rep-2"))
 
     def test_an_existing_execution_for_the_key_is_resumed_not_recreated(self):
