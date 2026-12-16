@@ -354,6 +354,7 @@ fn run_group(
     let mut serving = false;
     let mut moved = false;
     let mut granted: Vec<String> = Vec::new();
+    let switches = crate::switches::find(root, &launch.workspace_dir);
     let mut stopped_after_first = false;
     for index in &active {
         let candidate = &file.candidates[*index];
@@ -435,12 +436,49 @@ fn run_group(
         progress.event("app_ready", Some(&candidate.fingerprint), None, None);
 
         let mut session = Session::new(sandbox.as_mut(), candidate, progress, "original");
-        let (exploitation, hit) = exploit::verify(&mut session);
+        let (mut exploitation, mut hit) = exploit::verify(&mut session);
+        // A route a configuration switch turns on refuses the attack until it is set: once
+        // more with the switches the source compares to literals, and only then.
+        let mut switched = false;
+        if exploitation.outcome == "not-reproduced" && !switches.is_empty() && !progress.exhausted() {
+            progress.debug(format!(
+                "trying again with the configuration switches {}",
+                switches.iter().map(|switch| format!("{}={}", switch.name, switch.value())).collect::<Vec<_>>().join(", ")
+            ));
+            for switch in &switches {
+                session.sandbox.set_env(&switch.name, switch.value());
+            }
+            if session.sandbox.start("original").is_ok() {
+                let (retried, retried_hit) = exploit::verify(&mut session);
+                if retried.is_verified() {
+                    exploitation = retried;
+                    hit = retried_hit;
+                    switched = true;
+                    let precondition = crate::switches::precondition(&switches);
+                    exploitation.how = Some(match exploitation.how.take() {
+                        Some(how) => format!("{how}; {precondition}"),
+                        None => precondition.clone(),
+                    });
+                    notes.push(format!("{}: {precondition}", candidate.fingerprint));
+                }
+            }
+            if !switched {
+                for switch in &switches {
+                    session.sandbox.remove_env(&switch.name);
+                }
+            }
+        }
         let mut fixed = None;
         if let (Some(hit), Some(fix_options), Some(poc)) = (&hit, &options.fix, &exploitation.poc) {
             if let Some((pristine, instrumented)) = texts.get(&candidate.sink.file) {
                 let target = FixTarget { file: &candidate.sink.file, pristine, instrumented };
                 fixed = Some(fix::fix(&mut session, hit, poc, &target, fix_options));
+            }
+        }
+        if switched {
+            // The next candidate starts as the program is configured by default.
+            for switch in &switches {
+                session.sandbox.remove_env(&switch.name);
             }
         }
         progress.event("candidate_finished", Some(&candidate.fingerprint), Some(&exploitation.outcome), Some(candidate_started.elapsed()));

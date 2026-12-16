@@ -144,6 +144,9 @@ pub trait Sandbox {
     /// Adds or replaces an environment variable for the next start.
     fn set_env(&mut self, key: &str, value: &str);
 
+    /// Removes an environment variable set with `set_env`, from the next start on.
+    fn remove_env(&mut self, key: &str);
+
     /// Sets the arguments the program is started with from the next start on (a serving
     /// subcommand). None by default.
     fn set_args(&mut self, args: Vec<String>);

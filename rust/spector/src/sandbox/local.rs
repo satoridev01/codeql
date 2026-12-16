@@ -292,6 +292,10 @@ impl Sandbox for LocalSandbox {
         self.target.env.push((key.to_string(), value.to_string()));
     }
 
+    fn remove_env(&mut self, key: &str) {
+        self.target.env.retain(|(known, _)| known != key);
+    }
+
     fn set_args(&mut self, args: Vec<String>) {
         self.target.args = args;
     }

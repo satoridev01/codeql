@@ -22,6 +22,7 @@ mod report;
 mod routes;
 mod sandbox;
 mod sarif;
+mod switches;
 mod util;
 mod verify;
 
