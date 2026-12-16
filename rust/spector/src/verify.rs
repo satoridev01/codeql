@@ -90,6 +90,40 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
         drivable = wanted;
         drivable.sort_by_key(|index| options.only.iter().position(|wanted| wanted == &file.candidates[*index].fingerprint));
     } else {
+        // One vulnerability, one finding: the same input of the same route reaching several
+        // sinks of one class (the calls of one request chain, a helper and its caller) is
+        // verified, fixed and reported once, through the sink an oracle observes best.
+        drivable.sort_by(|a, b| {
+            let (left, right) = (&file.candidates[*a], &file.candidates[*b]);
+            right.severity.cmp(&left.severity).then(observable(right).cmp(&observable(left))).then(a.cmp(b))
+        });
+        let mut kept: BTreeMap<(String, String, String, String), usize> = BTreeMap::new();
+        drivable.retain(|index| {
+            let candidate = &file.candidates[*index];
+            let key = (
+                candidate.class.clone(),
+                candidate.entry.label().unwrap_or_default(),
+                candidate.input.as_ref().and_then(|plan| plan.names.first().cloned()).unwrap_or_default(),
+                format!("{}:{}", candidate.source.file, candidate.source.line),
+            );
+            if key.1.is_empty() {
+                return true;
+            }
+            match kept.get(&key) {
+                Some(first) => {
+                    let reason = format!(
+                        "the same input of the same route reaches the same kind of sink as {}, which stands for both",
+                        file.candidates[*first].fingerprint
+                    );
+                    verdicts.insert(*index, Verdict { exploitation: Exploitation::skipped(reason), fix: None });
+                    false
+                }
+                None => {
+                    kept.insert(key, *index);
+                    true
+                }
+            }
+        });
         // Higher severity first (the candidate file is already in that order), and every
         // entry point once before any of them twice: a handler often reaches several sinks
         // with the same input, and the budget is better spent across handlers.
@@ -1275,6 +1309,36 @@ pub fn read_candidates(path: &Path) -> Result<CandidateFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_input_of_one_route_reaching_several_sinks_is_one_finding() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let root = base.join("apps/axum-vulnapp");
+        let log = crate::sarif::parse(&std::fs::read_to_string(base.join("sarif/axum-vulnapp.sarif")).unwrap()).unwrap();
+        let mut candidates = crate::candidates::build(&root, &log, &crate::routes::Project::load(&root)).candidates;
+        let first = candidates.iter().find(|candidate| candidate.class == "ssrf" && candidate.undrivable.is_none()).unwrap().clone();
+        // The next call of the same request chain, a few lines further.
+        let mut next = first.clone();
+        next.sink.line += 4;
+        next.fingerprint = format!("{}-next", first.fingerprint);
+        candidates.push(next);
+        let file = CandidateFile { tool: Tool::current(), git: None, complete: true, notes: Vec::new(), candidates };
+        let options = VerifyOptions {
+            runtime: Runtime::Local,
+            strict: false,
+            max_candidates: 0,
+            only: Vec::new(),
+            until_first: false,
+            fix: None,
+            sandbox: crate::sandbox::Options::default(),
+        };
+        let report = verify(&root, &file, &options, &Progress::from_env()).unwrap();
+        let reason = |fingerprint: &str| {
+            report.findings.iter().find(|finding| finding.candidate.fingerprint == fingerprint).unwrap().exploitation.reason.clone().unwrap_or_default()
+        };
+        assert!(reason(&format!("{}-next", first.fingerprint)).contains(&format!("as {}, which stands for both", first.fingerprint)));
+        assert!(reason(&first.fingerprint).contains("budget"), "{}", reason(&first.fingerprint));
+    }
 
     #[test]
     fn a_member_that_reads_files_of_its_workspace_is_started_there() {
