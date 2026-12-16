@@ -782,7 +782,11 @@ impl Sandbox for DockerSandbox {
             .iter()
             .map(|arg| (*arg).to_string()),
         );
-        for directory in &self.writable {
+        // `/data` is where a program packaged for containers keeps its state by convention; it
+        // is there, empty and writable, before the program asks.
+        args.push("--tmpfs".to_string());
+        args.push(tmpfs("/data", "256m", false));
+        for directory in self.writable.iter().filter(|directory| directory.as_str() != "/data") {
             args.push("--tmpfs".to_string());
             args.push(tmpfs(directory, "64m", false));
         }
