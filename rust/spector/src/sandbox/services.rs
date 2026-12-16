@@ -71,12 +71,24 @@ impl Service {
         }
     }
 
+    /// The container's memory, its data directory's tmpfs included.
     pub fn memory(self) -> &'static str {
         match self {
-            Service::Postgres => "512m",
-            Service::Mysql => "1536m",
-            Service::Redis => "256m",
-            Service::Mongo => "1536m",
+            Service::Postgres => "1536m",
+            Service::Mysql => "2560m",
+            Service::Redis => "512m",
+            Service::Mongo => "2560m",
+        }
+    }
+
+    /// Where the service keeps its data. It is a tmpfs: the sandbox's databases are empty and
+    /// thrown away, and a busy disk made a database's initialization outlast its readiness wait.
+    pub fn data_dir(self) -> &'static str {
+        match self {
+            Service::Postgres => "/var/lib/postgresql/data",
+            Service::Mysql => "/var/lib/mysql",
+            Service::Redis => "/data",
+            Service::Mongo => "/data/db",
         }
     }
 

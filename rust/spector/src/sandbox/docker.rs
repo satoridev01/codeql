@@ -103,7 +103,7 @@ pub struct DockerSandbox {
 }
 
 /// Seconds a service may take to accept connections.
-const SERVICE_READY: Duration = Duration::from_secs(120);
+const SERVICE_READY: Duration = Duration::from_secs(300);
 
 /// An image of `repository` to run: one of the preferred tags when the host has it, else any
 /// tag the host has, else the first preferred tag, downloaded.
@@ -256,6 +256,7 @@ impl DockerSandbox {
             args.extend(self.weight());
             args.extend(
                 [
+                    "--tmpfs", &format!("{}:rw,size=1g", service.data_dir()),
                     "--network", &self.name("net"), "--network-alias", service.alias(),
                     "--memory", service.memory(), "--memory-swap", service.memory(), "--cpus", "1", "--pids-limit", "512",
                     // The official images start as root and drop to their own user.
