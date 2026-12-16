@@ -420,7 +420,11 @@ fn run_group(
             if granted.len() < MAX_WRITABLE {
                 // The sandbox's root is read-only and the program runs unprivileged: a data,
                 // state or lock directory it creates outside its working tree is refused.
-                let wanted: Vec<String> = writable_directories(message)
+                let mut found = writable_directories(message);
+                if found.is_empty() {
+                    found = writable_from_source(message, root, launch);
+                }
+                let wanted: Vec<String> = found
                     .into_iter()
                     .filter(|directory| !granted.contains(directory))
                     .take(MAX_WRITABLE - granted.len())
@@ -746,6 +750,42 @@ fn writable_directories(output: &str) -> Vec<String> {
     found
 }
 
+/// The directories a program that panicked on a read-only file system or a denied permission
+/// wanted, when its message names none: the absolute paths written as string literals in the
+/// lines before the panic's location (`panicked at src/config.rs:89:36`), where a program
+/// keeps its default data or lock path.
+fn writable_from_source(message: &str, root: &Path, launch: &Launch) -> Vec<String> {
+    let lower = message.to_ascii_lowercase();
+    if !["read-only file system", "readonlyfilesystem", "os error 30", "permission denied", "permissiondenied", "os error 13"]
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+    {
+        return Vec::new();
+    }
+    let Some(location) = message.split("panicked at ").nth(1) else { return Vec::new() };
+    let mut parts = location.split(':');
+    let (Some(file), Some(line)) = (parts.next(), parts.next().and_then(|line| line.trim().parse::<usize>().ok())) else {
+        return Vec::new();
+    };
+    let file = file.trim();
+    if file.contains("..") || file.starts_with('/') {
+        return Vec::new();
+    }
+    let candidates = [root.join(&launch.workspace_dir).join(file), root.join(&launch.package_dir).join(file), root.join(file)];
+    let Some(text) = candidates.iter().find_map(|path| std::fs::read_to_string(path).ok()) else { return Vec::new() };
+    let lines: Vec<&str> = text.lines().collect();
+    let window = lines.get(line.saturating_sub(16)..line.min(lines.len())).map(|lines| lines.join("\n")).unwrap_or_default();
+    // Every absolute path literal, as if the message had named it.
+    let named: Vec<String> = window
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|literal| literal.starts_with('/') && literal.len() > 1)
+        .map(|literal| format!("{literal}: Read-only file system"))
+        .collect();
+    writable_directories(&named.join("\n"))
+}
+
 /// The directory to start the program in, when its output says a file is missing and names a
 /// relative path that exists somewhere above the package: the workspace root, the repository
 /// root, or a directory in between. `None` when the output says nothing of the kind.
@@ -937,6 +977,29 @@ mod tests {
         assert_eq!(util::base64_encode(b"M"), "TQ==");
         assert_eq!(shaped_value("FEATURE must be true or false").as_deref(), Some("true"));
         assert!(shaped_value("something else").is_none());
+    }
+
+    #[test]
+    fn a_panic_without_a_path_is_read_at_its_location() {
+        let root = util::temp_dir("rustspector-writable").unwrap();
+        std::fs::create_dir_all(root.join("backend/src")).unwrap();
+        std::fs::write(
+            root.join("backend/src/config.rs"),
+            "fn db() {\n    let (legacy, new) = (\"/urls.sqlite\", \"/data/urls.sqlite\");\n    if let Some(parent) = Path::new(new).parent() {\n        fs::create_dir_all(parent).expect(\"Unable to create database directory!\");\n    }\n}\n",
+        )
+        .unwrap();
+        let launch = Launch {
+            package: "app".into(),
+            bin: "app".into(),
+            package_dir: "backend".into(),
+            workspace_dir: String::new(),
+            dependency_digest: String::new(),
+            has_lockfile: false,
+        };
+        let message = "thread 'main' (9) panicked at backend/src/config.rs:4:36:\nUnable to create database directory!: Os { code: 30, kind: ReadOnlyFilesystem, message: \"Read-only file system\" }";
+        assert_eq!(writable_from_source(message, &root, &launch), vec!["/data"]);
+        assert!(writable_from_source("panicked at backend/src/config.rs:4:1: index out of bounds", &root, &launch).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
