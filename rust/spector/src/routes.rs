@@ -160,12 +160,15 @@ impl Project {
         }
         paths.sort();
         let mut index = Index::default();
-        for path in paths {
+        let sources: Vec<(std::path::PathBuf, String)> =
+            paths.into_iter().filter_map(|path| std::fs::read_to_string(&path).ok().map(|source| (path, source))).collect();
+        for (_, source) in &sources {
+            index.add_consts(source);
+        }
+        for (path, source) in sources {
             let relative = path.strip_prefix(root).unwrap_or(&path);
             let parts: Vec<_> = relative.iter().map(|part| part.to_string_lossy()).collect();
-            if let Ok(source) = std::fs::read_to_string(&path) {
-                index.add_source(&parts.join("/"), &source);
-            }
+            index.add_source(&parts.join("/"), &source);
         }
         index.finish()
     }
@@ -174,6 +177,9 @@ impl Project {
     #[allow(dead_code)] // the adapter loads from disk; the unit tests load from memory
     pub fn from_sources(files: Vec<(String, String)>) -> Project {
         let mut index = Index::default();
+        for (_, source) in &files {
+            index.add_consts(source);
+        }
         for (name, source) in &files {
             index.add_source(name, source);
         }
@@ -337,9 +343,56 @@ struct Index {
     structs: HashMap<String, Vec<(usize, Vec<Field>)>>,
     drafts: Vec<Draft>,
     edges: BTreeSet<Edge>,
+    /// String constants of the whole project by name (`const API: &str = "/api/v1"`), for
+    /// prefixes written as a constant; `None` for a name two constants with different values
+    /// share. Collected before any file is walked.
+    consts: HashMap<String, Option<String>>,
+}
+
+/// The string constants a file declares: `const`/`static` items (module level, in modules
+/// and in `impl` blocks) whose value is a string literal.
+fn string_consts(source: &str) -> Vec<(String, String)> {
+    #[derive(Default)]
+    struct Consts(Vec<(String, String)>);
+    impl<'ast> Visit<'ast> for Consts {
+        fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
+            if let Some(text) = str_lit(&item.expr) {
+                self.0.push((item.ident.to_string(), text.value()));
+            }
+        }
+        fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
+            if let Some(text) = str_lit(&item.expr) {
+                self.0.push((item.ident.to_string(), text.value()));
+            }
+        }
+        fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
+            if let Some(text) = str_lit(&item.expr) {
+                self.0.push((item.ident.to_string(), text.value()));
+            }
+        }
+    }
+    let Ok(ast) = syn::parse_file(source) else { return Vec::new() };
+    let mut found = Consts::default();
+    found.visit_file(&ast);
+    found.0
 }
 
 impl Index {
+    /// Records the string constants of a file (the pre-pass of [`Project::load`]).
+    fn add_consts(&mut self, source: &str) {
+        for (name, value) in string_consts(source) {
+            match self.consts.get(&name) {
+                None => {
+                    self.consts.insert(name, Some(value));
+                }
+                Some(Some(known)) if *known != value => {
+                    self.consts.insert(name, None);
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn add_source(&mut self, name: &str, source: &str) {
         let name = normalize_path(name);
         let Ok(ast) = syn::parse_file(source) else {
@@ -749,6 +802,18 @@ impl<'ast> Walker<'ast> {
             }
             ("nest" | "nest_service" | "mount", [_, inner], Some(path), _) => {
                 return self.with_prefix(&path.value(), |walker| walker.visit_expr(inner));
+            }
+            ("nest" | "nest_service" | "mount", [prefix, inner], None, _) => {
+                // A prefix written as a constant is the constant's value; one that cannot be
+                // read is not guessed: routes without it would be answered 404 or 405.
+                let value = match prefix {
+                    Expr::Path(path) => self.index.consts.get(&last_ident(&path.path)).cloned().flatten(),
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    return self.with_prefix(&value, |walker| walker.visit_expr(inner));
+                }
+                return;
             }
             ("service", [service], ..) => self.register(service),
             ("configure", [Expr::Path(config)], ..) => self.edge(Use::Configure, &config.path),
@@ -1547,6 +1612,20 @@ async fn main() -> std::io::Result<()> {
                 .map(|(name, text)| (name.to_string(), text.to_string()))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn a_prefix_written_as_a_constant_is_its_value() {
+        let api = "use axum::{routing::post, Router};\n\
+                   pub const LEGACY: &str = \"/neopress/v1\";\n\
+                   pub fn api_routes() -> Router { Router::new().nest(\"/daypress/v1\", v1()).nest(crate::legacy::LEGACY, v1()).nest(unknown(), v1()) }\n\
+                   fn v1() -> Router { Router::new().route(\"/tls/config\", post(save)) }\n\
+                   async fn save() {}\n";
+        let main = "pub fn app() -> axum::Router { axum::Router::new().nest(\"/wp-json\", crate::api::api_routes()) }\n";
+        let routes = summary(&project(&[("src/api.rs", api), ("src/main.rs", main)]));
+        assert!(routes.contains(&"POST /wp-json/daypress/v1/tls/config -> save".to_string()), "{routes:?}");
+        assert!(routes.contains(&"POST /wp-json/neopress/v1/tls/config -> save".to_string()), "{routes:?}");
+        assert!(!routes.iter().any(|route| route.starts_with("POST /wp-json/tls/config")), "no route without its prefix: {routes:?}");
     }
 
     fn handler_name(handler: &Handler) -> String {

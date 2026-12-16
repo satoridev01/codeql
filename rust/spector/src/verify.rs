@@ -420,7 +420,7 @@ fn run_group(
             }
             if !configured {
                 // A configuration file the repository ships as an example.
-                if let Some((path, content)) = config_from_example(message, root, launch) {
+                if let Some((path, content)) = config_from_example(message, root, launch, &provided) {
                     if sandbox.update_source(&path, &content).is_ok() {
                         configured = true;
                         progress.debug(format!("start remedy: `{path}` from the repository's example"));
@@ -778,7 +778,7 @@ fn writable_directories(output: &str) -> Vec<String> {
             .iter()
             .any(|phrase| lower.contains(phrase));
         if refused {
-            considered.extend(index.saturating_sub(3)..=index);
+            considered.extend(index.saturating_sub(3)..=(index + 3).min(lines.len() - 1));
         }
     }
     considered.sort_unstable();
@@ -824,9 +824,15 @@ const CONFIG_EXTENSIONS: &[&str] = &["toml", "yaml", "yml", "json", "ini", "conf
 /// A configuration file the program could not read and the repository ships an example of:
 /// the path to create (relative to the repository root) and the example's content. The
 /// program's message names the file (`could not read config.toml`, in any language).
-fn config_from_example(message: &str, root: &Path, launch: &Launch) -> Option<(String, String)> {
+fn config_from_example(message: &str, root: &Path, launch: &Launch, provided: &[services::Service]) -> Option<(String, String)> {
     let separators = |character: char| character.is_whitespace() || matches!(character, '"' | '\'' | '`' | ':' | ',' | '(' | ')' | '[' | ']' | '=');
-    let wanted: Vec<&str> = message
+    // A panic on a missing file names no file: the source at the panic's location does.
+    let mut text = message.to_string();
+    if message.contains("NotFound") || message.to_ascii_lowercase().contains("no such file") {
+        text.push('\n');
+        text.push_str(&source_at_panic(message, root, launch).unwrap_or_default());
+    }
+    let wanted: Vec<&str> = text
         .split(separators)
         .map(|token| token.trim_start_matches("./").trim_end_matches(['.', ';']))
         .filter(|token| {
@@ -862,13 +868,88 @@ fn config_from_example(message: &str, root: &Path, launch: &Launch) -> Option<(S
                 let source = root.join(join(directory, example));
                 if source.is_file() && source.metadata().is_ok_and(|meta| meta.len() <= 256 * 1024) {
                     if let Ok(content) = std::fs::read_to_string(&source) {
-                        return Some((target, content));
+                        return Some((target, fill_placeholders(&content, provided)));
                     }
                 }
             }
         }
     }
     None
+}
+
+/// The source lines before a panic's location (`panicked at src/config.rs:96:285`), where the
+/// path or the file name the program wanted is written.
+fn source_at_panic(message: &str, root: &Path, launch: &Launch) -> Option<String> {
+    let location = message.split("panicked at ").nth(1)?;
+    let mut parts = location.split(':');
+    let file = parts.next()?.trim();
+    let line = parts.next()?.trim().parse::<usize>().ok()?;
+    if file.contains("..") || file.starts_with('/') {
+        return None;
+    }
+    let candidates = [root.join(&launch.workspace_dir).join(file), root.join(&launch.package_dir).join(file), root.join(file)];
+    let text = candidates.iter().find_map(|path| std::fs::read_to_string(path).ok())?;
+    let lines: Vec<&str> = text.lines().collect();
+    lines.get(line.saturating_sub(16)..line.min(lines.len())).map(|lines| lines.join("\n"))
+}
+
+/// A configuration example with its placeholders made concrete, by the key they are the
+/// value of: an unexpanded `${…}` template, or a value that says it is to be replaced
+/// (`changeme`, `your-…`, `<…>`, `xxx`). A database or service URL gets the address of the
+/// sidecar that runs beside the program; a secret, key, token, password or salt gets a long
+/// hex value; anything else a neutral word. TOML, YAML, INI and flat JSON lines are read.
+fn fill_placeholders(content: &str, provided: &[services::Service]) -> String {
+    let placeholder = |value: &str| {
+        let lower = value.to_ascii_lowercase();
+        value.contains("${")
+            || ["changeme", "change-me", "change_me", "replace", "your-", "your_", "<", "xxx", "todo", "placeholder", "example-secret"]
+                .iter()
+                .any(|word| lower.contains(word))
+    };
+    let mut out = Vec::new();
+    // The TOML or INI section a key is in (`[database]` makes `url` a database URL).
+    let mut section = String::new();
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('[') && trimmed.trim_end().ends_with(']') {
+            section = trimmed.trim_matches(|character| character == '[' || character == ']' || character == ' ').to_ascii_lowercase();
+        }
+        let separator = [" = ", "= ", " =", "=", ": "]
+            .iter()
+            .filter_map(|separator| line.find(separator).map(|at| (at, separator.len())))
+            .min_by_key(|(at, _)| *at);
+        let (Some((at, width)), false) = (separator, trimmed.starts_with('#') || trimmed.starts_with(';') || trimmed.starts_with("//"))
+        else {
+            out.push(line.to_string());
+            continue;
+        };
+        let (head, value) = (&line[..at + width], line[at + width..].trim());
+        let bare = value.trim_end_matches(',').trim_matches(|character| character == '"' || character == '\'');
+        if bare.is_empty() || !placeholder(bare) {
+            out.push(line.to_string());
+            continue;
+        }
+        let key = format!("{section}.{}", head.trim().trim_end_matches([':', '=']).trim().trim_matches('"').to_ascii_lowercase());
+        let name = key.rsplit('.').next().unwrap_or_default();
+        let secret = ["secret", "key", "token", "password", "passwd", "salt", "pepper"].iter().any(|word| name.contains(word));
+        let concrete = if !secret && ["url", "dsn", "database", "db", "uri", "host"].iter().any(|word| key.contains(word)) {
+            services::value_for(provided, &format!("{}_URL", key.replace('.', "_").to_ascii_uppercase()))
+                .or_else(|| services::value_for(provided, "DATABASE_URL"))
+                .unwrap_or_else(|| if key.contains("data") || key.contains("db") { "sqlite::memory:".to_string() } else { "http://127.0.0.1:9".to_string() })
+        } else if secret {
+            "5f3a9c1e7b2d4f6a8c0e2b4d6f8a1c3e5f7a9b1d3f5e7c9a2b4d6f8e0a1c3e5f".to_string()
+        } else {
+            "spector".to_string()
+        };
+        let quoted = value.starts_with('"') || value.starts_with('\'');
+        let comma = if value.trim_end().ends_with(',') { "," } else { "" };
+        out.push(if quoted { format!("{head}\"{concrete}\"{comma}") } else { format!("{head}{concrete}{comma}") });
+    }
+    let mut filled = out.join("\n");
+    if content.ends_with('\n') {
+        filled.push('\n');
+    }
+    filled
 }
 
 /// The directories a program that panicked on a read-only file system or a denied permission
@@ -1114,8 +1195,16 @@ mod tests {
             has_lockfile: false,
         };
         let message = "Error: tidak bisa membaca config.toml\n\nCaused by:\n    No such file or directory (os error 2)";
-        assert_eq!(config_from_example(message, &root, &launch), Some(("server/config.toml".to_string(), "port = 8080\n".to_string())));
-        assert_eq!(config_from_example("could not read settings.yaml", &root, &launch), None);
+        assert_eq!(config_from_example(message, &root, &launch, &[]), Some(("server/config.toml".to_string(), "port = 8080\n".to_string())));
+        assert_eq!(config_from_example("could not read settings.yaml", &root, &launch, &[]), None);
+        let example = "[database]\nurl = \"${DATABASE_URL}\"\n# jwt_secret = \"x\"\n[auth]\njwt_secret = \"change-me-please\"\nname = \"site\"\napi_key: <your key>\n";
+        let filled = fill_placeholders(example, &[]);
+        assert!(filled.contains("url = \"sqlite::memory:\""), "{filled}");
+        assert!(filled.contains("jwt_secret = \"5f3a9c1e"), "{filled}");
+        assert!(filled.contains("# jwt_secret = \"x\""), "comments stay");
+        assert!(filled.contains("name = \"site\""), "real values stay");
+        assert!(filled.contains("api_key: 5f3a9c1e"), "{filled}");
+        assert!(fill_placeholders("[database]\npassword = \"changeme\"\n", &[]).contains("password = \"5f3a9c1e"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
