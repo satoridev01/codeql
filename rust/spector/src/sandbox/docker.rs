@@ -748,14 +748,18 @@ impl Sandbox for DockerSandbox {
 
         let deadline = Instant::now() + self.options.start_timeout;
         let mut listening: Vec<u16>;
+        // One exec per round says both whether the program ended and what listens: the
+        // daemon serves every sandbox on the host, and each call costs it.
+        let probe = format!("test -e {EXIT_FILE} && echo SPECTOR-ENDED; cat /proc/net/tcp /proc/net/tcp6 2>/dev/null; true");
         loop {
-            if !self.running() {
+            let table = self.exec(&["sh", "-c", &probe], None, QUICK);
+            let ended = table.out().contains("SPECTOR-ENDED") || (!table.ok() && !self.running());
+            if ended {
                 return Err(StageError::Start(format!(
                     "the program exited before it listened:\n{}",
                     util::tail(&self.logs(), 40)
                 )));
             }
-            let table = self.exec(&["sh", "-c", "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null"], None, QUICK);
             listening = listening_ports(&table.out());
             // The port the program was asked to use first, then any other listener.
             listening.sort_by_key(|port| *port != APP_PORT);
@@ -769,7 +773,7 @@ impl Sandbox for DockerSandbox {
             if Instant::now() >= deadline {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(1000));
         }
         let seconds = self.options.start_timeout.as_secs();
         Err(StageError::Start(if listening.is_empty() {
