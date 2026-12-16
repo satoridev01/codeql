@@ -61,10 +61,14 @@ pub fn token_settings(variables: &[String], program_names: &[&str]) -> Vec<(Stri
         .iter()
         .filter(|name| {
             let tokens: Vec<&str> = name.split('_').collect();
+            let prefixed = tokens.first().is_some_and(|first| own.iter().any(|token| token == first));
+            // The program's own name and `_TOKEN` (`CUEMESH_TOKEN`): its token, nothing else's.
+            if prefixed && tokens.len() == 2 && tokens[1] == "TOKEN" {
+                return true;
+            }
             let ending = TOKEN_ENDINGS.iter().find(|ending| name.ends_with(*ending));
             let Some(ending) = ending else { return false };
             let bare = name.as_str() == *ending;
-            let prefixed = tokens.first().is_some_and(|first| own.iter().any(|token| token == first));
             (bare || prefixed)
                 && !tokens.iter().any(|token| THIRD_PARTY.contains(token) || SERVICE_TOKENS.contains(token))
         })
@@ -422,9 +426,27 @@ fn session_of(response: &crate::driver::Response) -> Vec<(String, String)> {
     headers
 }
 
+/// The privileges a session carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Privilege {
+    /// An account anyone can register.
+    Low,
+    /// The program's administrator: its seeded or first-run account, or its own access token.
+    High,
+}
+
+impl Privilege {
+    pub fn name(self) -> &'static str {
+        match self {
+            Privilege::Low => "low",
+            Privilege::High => "high",
+        }
+    }
+}
+
 /// Registers a throwaway account (when the program has a registration route) and signs in
-/// with it. The headers that carry the session, or why none was opened.
-pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<Vec<(String, String)>, String> {
+/// with it. The headers that carry the session and its privileges, or why none was opened.
+pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, String)>, Privilege), String> {
     let nonce = util::hex(&util::random_bytes(4));
     let account = Account {
         username: format!("spector{nonce}"),
@@ -446,7 +468,7 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<Vec<(String, St
                 if response.status / 100 == 2 || is_redirect(response.status) {
                     let session = session_of(&response);
                     if !session.is_empty() {
-                        return Ok(opened_with(session));
+                        return Ok((opened_with(session), Privilege::High));
                     }
                 }
             }
@@ -464,12 +486,12 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<Vec<(String, St
         if response.status / 100 == 2 || is_redirect(response.status) {
             let session = session_of(&response);
             if !session.is_empty() {
-                return Ok(session);
+                return Ok((opened_with(session), Privilege::Low));
             }
         }
     }
     if !opened.is_empty() {
-        return Ok(opened_with(opened));
+        return Ok((opened_with(opened), Privilege::Low));
     }
     // A first account the program creates with a password of its own: the published first-run
     // defaults, as JSSpector tries them. Few, since a login that counts failures locks.
@@ -478,7 +500,7 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<Vec<(String, St
         if response.status / 100 == 2 || is_redirect(response.status) {
             let session = session_of(&response);
             if !session.is_empty() {
-                return Ok(opened_with(session));
+                return Ok((opened_with(session), Privilege::High));
             }
         }
     }
@@ -619,12 +641,13 @@ mod tests {
 
     #[test]
     fn the_programs_own_access_token_is_seeded() {
-        let variables: Vec<String> = ["OPENRUSTBOT_ACCESS_KEY", "OPENAI_API_KEY", "API_KEY", "GITHUB_TOKEN", "TODEX_AGENTD_AUTH_TOKEN", "PORT"]
-            .iter()
-            .map(|name| name.to_string())
-            .collect();
-        let names: Vec<String> = token_settings(&variables, &["openrustbot-server", "todex"]).into_iter().map(|(name, _)| name).collect();
-        assert_eq!(names, vec!["OPENRUSTBOT_ACCESS_KEY", "API_KEY", "TODEX_AGENTD_AUTH_TOKEN"]);
+        let variables: Vec<String> =
+            ["OPENRUSTBOT_ACCESS_KEY", "OPENAI_API_KEY", "API_KEY", "GITHUB_TOKEN", "TODEX_AGENTD_AUTH_TOKEN", "CUEMESH_TOKEN", "CUEMESH_MONICA_TOKEN", "PORT"]
+                .iter()
+                .map(|name| name.to_string())
+                .collect();
+        let names: Vec<String> = token_settings(&variables, &["openrustbot-server", "todex", "cuemesh"]).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, vec!["OPENRUSTBOT_ACCESS_KEY", "API_KEY", "TODEX_AGENTD_AUTH_TOKEN", "CUEMESH_TOKEN"]);
     }
 
     #[test]

@@ -181,6 +181,19 @@ fn pattern_values(pat: &Pat, out: &mut Vec<String>) {
 }
 
 impl<'ast> Visit<'ast> for Finder {
+    /// A command-line option read from the environment as well: `#[arg(long, env = "NAME")]`.
+    fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
+        if node.path().is_ident("arg") || node.path().is_ident("clap") || node.path().is_ident("structopt") {
+            let text = quote::ToTokens::to_token_stream(&node.meta).to_string();
+            for rest in text.split("env = \"").skip(1) {
+                if let Some(name) = rest.split('"').next().filter(|name| !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')) {
+                    self.variables.insert(name.to_string());
+                }
+            }
+        }
+        visit::visit_attribute(self, node);
+    }
+
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
         if let Some(name) = variable(&Expr::Call(node.clone())) {
             self.variables.insert(name);
@@ -267,6 +280,26 @@ mod tests {
         let mut found = Finder::default();
         found.visit_file(&syn::parse_file(source).unwrap());
         found.switches
+    }
+
+    #[test]
+    fn a_command_line_option_read_from_the_environment_is_a_setting() {
+        let source = r#"
+            #[derive(clap::Parser)]
+            struct Serve {
+                #[arg(long, env = "CUEMESH_TOKEN", hide_env_values = true)]
+                token: Option<String>,
+                #[clap(long, env = "CUEMESH_BIND", default_value = "127.0.0.1:7700")]
+                bind: String,
+                #[serde(rename = "env")]
+                other: String,
+            }
+        "#;
+        let mut found = Finder::default();
+        found.visit_file(&syn::parse_file(source).unwrap());
+        let mut names: Vec<String> = found.variables.into_iter().collect();
+        names.sort();
+        assert_eq!(names, vec!["CUEMESH_BIND".to_string(), "CUEMESH_TOKEN".to_string()]);
     }
 
     #[test]

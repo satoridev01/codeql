@@ -289,10 +289,16 @@ pub fn by_class(class: &str) -> Option<&'static ClassInfo> {
     CATALOG.iter().find(|info| info.class == class)
 }
 
-/// CVSS 4.0 vector for a verified finding reached over the network without credentials.
-pub fn cvss_vector(class: &str) -> Option<String> {
+/// CVSS 4.0 vector for a verified finding reached over the network, with the privileges the
+/// verified request needed (`low`, `high`; none without a session).
+pub fn cvss_vector(class: &str, privileges: Option<&str>) -> Option<String> {
     let info = by_class(class)?;
-    Some(format!("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/{}", info.cvss_impact))
+    let required = match privileges {
+        Some("high") => "H",
+        Some(_) => "L",
+        None => "N",
+    };
+    Some(format!("CVSS:4.0/AV:N/AC:L/AT:N/PR:{required}/UI:N/{}", info.cvss_impact))
 }
 
 /// What a filesystem sink does with the path it is given.
@@ -344,7 +350,9 @@ mod tests {
 
     #[test]
     fn verified_findings_get_a_vector() {
-        let vector = cvss_vector("command-injection").unwrap();
+        assert!(cvss_vector("path-traversal", Some("high")).unwrap().contains("/PR:H/"));
+        assert!(cvss_vector("path-traversal", Some("low")).unwrap().contains("/PR:L/"));
+        let vector = cvss_vector("command-injection", None).unwrap();
         assert!(vector.starts_with("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H"));
     }
 }

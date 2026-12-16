@@ -598,6 +598,7 @@ fn run_group(
                 // seeded one, presented the common ways.
                 progress.debug("answered 401/403: presenting the seeded access token and trying again");
                 session.auth = crate::signin::token_headers();
+                session.privileges = Some(crate::signin::Privilege::High);
                 signed = true;
             }
             if signed {
@@ -1277,7 +1278,7 @@ impl Drop for RemoveOnDrop {
 fn finding(root: &Path, candidate: Candidate, exploitation: Exploitation, fix: Option<Fix>) -> Finding {
     let resource = format!("{}:{}", candidate.sink.file, candidate.sink.line);
     let affected = excerpt(root, &candidate);
-    let cvss_vector = exploitation.is_verified().then(|| classes::cvss_vector(&candidate.class)).flatten();
+    let cvss_vector = exploitation.is_verified().then(|| classes::cvss_vector(&candidate.class, exploitation.privileges.as_deref())).flatten();
     Finding { candidate, resource, affected, cvss_vector, exploitation, fix }
 }
 

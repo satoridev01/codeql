@@ -317,6 +317,10 @@ pub struct Exploitation {
     pub sink_observed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poc: Option<Poc>,
+    /// The privileges the verified request needed: `low` (an account anyone can register),
+    /// `high` (the program's administrator, or its own access token); none without a session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privileges: Option<String>,
 }
 
 impl Exploitation {
@@ -332,6 +336,7 @@ impl Exploitation {
             runtime: None,
             sink_observed: false,
             poc: None,
+            privileges: None,
         }
     }
 
