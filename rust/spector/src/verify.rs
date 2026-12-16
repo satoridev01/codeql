@@ -412,7 +412,9 @@ fn run_group(
         // Each candidate gets a fresh program, so one exploit's side effects never reach
         // another's verdict.
         let mut started = sandbox.start("original");
-        while let Err(StageError::Start(message)) = &started {
+        while let Err(StageError::Start(raw)) = &started {
+            // What a colored logger wrote, without its escape sequences: they cut paths.
+            let message = &util::strip_ansi(raw);
             if !serving {
                 // A program that serves through a subcommand prints its usage and exits.
                 if let Some(subcommand) = serving_subcommand(message) {
@@ -1272,6 +1274,9 @@ mod tests {
         // A file: its directory.
         let lock = "aifw-api: singleton lock unavailable: could not open lockfile /var/run/aifw-api.lock: Read-only file system (os error 30)";
         assert_eq!(writable_directories(lock), vec!["/var/run"]);
+        // A colored logger's escape sequences are removed first: they cut the path.
+        let colored = "Error: Read-only file system (os error 30)\n\u{1b}[3mpath\u{1b}[0m\u{1b}[2m=\u{1b}[0m/etc/hyperion/web.toml";
+        assert_eq!(writable_directories(&util::strip_ansi(colored)), vec!["/etc/hyperion"]);
         // Any language: only the path and the cause matter.
         assert_eq!(writable_directories("Error: não consegui criar /data\n\nCaused by:\n    Read-only file system (os error 30)"), vec!["/data"]);
         // System and sandbox directories, and the program's own, are never replaced.
