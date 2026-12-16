@@ -424,6 +424,8 @@ fn run_group(
     let mut callbacks = std::env::var("SATORI_TOKEN").is_ok_and(|token| !token.trim().is_empty());
     let mut lease: Option<callback::Lease> = None;
     let switches = crate::switches::find(root, &launch.workspace_dir);
+    // The exploit recipes learned from earlier verifications, read once per program.
+    let learned_book = crate::learned::book();
     let signin_plan = crate::signin::plan(&crate::routes::Project::load(root)).map(|mut plan| {
         plan.seeded = !accounts.is_empty();
         plan
@@ -570,9 +572,19 @@ fn run_group(
         let mut session = Session::new(sandbox.as_mut(), candidate, progress, "original");
         // What changed the outcome, for the exploit recipes the engine learns.
         let mut enabled_by: Vec<String> = Vec::new();
+        // What verified findings of the same structure in other repositories teaches.
+        let lessons = crate::learned::lessons(learned_book.as_deref(), candidate);
+        if !lessons.is_empty() {
+            progress.debug(format!(
+                "learned from findings of the same structure: spellings {:?} first; remedies {:?}",
+                lessons.spellings, lessons.operators
+            ));
+            session.preferred = lessons.spellings.clone();
+        }
         // A handler that authenticates its caller refuses the attack without a session: the
-        // program's own registration and login open one first.
-        if candidate.auth.starts_with("extractor:") {
+        // program's own registration and login open one first; so does one of a structure that
+        // needed a session elsewhere.
+        if candidate.auth.starts_with("extractor:") || (lessons.wants("sign-in") && signin_plan.is_some()) {
             if let Some(plan) = &signin_plan {
                 match session.sign_in(plan) {
                     Ok(()) => {

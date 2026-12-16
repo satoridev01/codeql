@@ -277,15 +277,31 @@ def exploit_book_path(recipe_book: Path) -> Path:
     return Path(recipe_book).with_name("learned-exploits.json")
 
 
-def signature_of(finding: Mapping[str, Any]) -> Dict[str, str]:
-    entry = finding.get("entry") if isinstance(finding.get("entry"), Mapping) else {}
-    sink = finding.get("sink") if isinstance(finding.get("sink"), Mapping) else {}
+def input_of(finding: Mapping[str, Any]) -> str:
+    """How the tainted input arrives: the input plan's location, else the extractor the source
+    expression names (`Form(params): Form<PingParameters>`, `ApiJson<LoginBody>`)."""
     plan = finding.get("input") if isinstance(finding.get("input"), Mapping) else {}
+    if plan.get("location"):
+        return str(plan["location"]).lower()
+    source = finding.get("source") if isinstance(finding.get("source"), Mapping) else {}
+    expression = str(source.get("expr") or "")
+    for name in re.findall(r"([A-Za-z]+)\s*[<(]", expression):
+        for suffix, location in (("Json", "json"), ("Form", "form"), ("Query", "query"), ("Path", "path"),
+                                 ("Multipart", "multipart"), ("HeaderMap", "header"), ("Bytes", "body")):
+            if name.endswith(suffix):
+                return location
+    return str(source.get("kind") or "")
+
+
+def signature_of(finding: Mapping[str, Any]) -> Dict[str, str]:
+    entry = finding.get("entry_point") if isinstance(finding.get("entry_point"), Mapping) else finding.get("entry")
+    entry = entry if isinstance(entry, Mapping) else {}
+    sink = finding.get("sink") if isinstance(finding.get("sink"), Mapping) else {}
     exploitation = finding.get("exploitation") if isinstance(finding.get("exploitation"), Mapping) else {}
     return {
         "class": str(finding.get("class") or ""),
         "entry": str(entry.get("kind") or ""),
-        "input": str(plan.get("location") or ""),
+        "input": input_of(finding),
         "sink": str(sink.get("api") or ""),
         "session": "yes" if exploitation.get("privileges") else "no",
     }

@@ -146,6 +146,11 @@ class LearnedBookTest(unittest.TestCase):
         self.assertNotIn("o/one", book.read_text(), "a recipe never names a repository")
         self.assertEqual(entry["signature"], {"class": "path-traversal", "entry": "http", "input": "json",
                                               "sink": "std::fs::read", "session": "yes"})
+        published = {"class": "command-injection", "entry": "POST /cmdi/ping", "entry_point": {"kind": "http"},
+                     "source": {"kind": "http", "expr": "Form(params): Form<PingParameters>"}, "sink": {"api": "x"},
+                     "exploitation": {"outcome": "verified"}}
+        self.assertEqual(recipes.signature_of(published)["input"], "form")
+        self.assertEqual(recipes.input_of({"source": {"expr": "ApiJson(body): ApiJson<LoginBody>"}}), "json")
 
     def test_the_built_in_book_is_found_beside_the_package(self):
         ids = [recipe["id"] for recipe in recipes.builtin_recipes()]

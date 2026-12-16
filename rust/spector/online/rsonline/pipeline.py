@@ -323,6 +323,8 @@ class Pipeline:
             env["SPECTOR_SLOW_LINK"] = "1"
         # The recipes learned from earlier proven and reviewed fixes, shown after the built-in ones.
         env["SPECTOR_FIX_RECIPE_BOOK"] = str(self.recipe_book())
+        # What verified findings of the same structure in other repositories teaches the verifier.
+        env["SPECTOR_EXPLOIT_RECIPE_BOOK"] = str(recipes.exploit_book_path(self.recipe_book()))
         # Satori's callback service names the SSRF marker (`src/callback.rs`): the adapter
         # registers callbacks as the account the findings are published with.
         token = self.callback_token()
