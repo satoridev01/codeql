@@ -205,9 +205,141 @@ struct Account {
     password: String,
 }
 
+#[cfg(test)]
 fn request(step: &Step, account: &Account, use_email: bool) -> RequestSpec {
+    request_with(step, account, use_email, &Csrf::default())
+}
+
+/// The anti-CSRF token a form page handed out: the cookies it set, and the token its form
+/// carries in a hidden field (or a cookie whose name says it is one).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Csrf {
+    cookies: Vec<String>,
+    field: Option<String>,
+    token: Option<String>,
+}
+
+/// The header that carries the anti-CSRF token in a session's headers.
+pub const CSRF_HEADER: &str = "X-CSRF-Token";
+
+/// Whether a field or cookie name is an anti-CSRF token's (`csrf`, `_csrf_token`,
+/// `csrfmiddlewaretoken`, `XSRF-TOKEN`, `authenticity_token`, `_token`).
+pub fn is_csrf_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("csrf") || lower.contains("xsrf") || lower == "authenticity_token" || lower == "_token"
+}
+
+/// The value of attribute `name` in an HTML tag.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(at) = lower[from..].find(&format!("{name}=")) {
+        let start = from + at;
+        from = start + name.len() + 1;
+        if start > 0 && !lower.as_bytes()[start - 1].is_ascii_whitespace() {
+            continue;
+        }
+        let rest = &tag[from..];
+        let quote = rest.chars().next()?;
+        return if quote == '"' || quote == '\'' {
+            rest[1..].split(quote).next().map(str::to_string)
+        } else {
+            rest.split(|c: char| c.is_whitespace() || c == '>' || c == '/').next().map(str::to_string)
+        };
+    }
+    None
+}
+
+/// What a form page's answer hands out for CSRF protection.
+pub fn csrf_of(response: &crate::driver::Response) -> Csrf {
+    let cookies: Vec<String> = response
+        .headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("set-cookie"))
+        .filter_map(|(_, value)| value.split(';').next().map(str::trim).filter(|pair| pair.contains('=')).map(str::to_string))
+        .collect();
+    let mut csrf = Csrf { cookies, ..Csrf::default() };
+    let lower = response.body.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(at) = lower[from..].find("<input") {
+        let start = from + at;
+        let end = lower[start..].find('>').map_or(lower.len(), |end| start + end);
+        let tag = &response.body[start..end];
+        from = end;
+        if let (Some(name), Some(value)) = (attribute(tag, "name"), attribute(tag, "value")) {
+            if is_csrf_name(&name) && (8..=512).contains(&value.len()) {
+                csrf.field = Some(name);
+                csrf.token = Some(value);
+                return csrf;
+            }
+        }
+    }
+    csrf.token = csrf.cookies.iter().find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (is_csrf_name(name) && value.len() >= 8).then(|| util::percent_decode(value))
+    });
+    csrf
+}
+
+/// The form page of a step, asked first for the anti-CSRF token its POST needs.
+fn fetch_csrf(sandbox: &mut dyn Sandbox, step: &Step) -> Csrf {
+    csrf_of(&sandbox.send(&RequestSpec::get(step.path.clone())))
+}
+
+/// `session` (a sign-in's headers) with the anti-CSRF cookies and token the program handed
+/// out, for the requests that follow.
+fn with_csrf(mut session: Vec<(String, String)>, csrf: &Csrf) -> Vec<(String, String)> {
+    if !csrf.cookies.is_empty() {
+        let opened: Vec<String> = session
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("cookie"))
+            .flat_map(|(_, value)| value.split("; ").map(str::to_string).collect::<Vec<_>>())
+            .collect();
+        let names: Vec<&str> = opened.iter().filter_map(|pair| pair.split('=').next()).collect();
+        let mut jar: Vec<String> = csrf.cookies.iter().filter(|pair| !names.contains(&pair.split('=').next().unwrap_or_default())).cloned().collect();
+        jar.extend(opened.iter().cloned());
+        session.retain(|(key, _)| !key.eq_ignore_ascii_case("cookie"));
+        session.push(("Cookie".to_string(), jar.join("; ")));
+    }
+    if let Some(token) = &csrf.token {
+        session.push((CSRF_HEADER.to_string(), token.clone()));
+    }
+    session
+}
+
+/// `spec` with its anti-CSRF fields carrying `token`, in a form or a JSON body.
+pub fn fill_csrf(spec: &mut RequestSpec, token: &str) {
+    let Some(body) = spec.body.as_mut() else { return };
+    if let Ok(serde_json::Value::Object(mut object)) = serde_json::from_str::<serde_json::Value>(body) {
+        let names: Vec<String> = object.keys().filter(|name| is_csrf_name(name)).cloned().collect();
+        if names.is_empty() {
+            return;
+        }
+        for name in names {
+            object.insert(name, serde_json::Value::String(token.to_string()));
+        }
+        *body = serde_json::Value::Object(object).to_string();
+        return;
+    }
+    if body.contains('=') {
+        let pairs: Vec<String> = body
+            .split('&')
+            .map(|pair| match pair.split_once('=') {
+                Some((name, _)) if is_csrf_name(&util::percent_decode(name)) => format!("{name}={}", util::percent_encode(token)),
+                _ => pair.to_string(),
+            })
+            .collect();
+        *body = pairs.join("&");
+    }
+}
+
+fn request_with(step: &Step, account: &Account, use_email: bool, csrf: &Csrf) -> RequestSpec {
     let mut object = serde_json::Map::new();
     for field in &step.fields {
+        if let (true, Some(token)) = (is_csrf_name(&field.name), &csrf.token) {
+            object.insert(field.name.clone(), serde_json::Value::String(token.clone()));
+            continue;
+        }
         let value = match credential(&field.name) {
             Some("password") => serde_json::Value::String(account.password.clone()),
             Some("email") => serde_json::Value::String(account.email.clone()),
@@ -218,6 +350,9 @@ fn request(step: &Step, account: &Account, use_email: bool) -> RequestSpec {
             None => crate::candidates::benign_value(&field.ty),
         };
         object.insert(field.name.clone(), value);
+    }
+    if let (Some(field), Some(token)) = (&csrf.field, &csrf.token) {
+        object.entry(field.clone()).or_insert_with(|| serde_json::Value::String(token.clone()));
     }
     let (content_type, body) = if step.json {
         ("application/json", serde_json::Value::Object(object).to_string())
@@ -234,12 +369,16 @@ fn request(step: &Step, account: &Account, use_email: bool) -> RequestSpec {
             .collect();
         ("application/x-www-form-urlencoded", pairs.join("&"))
     };
-    RequestSpec {
-        method: step.method.clone(),
-        path: step.path.clone(),
-        headers: vec![("Content-Type".to_string(), content_type.to_string())],
-        body: Some(body),
+    let mut headers = vec![("Content-Type".to_string(), content_type.to_string())];
+    if !csrf.cookies.is_empty() {
+        headers.push(("Cookie".to_string(), csrf.cookies.join("; ")));
     }
+    if let Some(token) = &csrf.token {
+        for name in [CSRF_HEADER, "X-XSRF-TOKEN", "X-CSRFToken"] {
+            headers.push((name.to_string(), token.clone()));
+        }
+    }
+    RequestSpec { method: step.method.clone(), path: step.path.clone(), headers, body: Some(body) }
 }
 
 /// A bearer token in a JSON answer: the value of a key that names one, up to three levels deep.
@@ -260,6 +399,10 @@ fn token_in(value: &serde_json::Value, depth: usize) -> Option<String> {
 }
 
 /// The session a response opened: its bearer token, its cookies, or both.
+fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
 fn session_of(response: &crate::driver::Response) -> Vec<(String, String)> {
     let mut headers = Vec::new();
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&response.body) {
@@ -288,6 +431,9 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<Vec<(String, St
         email: format!("spector{nonce}@example.com"),
         password: format!("Spector-{nonce}-Aa1!"),
     };
+    // A program that protects its forms against CSRF hands the token out on the form's page.
+    let csrf = fetch_csrf(sandbox, &plan.login);
+    let opened_with = |session: Vec<(String, String)>| with_csrf(session, &csrf);
     // The account the program seeded from the settings the verifier set comes first.
     if plan.seeded {
         // The seeded identity, then the fixed ones a program that reads only a password
@@ -296,11 +442,11 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<Vec<(String, St
         for (username, email) in identities {
             let seed = Account { username: username.to_string(), email: email.to_string(), password: SEED_PASSWORD.to_string() };
             for use_email in [false, true] {
-                let response = sandbox.send(&request(&plan.login, &seed, use_email));
-                if response.status / 100 == 2 {
+                let response = sandbox.send(&request_with(&plan.login, &seed, use_email, &csrf));
+                if response.status / 100 == 2 || is_redirect(response.status) {
                     let session = session_of(&response);
                     if !session.is_empty() {
-                        return Ok(session);
+                        return Ok(opened_with(session));
                     }
                 }
             }
@@ -308,13 +454,14 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<Vec<(String, St
     }
     let mut opened = Vec::new();
     if let Some(register) = &plan.register {
-        let response = sandbox.send(&request(register, &account, false));
+        let form = fetch_csrf(sandbox, register);
+        let response = sandbox.send(&request_with(register, &account, false, &form));
         // Some programs open the session at registration already.
         opened = session_of(&response);
     }
     for use_email in [false, true] {
-        let response = sandbox.send(&request(&plan.login, &account, use_email));
-        if response.status / 100 == 2 {
+        let response = sandbox.send(&request_with(&plan.login, &account, use_email, &csrf));
+        if response.status / 100 == 2 || is_redirect(response.status) {
             let session = session_of(&response);
             if !session.is_empty() {
                 return Ok(session);
@@ -322,16 +469,16 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<Vec<(String, St
         }
     }
     if !opened.is_empty() {
-        return Ok(opened);
+        return Ok(opened_with(opened));
     }
     // A first account the program creates with a password of its own: the published first-run
     // defaults, as JSSpector tries them. Few, since a login that counts failures locks.
-    for spec in default_attempts(plan) {
+    for spec in default_attempts(plan, &csrf) {
         let response = sandbox.send(&spec);
-        if response.status / 100 == 2 {
+        if response.status / 100 == 2 || is_redirect(response.status) {
             let session = session_of(&response);
             if !session.is_empty() {
-                return Ok(session);
+                return Ok(opened_with(session));
             }
         }
     }
@@ -344,15 +491,15 @@ const DEFAULT_PASSWORDS: &[&str] = &["admin", "123456", "password", "changeme", 
 
 /// The login requests that try the first-run defaults: the `admin` account with each default
 /// password, by name and, when the login reads a name, by email as well.
-fn default_attempts(plan: &Plan) -> Vec<RequestSpec> {
+fn default_attempts(plan: &Plan, csrf: &Csrf) -> Vec<RequestSpec> {
     // An identifier field that takes either (`login`, `identifier`, `user`): the email too.
     let either = plan.login.fields.iter().any(|field| credential(&field.name) == Some("username") && !field.name.to_ascii_lowercase().contains("name"));
     let mut attempts = Vec::new();
     for password in DEFAULT_PASSWORDS {
         let account = Account { username: "admin".to_string(), email: "admin@example.com".to_string(), password: password.to_string() };
-        attempts.push(request(&plan.login, &account, false));
+        attempts.push(request_with(&plan.login, &account, false, csrf));
         if either {
-            attempts.push(request(&plan.login, &account, true));
+            attempts.push(request_with(&plan.login, &account, true, csrf));
         }
     }
     attempts
@@ -392,10 +539,43 @@ mod tests {
     }
 
     #[test]
+    fn a_form_protected_against_csrf_gets_the_token_its_page_handed_out() {
+        let page = crate::driver::Response {
+            status: 200,
+            headers: vec![("set-cookie".into(), "__Host-bf_csrf=t0k3n-AAAAAAAA; Path=/; Secure; HttpOnly".into())],
+            body: r#"<form method="post"><input type="hidden" name="csrf" value="t0k3n-AAAAAAAA"><input name="login"></form>"#.into(),
+            ..Default::default()
+        };
+        let csrf = csrf_of(&page);
+        assert_eq!(csrf.token.as_deref(), Some("t0k3n-AAAAAAAA"));
+        assert_eq!(csrf.field.as_deref(), Some("csrf"));
+        let field = |name: &str| Field { name: name.to_string(), ty: "String".to_string(), optional: false };
+        let login = Step { method: "POST".into(), path: "/login".into(), json: false, fields: vec![field("csrf"), field("login"), field("password")] };
+        let account = Account { username: "u1".into(), email: "u1@example.com".into(), password: "pw".into() };
+        let spec = request_with(&login, &account, false, &csrf);
+        assert!(spec.body.as_deref().unwrap().contains("csrf=t0k3n-AAAAAAAA"), "{:?}", spec.body);
+        assert!(spec.headers.contains(&("Cookie".to_string(), "__Host-bf_csrf=t0k3n-AAAAAAAA".to_string())));
+        // The session keeps the token's cookie beside its own, and the token for later forms.
+        let session = with_csrf(vec![("Cookie".into(), "bf_session=s1".into())], &csrf);
+        assert!(session.contains(&("Cookie".to_string(), "__Host-bf_csrf=t0k3n-AAAAAAAA; bf_session=s1".to_string())), "{session:?}");
+        let mut attack = RequestSpec { method: "POST".into(), path: "/post".into(), headers: Vec::new(), body: Some("csrf=spector&title=..%2Fx".into()) };
+        fill_csrf(&mut attack, "t0k3n-AAAAAAAA");
+        assert_eq!(attack.body.as_deref(), Some("csrf=t0k3n-AAAAAAAA&title=..%2Fx"));
+        // A framework that hands the token out only as a cookie (`XSRF-TOKEN`).
+        let cookie_only = crate::driver::Response {
+            status: 200,
+            headers: vec![("Set-Cookie".into(), "XSRF-TOKEN=abc%3D123456789; Path=/".into())],
+            ..Default::default()
+        };
+        assert_eq!(csrf_of(&cookie_only).token.as_deref(), Some("abc=123456789"));
+        assert_eq!(util::percent_decode("a%2Fb+c%zz"), "a/b c%zz");
+    }
+
+    #[test]
     fn the_first_run_defaults_are_tried_last_and_few() {
         let field = |name: &str| Field { name: name.to_string(), ty: "String".to_string(), optional: false };
         let login = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("login"), field("password")] };
-        let attempts = default_attempts(&Plan { register: None, login, seeded: false });
+        let attempts = default_attempts(&Plan { register: None, login, seeded: false }, &Csrf::default());
         assert!(attempts.len() <= 12, "{}", attempts.len());
         let bodies: Vec<serde_json::Value> = attempts.iter().map(|spec| serde_json::from_str(spec.body.as_deref().unwrap()).unwrap()).collect();
         assert_eq!((bodies[0]["login"].as_str(), bodies[0]["password"].as_str()), (Some("admin"), Some("admin")));
@@ -403,7 +583,7 @@ mod tests {
         assert!(bodies.iter().any(|body| body["password"] == ""));
         // A `username` field takes no email: one request per password.
         let named = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("username"), field("password")] };
-        assert_eq!(default_attempts(&Plan { register: None, login: named, seeded: false }).len(), DEFAULT_PASSWORDS.len());
+        assert_eq!(default_attempts(&Plan { register: None, login: named, seeded: false }, &Csrf::default()).len(), DEFAULT_PASSWORDS.len());
     }
 
     #[test]

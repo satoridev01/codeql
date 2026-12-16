@@ -215,6 +215,29 @@ pub fn percent_encode(value: &str) -> String {
     encoded
 }
 
+/// Decodes `%XX` escapes (and `+` as a space, as forms write it); invalid escapes stay as written.
+pub fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escaped = (bytes[index] == b'%' && index + 3 <= bytes.len())
+            .then(|| std::str::from_utf8(&bytes[index + 1..index + 3]).ok().and_then(|hex| u8::from_str_radix(hex, 16).ok()))
+            .flatten();
+        match (escaped, bytes[index]) {
+            (Some(byte), _) => {
+                decoded.push(byte);
+                index += 3;
+                continue;
+            }
+            (None, b'+') => decoded.push(b' '),
+            (None, byte) => decoded.push(byte),
+        }
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
 /// Like `percent_encode`, but leaves `/` alone: for a value that fills a wildcard path tail.
 pub fn percent_encode_path(value: &str) -> String {
     value.split('/').map(percent_encode).collect::<Vec<_>>().join("/")
