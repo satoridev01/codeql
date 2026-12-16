@@ -139,7 +139,7 @@ peer review, Satori synchronization, a dashboard and a status report. See
 Reported and not driven (each with its reason in the report):
 
 - xss: needs a browser oracle;
-- regex-injection, log-injection, deserialization, uncontrolled-allocation,
+- regex-injection, deserialization, uncontrolled-allocation,
   invalid-pointer-access, use-after-lifetime: no oracle yet;
 - the ten configuration and cryptography queries: static-only by nature;
 - sources that are not handler parameters (command line, environment, files,

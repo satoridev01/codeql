@@ -24,6 +24,7 @@ pub enum Family {
     CommandInjection,
     SqlInjection,
     Ssrf,
+    LogInjection,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -117,7 +118,7 @@ pub const CATALOG: &[ClassInfo] = &[
         cwe: "CWE-117",
         severity: Severity::Medium,
         name: "Log injection",
-        drive: Drive::NotYet("no oracle yet: forging a log line needs the application's log stream bound to the request that wrote it"),
+        drive: Drive::Driven(Family::LogInjection),
         description: "A value an attacker controls is written to a log unmodified, so line breaks in it forge log entries.",
         remediation: "Strip or escape CR and LF before logging, or log the value as a structured field.",
         cvss_impact: "VC:N/VI:L/VA:N/SC:N/SI:N/SA:N",
