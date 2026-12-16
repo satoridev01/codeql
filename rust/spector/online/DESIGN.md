@@ -36,6 +36,7 @@ ledger.jsonl     one line per settled repository; later passes skip them
 discovery*.json  pushed: windows already walked, one file per search
 sync.json        Satori synchronizations: {"pending": {key: …}, "synced": {key: …}}
 control.json     {"static": n|null, "verify": n|null, "request": k} written by the dashboard
+sarif-cache/     CodeQL's log of each named repository, one per revision and packs version, reused
 stop.flag        graceful stop requested
 runs/<run id>/checkouts/<owner>__<repo>-<rev12>/
 runs/<run id>/reports/<owner>__<repo>.{candidates,static,verified,spector}.json

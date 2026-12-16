@@ -42,6 +42,10 @@ FAKE_SCANNER = textwrap.dedent('''\
                 "sink": {"file": "src/main.rs", "line": 3, "api": "std::fs::read_to_string"}, "trace": []}
     if args[:1] == ["scan"]:
         assert "--scan-runtime" in args and opt("--scan-runtime") == "docker", args
+        if opt("--sarif"):
+            assert json.load(open(opt("--sarif"))) == {"runs": []}, "the kept log is the one reused"
+        if opt("--keep-sarif"):
+            json.dump({"runs": []}, open(opt("--keep-sarif"), "w"))
         found = []
         if os.path.exists(os.path.join(args[1], "VULN")):
             found = [candidate("rss1-aaaaaaaaaaaaaaaa", "path-traversal"), candidate("rss1-bbbbbbbbbbbbbbbb", "xss")]
@@ -345,6 +349,33 @@ class PassTests(unittest.TestCase):
         self.assertIn(("o/cli", "no-web-framework"), skipped)
         logs = sorted((self.directory / "state" / "runs").rglob("o__shop.static.log"))
         self.assertIn("--codeql-query-test", logs[-1].read_text(encoding="utf-8"))
+
+    def test_codeql_runs_once_per_revision_of_a_named_repository_and_of_the_packs(self):
+        packs = self.directory / "packs-111"
+        packs.mkdir()
+        link = self.directory / "packs"
+        link.symlink_to(packs.name)
+        self.run_pass(satori_sync=False, packs=str(link))
+        self.run_pass(satori_sync=False, packs=str(link))
+        # New packs: the next pass runs CodeQL again.
+        newer = self.directory / "packs-222"
+        newer.mkdir()
+        link.unlink()
+        link.symlink_to(newer.name)
+        code, events, _backend, _reviewer, _lines = self.run_pass(satori_sync=False, packs=str(link))
+        self.assertEqual(code, 0)
+        logs = sorted((self.directory / "state" / "runs").rglob("o__shop.static.log"))
+        self.assertEqual(len(logs), 3)
+        said = [log.read_text(encoding="utf-8") for log in logs]
+        self.assertIn("--keep-sarif", said[0])
+        self.assertIn("--sarif", said[1].replace("--keep-sarif", ""))
+        self.assertIn("--keep-sarif", said[2])
+        every = [json.loads(line) for line in (self.directory / "state" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+        static = [event for event in every
+                  if event["type"] == "stage_finished" and event["stage"] == "static" and event["repository"] == "o/shop"]
+        self.assertEqual([bool(event.get("reused_analysis")) for event in static], [False, True, False])
+        self.assertEqual(len(list((self.directory / "state" / "sarif-cache").glob("o__shop-*.sarif"))), 2)
+        self.assertEqual(list((self.directory / "state" / "sarif-cache").glob("*.partial")), [])
 
     def test_without_the_sync_the_approved_findings_stay_on_disk(self):
         code, events, backend, _reviewer, _lines = self.run_pass(satori_sync=False)

@@ -380,6 +380,20 @@ class Pipeline:
         return True
 
     # -- static -----------------------------------------------------------------------
+    def sarif_cache(self, job: Job) -> Optional[Path]:
+        """Where CodeQL's log of a named repository is kept for the next pass: one file per
+        repository revision and version of the query packs (the directory the `packs` link
+        points to). `None` for a discovered repository, which is analyzed once."""
+        if job.name.casefold() not in self.named or not job.revision or not self.options.packs:
+            return None
+        packs = os.path.basename(os.path.realpath(self.options.packs))
+        if not packs:
+            return None
+        key = hashlib.sha256(("%s\0%s\0%s" % (job.name.casefold(), job.revision, packs)).encode("utf-8")).hexdigest()[:20]
+        directory = self.store.path("sarif-cache")
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory / ("%s-%s.sarif" % (job.slug, key))
+
     def static(self, job: Job) -> Optional[str]:
         options = self.options
         assert job.checkout is not None
@@ -396,7 +410,22 @@ class Pipeline:
         if options.codeql_query_test:
             # The operator's statement of what this run is; the adapter records it.
             argv.append("--codeql-query-test")
+        # A named repository is analyzed again on every new revision of the adapter, mostly for
+        # what changed in verification: CodeQL's log is reused while the repository's revision
+        # and the query packs are the ones it was produced from.
+        cached = self.sarif_cache(job)
+        reused = cached is not None and cached.is_file()
+        if reused:
+            argv += ["--sarif", str(cached)]
+        elif cached is not None:
+            argv += ["--keep-sarif", str(cached) + ".partial"]
         finished = util.run(argv, timeout=options.static_timeout + 300, env=self.scanner_env(job), stop=self.hard_stop)
+        if cached is not None and not reused:
+            partial = Path(str(cached) + ".partial")
+            if finished.ok and partial.is_file():
+                os.replace(str(partial), str(cached))
+            elif partial.exists():
+                partial.unlink()
         self._write_log(job, "static", argv, finished)
         resources.docker_cleanup(job.label)
         seconds = round(time.monotonic() - started, 1)
@@ -430,6 +459,7 @@ class Pipeline:
         lacking = [util.clip(str(note), 260) for note in document.get("notes") or []
                    if isinstance(note, str) and not note.startswith("license:")]
         self.emit("stage_finished", repository=job.name, stage="static", ok=True, seconds=seconds,
+                  reused_analysis=reused or None,
                   candidates=len(candidates), drivable=len(job.drivable), by_class=dict(by_class),
                   by_severity=dict(by_severity), undrivable=dict(undrivable), complete=bool(document.get("complete")),
                   dependencies_missing=any(note.startswith("the dependencies") for note in lacking) or None,
