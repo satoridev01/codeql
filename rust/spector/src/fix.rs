@@ -636,20 +636,37 @@ fn propose_recipe(stage: &Path, candidate: &Candidate, diff: &str, options: &Fix
         candidate.class,
         util::clip(diff, 6000)
     );
-    let Ok(reply) = ask_with(RECIPE_PROMPT, &prompt, options) else { return };
-    let (Some(start), Some(end)) = (reply.find('{'), reply.rfind('}')) else { return };
-    let Ok(serde_json::Value::Object(mut recipe)) = serde_json::from_str::<serde_json::Value>(&reply[start..=end]) else { return };
+    let Ok(reply) = ask_with(RECIPE_PROMPT, &prompt, options) else {
+        eprintln!("[verify] recipe proposal: the model gave no answer");
+        return;
+    };
+    let parsed = match (reply.find('{'), reply.rfind('}')) {
+        (Some(start), Some(end)) if start < end => serde_json::from_str::<serde_json::Value>(&reply[start..=end]).ok(),
+        _ => None,
+    };
+    let Some(serde_json::Value::Object(mut recipe)) = parsed else {
+        eprintln!("[verify] recipe proposal dropped: the reply is not one JSON object");
+        return;
+    };
     let text = |key: &str| recipe.get(key).and_then(serde_json::Value::as_str).map(str::to_string).unwrap_or_default();
     let complete = ["id", "when", "not_when", "change", "example"].iter().all(|key| {
         let value = text(key);
         !value.is_empty() && value.len() <= 2000
     });
     // A recipe that names the code it came from is not a recipe.
-    let named = [candidate.sink.file.as_str(), candidate.entry.route.as_deref().unwrap_or("\u{0}"), candidate.function.as_deref().unwrap_or("\u{0}")]
+    // A short function name (`ping`, `read`) is an ordinary word; only a distinctive one counts.
+    let function = candidate.function.as_deref().filter(|name| name.len() >= 8).unwrap_or("\u{0}");
+    let names = [candidate.sink.file.as_str(), candidate.entry.route.as_deref().unwrap_or("\u{0}"), function];
+    let named = names
         .iter()
+        .copied()
         .filter(|name| name.len() > 3)
-        .any(|name| ["change", "example", "when", "not_when"].iter().any(|key| text(key).contains(name)));
-    if !complete || named {
+        .find(|name| ["change", "example", "when", "not_when"].iter().any(|key| text(key).contains(name)));
+    if !complete || named.is_some() {
+        eprintln!(
+            "[verify] recipe proposal dropped: {}",
+            if complete { format!("it names `{}`", named.unwrap_or_default()) } else { "it is incomplete".to_string() }
+        );
         return;
     }
     recipe.insert("class".to_string(), serde_json::Value::String(candidate.class.clone()));
