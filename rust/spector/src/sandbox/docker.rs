@@ -443,6 +443,9 @@ impl DockerSandbox {
                 "--memory", &self.options.build_memory, "--cpus", &self.options.build_jobs.to_string(),
                 "--tmpfs", "/tmp:rw,exec,nosuid,size=2g,mode=1777",
                 "-e", "HOME=/tmp", "-e", "CARGO_TARGET_DIR=/target", "-e", "CARGO_TERM_COLOR=never",
+                // No debug information and no incremental state: the program is only run,
+                // never debugged, and both multiply what a build writes to a shared disk.
+                "-e", "CARGO_PROFILE_DEV_DEBUG=0", "-e", "CARGO_INCREMENTAL=0",
                 "-e", &format!("CARGO_BUILD_JOBS={}", self.options.build_jobs),
                 "-v", &format!("{}:/src", self.name("src")),
                 "-v", &cargo_mount,
