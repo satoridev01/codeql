@@ -532,9 +532,12 @@ fn run_group(
         if exploitation.outcome == "not-reproduced" && hints < MAX_HINTS && !progress.exhausted() {
             if let Some(model) = options.fix.as_ref().filter(|fix| fix.llm) {
                 let answered = exploit::answer_to_harmless(&mut session).unwrap_or_default();
-                let shaped = crate::hint::ask(root, candidate, &answered, model).and_then(|hint| crate::hint::apply(candidate, &hint));
+                let hint = crate::hint::ask(root, candidate, &answered, model);
+                let shaped = hint.as_ref().and_then(|hint| crate::hint::apply(candidate, hint));
                 hints += 1;
                 if let Some(shaped) = shaped {
+                    session.setup = hint.map(|hint| hint.setup.iter().map(crate::hint::Setup::request).collect()).unwrap_or_default();
+                    session.run_setup();
                     progress.debug(format!(
                         "trying the request shape a model suggested: {} {}",
                         shaped.entry.method.as_deref().unwrap_or("ANY"),
@@ -551,6 +554,7 @@ fn run_group(
                         });
                     } else {
                         session.candidate = candidate;
+                        session.setup.clear();
                     }
                 }
             }
