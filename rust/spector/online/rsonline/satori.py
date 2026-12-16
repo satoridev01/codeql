@@ -337,6 +337,23 @@ def approved_findings(findings: Sequence[Mapping[str, Any]]) -> List[Dict[str, A
     return out
 
 
+def outcome_of(finding: Mapping[str, Any]) -> str:
+    """What Satori shows of a finding beyond the finding itself: its fix's outcome, and
+    whether its PoC carries a demonstration (`proven+demo`)."""
+    fix = finding.get("fix") if isinstance(finding.get("fix"), Mapping) else {}
+    poc = ((finding.get("exploitation") or {}).get("poc") or {}) if isinstance(finding.get("exploitation"), Mapping) else {}
+    demo = "+demo" if isinstance(poc, Mapping) and poc.get("demonstration") else ""
+    return "%s%s" % (str(fix.get("outcome") or "none"), demo)
+
+
+def covers(shown: str, outcome: str) -> bool:
+    """Whether what Satori shows of a finding is at least as good as `outcome`: a proven fix
+    where it has one, a demonstration where it has one."""
+    shown_fix, _, shown_demo = shown.partition("+")
+    fix, _, demo = outcome.partition("+")
+    return (shown_fix == fix or shown_fix == "proven") and (bool(shown_demo) or not demo)
+
+
 def sync_key(repository: str, revision: str, findings: Sequence[Mapping[str, Any]]) -> str:
     """The idempotency key of exactly this reviewed evidence: the repository (without regard
     to case), the revision, the review policy and, per finding, its fingerprint, the digest
@@ -352,6 +369,7 @@ def sync_key(repository: str, revision: str, findings: Sequence[Mapping[str, Any
             "artifact_sha256": review.get("artifact_sha256"),
             "decision": review.get("decision"),
             "diff_sha256": hashlib.sha256(diff.encode("utf-8")).hexdigest() if isinstance(diff, str) else None,
+            "outcome": outcome_of(finding),
         })
     value = json.dumps({"repository": repository.casefold(), "revision": revision, "policy": PEER_REVIEW_POLICY,
                         "findings": evidence}, sort_keys=True, separators=(",", ":"))
@@ -427,15 +445,20 @@ class SyncState:
             util.write_json(self.path, data)
 
     def same_as_synced(self, repository: str, revision: str, outcomes: Mapping[str, str]) -> Optional[Dict[str, Any]]:
-        """A confirmed synchronization of this repository at this revision with the same
-        findings and the same fix outcomes, else `None`: sending it again would only repeat
-        what Satori shows (a new analysis of the same code proves the same things)."""
+        """A confirmed synchronization of this repository at this revision that already shows
+        everything these findings would, else `None`: every finding, each with a fix outcome
+        as good (a proven fix is not replaced by none). Sending it again would repeat, or
+        worsen, what Satori shows; a new finding or a newly proven fix is sent."""
         with self.lock:
             entries = list(self.load()["synced"].values())
         for entry in reversed(entries):
-            if (isinstance(entry, dict) and entry.get("confirmed_status") == "TP"
+            if not (isinstance(entry, dict) and entry.get("confirmed_status") == "TP"
                     and repository_key(str(entry.get("repository") or "")) == repository_key(repository)
-                    and entry.get("revision") == revision and entry.get("outcomes") == dict(outcomes)):
+                    and entry.get("revision") == revision and isinstance(entry.get("outcomes"), dict)):
+                continue
+            shown = entry["outcomes"]
+            if all(fingerprint in shown and covers(str(shown[fingerprint]), outcome)
+                   for fingerprint, outcome in outcomes.items()):
                 return entry
         return None
 
@@ -538,9 +561,7 @@ def synchronize(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
         return SyncResult(success=False, error="an extra tag may not replace %s" % ", ".join(taken))
     key = sync_key(repository, revision, approved)
     fingerprints = sorted(str(finding.get("fingerprint")) for finding in approved)
-    outcomes = {str(finding.get("fingerprint")): str((finding.get("fix") or {}).get("outcome") or "none")
-                if isinstance(finding.get("fix"), Mapping) or finding.get("fix") is None else "none"
-                for finding in approved}
+    outcomes = {str(finding.get("fingerprint")): outcome_of(finding) for finding in approved}
     earlier = state.synced(key) or state.same_as_synced(repository, revision, outcomes)
     if earlier is not None:
         execution = earlier.get("execution_id")

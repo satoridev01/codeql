@@ -406,11 +406,19 @@ class SynchronizeTest(StateCase):
         # diff) adds nothing Satori does not show: it is not sent again.
         rerun = self.sync(fake, finding(decision="publish_unfixed"))
         self.assertEqual((rerun.success, rerun.duplicate, rerun.execution_id), (True, True, "rep-1"))
-        # What changes the outcome (a fix proven, or no longer) is another execution.
+        # A run that proves less (the fix not proven this time) does not replace what Satori shows.
         unfixed = finding(decision="publish_unfixed")
         unfixed["fix"] = {"outcome": "unproven", "reason": "no candidate change passed the proof"}
-        other = self.sync(fake, unfixed)
-        self.assertEqual((other.success, other.duplicate, other.execution_id), (True, False, "rep-2"))
+        worse = self.sync(fake, unfixed)
+        self.assertEqual((worse.success, worse.duplicate, worse.execution_id), (True, True, "rep-1"))
+        # A demonstration the earlier one lacked is worth showing.
+        shown = finding()
+        shown["exploitation"]["poc"]["demonstration"] = {"what": "read /etc/passwd", "command": "curl x", "output": "root:x:0:0:"}
+        better = self.sync(fake, shown)
+        self.assertEqual((better.success, better.duplicate), (True, False))
+        # A new finding is another execution.
+        other = self.sync(fake, finding(), finding("rss1-2"))
+        self.assertEqual((other.success, other.duplicate, other.execution_id), (True, False, "rep-3"))
 
     def test_an_existing_execution_for_the_key_is_resumed_not_recreated(self):
         fake = FakeSatori()
