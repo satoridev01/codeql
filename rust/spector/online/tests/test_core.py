@@ -232,6 +232,13 @@ class ScreenTests(unittest.TestCase):
         nested = self.tree({"server/src/bin/api.rs": "async fn get(Path(name): Path<String>) { std::fs::read_to_string(name); }\n"})
         self.assertIsNone(screen.skip_reason(screen.screen(nested)))
 
+    def test_html_and_allocations_written_by_a_handler_are_sink_apis(self):
+        page = screen.screen(self.tree({"src/main.rs": "async fn greet(Query(q): Query<Q>) -> Html<String> { Html(format!(\"<p>{}</p>\", q.name)) }\n"}))
+        self.assertEqual(page.direct, ("xss",))
+        sized = screen.screen(self.tree({"src/main.rs": "async fn items(Query(q): Query<Q>) -> String { let v: Vec<u8> = Vec::with_capacity(q.count); format!(\"{}\", v.len()) }\n"}))
+        self.assertEqual(sized.direct, ("allocation",))
+        self.assertIsNone(screen.skip_reason(sized))
+
     def test_sinks_beside_handlers_rank_higher(self):
         near = screen.screen(self.tree({"src/main.rs": "async fn get(Path(name): Path<String>) { std::fs::read_to_string(name); }\n"}))
         far = screen.screen(self.tree({"src/main.rs": "async fn get(Path(name): Path<String>) {}\n",
@@ -272,7 +279,8 @@ class PipelineHelperTests(unittest.TestCase):
                 "source": {"kind": "http"}}
         self.assertIsNone(pipeline.is_drivable(base, "medium"))
         self.assertEqual(pipeline.is_drivable(dict(base, severity="low"), "medium"), "below-severity:path-traversal")
-        self.assertEqual(pipeline.is_drivable(dict(base, **{"class": "xss"}), "medium"), "no-oracle:xss")
+        self.assertEqual(pipeline.is_drivable(dict(base, **{"class": "regex-injection"}), "medium"), "no-oracle:regex-injection")
+        self.assertIsNone(pipeline.is_drivable(dict(base, **{"class": "xss"}), "medium"))
         self.assertEqual(pipeline.is_drivable(dict(base, entry=None, source={"kind": "commandargs"}), "medium"),
                          "no-entry-point:path-traversal:commandargs")
 

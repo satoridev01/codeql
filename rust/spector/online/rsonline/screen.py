@@ -41,6 +41,9 @@ FAMILIES: Dict[str, "re.Pattern[str]"] = {
     "ssrf": re.compile(
         r"\breqwest::(?:get|Client|blocking|ClientBuilder)\b|\bhyper::Client\b|\bhyper_util::client\b|\bureq::|"
         r"\bawc::Client\b|\bsurf::|\bisahc::"),
+    # HTML written by the handler itself, not by a template engine that escapes.
+    "xss": re.compile(r"\bHtml\s*\(\s*format!|\bHtml\s*\(\s*\w+\s*\)|content_type\(\s*\"text/html|\"text/html"),
+    "allocation": re.compile(r"\bwith_capacity\s*\(|\bvec!\s*\[[^\]\n]{1,80};|\.reserve\s*\(|\.resize\s*\(|\.repeat\s*\("),
 }
 #: A statement text assembled with `format!`: the shape an injectable query has.
 SQL_FORMAT = re.compile(

@@ -48,7 +48,7 @@ FAKE_SCANNER = textwrap.dedent('''\
             json.dump({"runs": []}, open(opt("--keep-sarif"), "w"))
         found = []
         if os.path.exists(os.path.join(args[1], "VULN")):
-            found = [candidate("rss1-aaaaaaaaaaaaaaaa", "path-traversal"), candidate("rss1-bbbbbbbbbbbbbbbb", "xss")]
+            found = [candidate("rss1-aaaaaaaaaaaaaaaa", "path-traversal"), candidate("rss1-bbbbbbbbbbbbbbbb", "regex-injection")]
         json.dump({"tool": {}, "complete": True, "notes": [], "candidates": found}, open(opt("--out"), "w"))
         json.dump({"findings": []}, open(opt("--output"), "w"))
         sys.exit(0)
@@ -75,7 +75,7 @@ FAKE_SCANNER = textwrap.dedent('''\
                                   "diff": "--- a/src/main.rs\\n+++ b/src/main.rs\\n@@ -3,1 +3,1 @@\\n-    std::fs::read_to_string(q.name)\\n+    confined(q.name)\\n",
                                   "proof_controls": ["the changed file compiles and the program starts"], "attempts": 1}
             else:
-                finding["exploitation"] = {"outcome": "skipped", "reason": "server-side XSS needs a browser oracle"}
+                finding["exploitation"] = {"outcome": "skipped", "reason": "no oracle yet"}
             findings.append(finding)
         document = {"tool": {"name": "rustspector", "version": "0.0.0-test", "adapter": "codeql-rust"},
                     "git": {"repository": "o/shop", "revision": "%(revision)s", "dirty": False}, "complete": True,
@@ -288,7 +288,7 @@ class PassTests(unittest.TestCase):
         static = [event for event in events if event["type"] == "stage_finished" and event["stage"] == "static"]
         vulnerable = next(event for event in static if event["repository"] == "o/shop")
         self.assertEqual((vulnerable["candidates"], vulnerable["drivable"]), (2, 1))
-        self.assertEqual(vulnerable["undrivable"], {"no-oracle:xss": 1})
+        self.assertEqual(vulnerable["undrivable"], {"no-oracle:regex-injection": 1})
         self.assertTrue(any(event["type"] == "progress" and event["event"] == "runtime_started" for event in events))
         self.assertEqual(events[-1]["type"], "run_finished")
         self.assertEqual(events[-1]["summary"]["verified"], 1)

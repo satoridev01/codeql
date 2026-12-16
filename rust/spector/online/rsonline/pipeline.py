@@ -28,7 +28,8 @@ from .claude import ClaudeCLI
 from .discover import RepoCandidate
 
 #: Classes the adapter has an oracle for; a candidate of another class is reported, not driven.
-DRIVEN_CLASSES = frozenset({"path-traversal", "command-injection", "sql-injection", "ssrf"})
+DRIVEN_CLASSES = frozenset({"path-traversal", "command-injection", "sql-injection", "ssrf", "log-injection", "xss",
+                            "uncontrolled-allocation"})
 SEVERITIES = ("low", "medium", "high", "critical")
 PROGRESS_MARKER = "@@SPECTOR_PROGRESS@@"
 #: How long a review waits for a model that reports a usage limit, and how often it asks again.
