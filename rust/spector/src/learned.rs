@@ -75,12 +75,18 @@ pub fn book() -> Option<String> {
     std::env::var_os("SPECTOR_EXPLOIT_RECIPE_BOOK").and_then(|path| std::fs::read_to_string(path).ok())
 }
 
+/// A candidate for tests elsewhere.
+#[cfg(test)]
+pub fn tests_candidate() -> Candidate {
+    tests::candidate("path-traversal", "std::fs::read")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{Analyzer, Entry, InputLocation, InputPlan, Severity, Sink, Source};
 
-    fn candidate(class: &str, api: &str) -> Candidate {
+    pub fn candidate(class: &str, api: &str) -> Candidate {
         Candidate {
             class: class.into(),
             cwe: String::new(),
@@ -99,7 +105,7 @@ mod tests {
             description: String::new(),
             remediation: String::new(),
             entry_alternatives: Vec::new(),
-            input: Some(InputPlan { location: InputLocation::Json, names: vec!["path".into()], position: None, siblings: Vec::new() }),
+            input: Some(InputPlan { location: InputLocation::Json, names: vec!["path".into()], position: None, siblings: Vec::new(), encoding: None }),
             undrivable: None,
             security_severity: None,
         }

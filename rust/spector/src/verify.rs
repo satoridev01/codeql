@@ -563,8 +563,10 @@ fn run_group(
             }
         }
 
-        // A request shape a model suggested, when the built-in ones do not reach the sink.
-        let rescued: Option<Candidate>;
+        // Request shapes a model suggested, when the built-in ones do not reach the sink: a
+        // first, and a different one when the first is answered without reaching it.
+        let rescued: std::cell::OnceCell<Candidate> = std::cell::OnceCell::new();
+        let rescued_again: std::cell::OnceCell<Candidate> = std::cell::OnceCell::new();
         // The same request with the other body encoding, after a 415.
         let reencoded: Option<Candidate>;
         // The request with its other fields repaired from the framework's own message.
@@ -655,6 +657,7 @@ fn run_group(
                     name: None,
                     siblings: Default::default(),
                     setup: Vec::new(),
+                    encoding: None,
                 };
                 if let Some(shaped) = crate::hint::apply(candidate, &hint) {
                     progress.debug(format!("answered 415: trying the body as {other}"));
@@ -752,20 +755,30 @@ fn run_group(
         if exploitation.outcome == "not-reproduced" && hints < MAX_HINTS && !progress.exhausted() {
             if let Some(model) = options.fix.as_ref().filter(|fix| fix.llm) {
                 let answered = exploit::answer_to_harmless(&mut session).unwrap_or_default();
-                let hint = crate::hint::ask(root, candidate, &answered, model);
-                let shaped = hint.as_ref().and_then(|hint| crate::hint::apply(candidate, hint));
-                let kinds = hint.as_ref().map(crate::hint::Hint::kinds).unwrap_or_default();
-                hints += 1;
-                if let Some(shaped) = shaped {
-                    session.setup = hint.map(|hint| hint.setup.iter().map(crate::hint::Setup::request).collect()).unwrap_or_default();
+                // The first suggestion, then, when it was answered without reaching the sink,
+                // a different one with that answer in hand.
+                let mut earlier: Option<(crate::hint::Hint, crate::driver::Response)> = None;
+                for round in 0..HINT_ROUNDS {
+                    if hints >= MAX_HINTS || progress.exhausted() || exploitation.is_verified() {
+                        break;
+                    }
+                    let hint = crate::hint::ask(root, candidate, &answered, earlier.as_ref().map(|(hint, answer)| (hint, answer)), model);
+                    hints += 1;
+                    let Some(hint) = hint else { break };
+                    let Some(shaped) = crate::hint::apply(candidate, &hint) else { break };
+                    let kinds = hint.kinds();
+                    session.setup = hint.setup.iter().map(crate::hint::Setup::request).collect();
                     session.run_setup();
                     progress.debug(format!(
-                        "trying the request shape a model suggested: {} {}",
+                        "trying the request shape a model suggested ({}): {} {}{}",
+                        round + 1,
                         shaped.entry.method.as_deref().unwrap_or("ANY"),
-                        shaped.entry.route.as_deref().unwrap_or("?")
+                        shaped.entry.route.as_deref().unwrap_or("?"),
+                        hint.encoding.as_deref().map(|encoding| format!(", the value encoded as {encoding}")).unwrap_or_default()
                     ));
-                    rescued = Some(shaped);
-                    session.candidate = rescued.as_ref().unwrap_or(candidate);
+                    let slot = if round == 0 { &rescued } else { &rescued_again };
+                    let _ = slot.set(shaped);
+                    session.candidate = slot.get().unwrap_or(candidate);
                     let (retried, retried_hit) = exploit::verify(&mut session);
                     if retried.is_verified() {
                         exploitation = retried;
@@ -776,8 +789,10 @@ fn run_group(
                         enabled_by.push("model-hint".to_string());
                         enabled_by.extend(kinds.iter().map(|kind| format!("hint:{kind}")));
                     } else {
+                        let answer = exploit::answer_to_harmless(&mut session).unwrap_or_default();
                         session.candidate = candidate;
                         session.setup.clear();
+                        earlier = Some((hint, answer));
                     }
                 }
             }
@@ -955,7 +970,9 @@ fn required_options(message: &str, provided: &[services::Service]) -> Vec<String
 }
 
 /// The most request shapes a model is asked for in one repository.
-const MAX_HINTS: usize = 3;
+/// Model suggestions per repository, and per candidate.
+const MAX_HINTS: usize = 6;
+const HINT_ROUNDS: usize = 2;
 
 /// The most directories a program is given to write into.
 const MAX_WRITABLE: usize = 4;

@@ -614,7 +614,7 @@ fn plan_input(site: &SourceSite, steps: &[Step], sources: &mut Sources, numbers:
             }
         }
     }
-    Ok(InputPlan { location, names, position, siblings })
+    Ok(InputPlan { location, names, position, siblings, encoding: None })
 }
 
 /// The handler parameter that authenticates the caller, by its type: an extractor that

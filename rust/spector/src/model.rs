@@ -158,6 +158,10 @@ pub struct InputPlan {
     pub position: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub siblings: Vec<Sibling>,
+    /// How the handler decodes the input before using it (`base64`, `base64url`, `hex`, `url`):
+    /// every value the verifier sends is encoded that way first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
