@@ -120,6 +120,9 @@ class LearnedBookTest(unittest.TestCase):
         code = "use rusqlite::{params, Connection};\nlet rows = conn.query_row(\"SELECT ?1\", params![name], |r| r.get(0))?;\n" \
                "let body = std::fs::read(path)?; let c = reqwest::Client::builder().build()?; io::stdout();"
         self.assertEqual(recipes.crates_of(code), ["reqwest", "rusqlite"])
+        noisy = "use axum::{extract::Query, response::Html};\n// the::caller passes user input\nlet n = row.get::<_, i64>(0)?;\n" \
+                "let s = \"tokio::spawn\"; let html = Html(escape(&q));"
+        self.assertEqual(recipes.crates_of(noisy), ["axum"])
         self.assertIn("untrusted_proposal", recipes.novelty_prompt(BUILTIN[0], BUILTIN))
 
     def test_the_built_in_book_is_found_beside_the_package(self):

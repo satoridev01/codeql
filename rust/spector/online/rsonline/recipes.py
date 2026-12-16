@@ -126,9 +126,14 @@ STD_NAMES = {
 
 
 def crates_of(code: str) -> List[str]:
-    """The crates an example uses (`use rusqlite::params;`, `reqwest::Client::builder()`)."""
-    # The first segment of a path is its crate; `askama::filters::escape` uses `askama`.
-    names = set(re.findall(r"\buse\s+([a-z_][a-z0-9_]*)", code)) | set(re.findall(r"(?<![:\w])([a-z_][a-z0-9_]*)::", code))
+    """The crates an example uses (`use rusqlite::params;`, `reqwest::Client::builder()`): the
+    first segment of its `use` declarations and of the paths in its code, outside comments and
+    strings, never a turbofish (`row.get::<_, i64>`) or a name inside `use a::{b::c}`."""
+    text = re.sub(r"//[^\n]*|/\*.*?\*/", " ", code, flags=re.S)
+    text = re.sub(r'"(?:\\.|[^"\\])*"', '""', text)
+    names = set(re.findall(r"\buse\s+([a-z_][a-z0-9_]*)", text))
+    text = re.sub(r"\buse\s+[^;]*;", " ", text)
+    names |= set(re.findall(r"(?<![:\w.])([a-z_][a-z0-9_]*)::(?!<)", text))
     return sorted(name for name in names if name not in STD_NAMES and len(name) >= 3)
 
 
