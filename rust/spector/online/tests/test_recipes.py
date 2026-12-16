@@ -152,6 +152,19 @@ class LearnedBookTest(unittest.TestCase):
         self.assertEqual(recipes.signature_of(published)["input"], "form")
         self.assertEqual(recipes.input_of({"source": {"expr": "ApiJson(body): ApiJson<LoginBody>"}}), "json")
 
+    def test_what_verifies_is_learned_from_the_history(self):
+        events = ([{"type": "finding", "class": "xss", "outcome": "verified"}] * 4
+                  + [{"type": "finding", "class": "xss", "outcome": "not-reproduced"}] * 6
+                  + [{"type": "finding", "class": "path-traversal", "outcome": "not-reproduced"}] * 190
+                  + [{"type": "finding", "class": "path-traversal", "outcome": "verified", "decision": "publish_fixed"}]
+                  + [{"type": "finding", "class": "ssrf", "outcome": "skipped"}])
+        yields = recipes.class_yields(events)
+        self.assertEqual(yields["xss"], round((4 + 0.5) / 20, 4))
+        self.assertLess(yields["path-traversal"], 0.01)
+        self.assertNotIn("ssrf", yields, "a skipped candidate was not tried")
+        self.assertEqual(recipes.family_yield(["path", "xss"], yields), yields["xss"])
+        self.assertEqual(recipes.family_yield(["ssrf"], yields), recipes.PRIOR_RATE)
+
     def test_the_built_in_book_is_found_beside_the_package(self):
         ids = [recipe["id"] for recipe in recipes.builtin_recipes()]
         self.assertIn("ssrf-revalidate-redirects", ids)

@@ -70,6 +70,18 @@ pub fn lessons(book: Option<&str>, candidate: &Candidate) -> Lessons {
     Lessons { spellings: ranked(spellings), operators: ranked(operators) }
 }
 
+/// How often each class verified in the pass's own history (`{"xss": 0.4, ...}`), learned
+/// by the controller: the verifier tries the classes that verify more often first.
+pub fn class_yields(text: Option<&str>) -> BTreeMap<String, f64> {
+    text.and_then(|text| serde_json::from_str::<BTreeMap<String, f64>>(text).ok())
+        .map(|yields| yields.into_iter().filter(|(_, rate)| rate.is_finite() && (0.0..=1.0).contains(rate)).collect())
+        .unwrap_or_default()
+}
+
+pub fn class_yield_text() -> Option<String> {
+    std::env::var("SPECTOR_CLASS_YIELD").ok()
+}
+
 /// The book's text, when the controller keeps one.
 pub fn book() -> Option<String> {
     std::env::var_os("SPECTOR_EXPLOIT_RECIPE_BOOK").and_then(|path| std::fs::read_to_string(path).ok())
@@ -109,6 +121,14 @@ mod tests {
             undrivable: None,
             security_severity: None,
         }
+    }
+
+    #[test]
+    fn class_yields_are_read_as_rates() {
+        let yields = class_yields(Some(r#"{"xss": 0.4, "path-traversal": 0.01, "bad": 7}"#));
+        assert_eq!(yields.get("xss"), Some(&0.4));
+        assert!(!yields.contains_key("bad"));
+        assert!(class_yields(Some("not json")).is_empty());
     }
 
     #[test]

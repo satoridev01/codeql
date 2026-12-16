@@ -340,3 +340,38 @@ def record_exploit(path: Path, finding: Mapping[str, Any], repository: str) -> O
             entry["maturity"] = "executable"
             return key
     return None
+
+
+# -- what verifies ---------------------------------------------------------------------------
+#
+# How often each class verified in the pass's own history: the verifier tries the classes that
+# verify more often first within a severity, and the pool favours repositories with them. Rates
+# are smoothed toward a prior, so a class tried a few times is neither written off nor crowned.
+
+PRIOR_RATE = 0.05
+PRIOR_WEIGHT = 10.0
+#: The screen's families and the classes they stand for.
+FAMILY_CLASSES = {"path": "path-traversal", "command": "command-injection", "sql": "sql-injection", "ssrf": "ssrf",
+                  "xss": "xss", "allocation": "uncontrolled-allocation", "log": "log-injection"}
+
+
+def class_yields(events: Sequence[Mapping[str, Any]]) -> Dict[str, float]:
+    """Smoothed verification rate per class, from verification outcomes (`finding` events of the
+    verify stage: verified or not reproduced)."""
+    attempted: Dict[str, int] = {}
+    verified: Dict[str, int] = {}
+    for event in events:
+        if event.get("type") != "finding" or event.get("decision") or event.get("outcome") not in ("verified", "not-reproduced"):
+            continue
+        name = str(event.get("class") or "")
+        if not name:
+            continue
+        attempted[name] = attempted.get(name, 0) + 1
+        verified[name] = verified.get(name, 0) + (event.get("outcome") == "verified")
+    return {name: round((verified[name] + PRIOR_RATE * PRIOR_WEIGHT) / (count + PRIOR_WEIGHT), 4)
+            for name, count in attempted.items()}
+
+
+def family_yield(families: Sequence[str], yields: Mapping[str, float]) -> float:
+    """The best rate among the classes a repository's screen found."""
+    return max([yields.get(FAMILY_CLASSES.get(family, family), PRIOR_RATE) for family in families] or [0.0])

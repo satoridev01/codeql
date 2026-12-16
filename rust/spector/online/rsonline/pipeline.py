@@ -271,6 +271,20 @@ class Pipeline:
                     self.secrets.append(self._callback_token)
         return self._callback_token
 
+    def class_yields(self) -> Dict[str, float]:
+        """How often each class verified in this state's history, refreshed every half hour."""
+        now = time.monotonic()
+        cached = getattr(self, "_class_yields", None)
+        if cached is None or now - cached[0] > 1800:
+            try:
+                from . import status as status_module
+                events = status_module.read_events(self.store.root, "all")
+            except Exception:  # noqa: BLE001 - what verifies is advice, never a reason to stop
+                events = []
+            cached = (now, recipes.class_yields(events))
+            self._class_yields = cached
+        return cached[1]
+
     def recipe_book(self) -> Path:
         return Path(self.options.recipe_book) if self.options.recipe_book else self.store.path("learned-recipes.json")
 
@@ -323,6 +337,10 @@ class Pipeline:
             env["SPECTOR_SLOW_LINK"] = "1"
         # The recipes learned from earlier proven and reviewed fixes, shown after the built-in ones.
         env["SPECTOR_FIX_RECIPE_BOOK"] = str(self.recipe_book())
+        # How often each class verified so far: the verifier tries the likelier ones first.
+        yields = self.class_yields()
+        if yields:
+            env["SPECTOR_CLASS_YIELD"] = json.dumps(yields, sort_keys=True)
         # What verified findings of the same structure in other repositories teaches the verifier.
         env["SPECTOR_EXPLOIT_RECIPE_BOOK"] = str(recipes.exploit_book_path(self.recipe_book()))
         # Satori's callback service names the SSRF marker (`src/callback.rs`): the adapter
@@ -440,7 +458,9 @@ class Pipeline:
                 self.skip(job, "contact", reason, detail="; ".join(job.contacts.errors) or None)
                 return False
         stars = job.candidate.stars or 0
-        job.priority = job.screened.score * 10 + (job.candidate.web_hint or 0) * 2 + min(stars, 50) / 50.0
+        # Repositories with classes that verify more often in this pass's history come first.
+        learned = recipes.family_yield(sorted(job.screened.families), self.class_yields()) * 200
+        job.priority = job.screened.score * 10 + (job.candidate.web_hint or 0) * 2 + min(stars, 50) / 50.0 + learned
         self.emit("repo_queued", repository=job.name, frameworks=list(job.manifests.supported), stars=stars,
                   size_kb=cloned.size_kb, pushed_at=job.candidate.pushed_at, license=job.candidate.license,
                   score=job.screened.score, families=sorted(job.screened.families), direct=list(job.screened.direct),

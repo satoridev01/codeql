@@ -135,13 +135,18 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
             turn.insert(*index, *count);
             *count += 1;
         }
-        // Within a severity, a sink whose effect an oracle can observe comes before one it
-        // cannot: a path that is only probed (`metadata`, `exists`) never returns a canary.
+        // Within a severity, the class that verifies most often in the pass's own history
+        // comes first (`SPECTOR_CLASS_YIELD`, kept by the controller), then a sink whose effect an
+        // oracle can observe before one it cannot: a path that is only probed (`metadata`,
+        // `exists`) never returns a canary.
+        let yields = crate::learned::class_yields(crate::learned::class_yield_text().as_deref());
+        let expected = |candidate: &Candidate| (yields.get(&candidate.class).copied().unwrap_or(0.0) * 1000.0) as u64;
         drivable.sort_by(|a, b| {
             let (left, right) = (&file.candidates[*a], &file.candidates[*b]);
             right
                 .severity
                 .cmp(&left.severity)
+                .then(expected(right).cmp(&expected(left)))
                 .then(observable(right).cmp(&observable(left)))
                 .then(turn[a].cmp(&turn[b]))
                 .then(a.cmp(b))
