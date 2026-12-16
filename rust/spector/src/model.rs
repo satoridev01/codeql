@@ -265,6 +265,18 @@ pub struct Poc {
     pub output_safety: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controls: Vec<Control>,
+    /// A harmless follow-up that shows what the verified sink can do in readable form (the
+    /// output of `id` run through an injected command). It never decides the verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demonstration: Option<Demonstration>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Demonstration {
+    pub what: String,
+    /// The request, as a copyable command.
+    pub command: String,
+    pub output: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
