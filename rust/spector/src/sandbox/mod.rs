@@ -383,6 +383,9 @@ pub fn base_env(port: u16, host: &str) -> Vec<(String, String)> {
         ("ROCKET_ADDRESS", host.to_string()),
         ("ROCKET_PORT", port.to_string()),
         ("RUST_BACKTRACE", "0".to_string()),
+        // `env_logger` prints only errors without it, and a `tracing` filter read from it
+        // drops `info!` and `debug!`: a log sink would run and print nothing.
+        ("RUST_LOG", "debug".to_string()),
         ("LANG", "C.UTF-8".to_string()),
     ]
     .into_iter()

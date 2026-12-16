@@ -975,7 +975,7 @@ impl Sandbox for DockerSandbox {
     }
 
     fn logs(&mut self) -> String {
-        let logs = docker(&["logs", "--tail", "200", &self.app_name()], None, QUICK);
+        let logs = docker(&["logs", "--tail", "1000", &self.app_name()], None, QUICK);
         logs.combined()
     }
 

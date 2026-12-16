@@ -407,7 +407,7 @@ impl Sandbox for LocalSandbox {
     }
 
     fn logs(&mut self) -> String {
-        std::fs::read_to_string(self.log_file()).map(|text| util::tail(&text, 200)).unwrap_or_default()
+        std::fs::read_to_string(self.log_file()).map(|text| util::tail(&text, 1000)).unwrap_or_default()
     }
 
     fn teardown(&mut self) {
