@@ -161,6 +161,12 @@ pub trait Sandbox {
         false
     }
 
+    /// Credentials the program wrote since it started (a token generated at first start, as
+    /// `daemon.token` or `admin.token`): (path, value), most likely first.
+    fn created_credentials(&mut self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
     /// Whether the program serves HTTPS, so its requests and PoCs use `https://`.
     fn tls(&self) -> bool {
         false
@@ -418,9 +424,59 @@ pub fn base_env(port: u16, host: &str) -> Vec<(String, String)> {
     .collect()
 }
 
+/// A shell script that lists, as `path<TAB>content`, the small files under `directories` newer
+/// than `started` and named like a credential.
+pub fn credential_script(directories: &str, started: &str) -> String {
+    format!(
+        "for d in {directories}; do [ -d \"$d\" ] && find \"$d\" -maxdepth 5 -type f -size -2k -newer {started} \\( -iname '*token*' -o -iname '*secret*' -o -iname '*api*key*' -o -iname '*password*' -o -iname '*credential*' -o -iname '*passwd*' \\) 2>/dev/null; done | sort -u | head -8 | while read -r f; do printf '%s\\t%s\\n' \"$f\" \"$(head -c 400 \"$f\" | tr -d '\\r\\n')\"; done"
+    )
+}
+
+/// The credentials in `path<TAB>content` lines: one-line values that look like a token (8 to
+/// 256 characters, no white space), the ones named `token` first.
+pub fn credentials_in(listing: &str) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = listing
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(path, value)| (path.trim().to_string(), value.trim().to_string()))
+        .filter(|(path, value)| {
+            !path.ends_with(".rs")
+                && (8..=256).contains(&value.len())
+                && value.bytes().all(|byte| byte.is_ascii_graphic())
+        })
+        .collect();
+    found.sort_by_key(|(path, _)| !path.rsplit('/').next().unwrap_or_default().to_ascii_lowercase().contains("token"));
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_token_a_program_wrote_since_it_started() {
+        let root = crate::util::temp_dir("rustspector-credentials").unwrap();
+        for directory in ["home/.xita", "app/src", "data"] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        std::fs::write(root.join("home/old.token"), "0123456789abcdef-old").unwrap();
+        let old = std::process::Command::new("touch").args(["-t", "200001010000"]).arg(root.join("home/old.token")).status().unwrap();
+        assert!(old.success());
+        let started = root.join("started");
+        std::fs::write(&started, "").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(root.join("home/.xita/daemon.token"), "9f86d081884c7d659a2feaa0c55ad015\n").unwrap();
+        std::fs::write(root.join("app/src/token.rs"), "pub fn token() {}").unwrap();
+        std::fs::write(root.join("data/secret.pem"), "-----BEGIN KEY-----\nabc def\n-----END KEY-----\n").unwrap();
+        let directories = ["home", "app", "data", "missing"].map(|name| root.join(name).display().to_string()).join(" ");
+        let script = credential_script(&directories, &started.display().to_string());
+        let output = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+        let found = credentials_in(&String::from_utf8_lossy(&output.stdout));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].0.ends_with("home/.xita/daemon.token"));
+        assert_eq!(found[0].1, "9f86d081884c7d659a2feaa0c55ad015");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn tells_loopback_listeners_apart() {

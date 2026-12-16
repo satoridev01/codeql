@@ -601,6 +601,17 @@ fn run_group(
                 session.privileges = Some(crate::signin::Privilege::High);
                 signed = true;
             }
+            if !signed {
+                // A token the program generated at its first start and wrote for its own
+                // clients (`daemon.token`, `admin.token`): what an operator of the host reads.
+                if let Some((path, token)) = session.sandbox.created_credentials().into_iter().next() {
+                    progress.debug(format!("answered 401/403: presenting the token the program wrote to {path} and trying again"));
+                    session.auth = crate::signin::headers_for_token(&token);
+                    session.privileges = Some(crate::signin::Privilege::High);
+                    session.written_token = true;
+                    signed = true;
+                }
+            }
             if signed {
                 let (retried, retried_hit) = exploit::verify(&mut session);
                 exploitation = retried;

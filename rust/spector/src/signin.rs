@@ -78,7 +78,12 @@ pub fn token_settings(variables: &[String], program_names: &[&str]) -> Vec<(Stri
 
 /// The headers that present the seed token, the ways programs commonly read one.
 pub fn token_headers() -> Vec<(String, String)> {
-    vec![("Authorization".to_string(), format!("Bearer {SEED_TOKEN}")), ("X-API-Key".to_string(), SEED_TOKEN.to_string())]
+    headers_for_token(SEED_TOKEN)
+}
+
+/// The headers that present `token` the ways programs commonly read one.
+pub fn headers_for_token(token: &str) -> Vec<(String, String)> {
+    vec![("Authorization".to_string(), format!("Bearer {token}")), ("X-API-Key".to_string(), token.to_string())]
 }
 
 /// Credentials of another service the program connects to, never an account of its own.

@@ -69,6 +69,8 @@ pub(super) const LABEL: &str = "ci.satori.rustspector";
 const APP_PORT: u16 = 8080;
 /// Where the program's exit status is written when it ends.
 const EXIT_FILE: &str = "/spector-sink/exit";
+/// Touched right before the program starts: what it writes is newer.
+const STARTED_FILE: &str = "/spector-sink/started";
 const MARKER_ALIAS: &str = "spector-marker";
 const PUBLIC_ALIAS: &str = "public.callback.spector.test";
 
@@ -811,7 +813,7 @@ impl Sandbox for DockerSandbox {
         args.push(format!(
             // The container outlives the program and records how it ended, so what the
             // program left (the sink record, its output) can be read after it died.
-            "cp -a /src/. /app/ && cd {} || exit 1; /spector-bin/{variant}{arguments}; echo $? > {EXIT_FILE}; exec sleep infinity",
+            "cp -a /src/. /app/ && cd {} || exit 1; touch {STARTED_FILE}; /spector-bin/{variant}{arguments}; echo $? > {EXIT_FILE}; exec sleep infinity",
             util::shell_quote(&self.start_dir("/app"))
         ));
         // The previous program's container can outlive its removal when the daemon is slow to
@@ -1007,6 +1009,14 @@ impl Sandbox for DockerSandbox {
 
     fn tls(&self) -> bool {
         self.tls
+    }
+
+    fn created_credentials(&mut self) -> Vec<(String, String)> {
+        // Small files the program wrote since it started, named like a credential, in the
+        // places a program keeps its state.
+        let script = crate::sandbox::credential_script("/app /data \"$HOME\" /root /home /tmp /var/lib", STARTED_FILE);
+        let found = self.exec(&["sh", "-c", &script], None, QUICK);
+        crate::sandbox::credentials_in(&found.out())
     }
 
     fn exit_status(&mut self) -> Option<i32> {
