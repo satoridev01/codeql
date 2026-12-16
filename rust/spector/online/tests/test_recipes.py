@@ -27,25 +27,26 @@ class LearnedBookTest(unittest.TestCase):
         new = proposal("xss-json-in-script", "Serialize the value with serde_json and replace `<` by its unicode "
                        "escape before writing it inside a script element, so the string cannot close the script.",
                        when="A handler writes a request value into an inline script block of a page.")
-        learned, why = recipes.learn(self.book, new, {"repository": "o/r", "fingerprint": "rss1-1"}, BUILTIN)
-        self.assertTrue(learned, why)
+        kept, why = recipes.learn(self.book, new, {"repository": "o/r", "fingerprint": "rss1-1"}, BUILTIN)
+        self.assertEqual(kept, "recipe", why)
         book = json.loads(self.book.read_text())
         self.assertEqual([recipe["id"] for recipe in book["recipes"]], ["xss-json-in-script"])
         self.assertEqual(book["recipes"][0]["learned"]["repository"], "o/r")
         again, why = recipes.learn(self.book, new, {"repository": "o/s"}, BUILTIN)
-        self.assertFalse(again)
+        self.assertIsNone(again)
         self.assertIn("exists", why)
 
     def test_what_a_known_recipe_says_is_not_learned_again(self):
         same = proposal("xss-escape-html-in-pages", "Escape the five HTML-significant characters of each dynamic "
                         "value before it is interpolated into the HTML page.")
-        learned, why = recipes.learn(self.book, same, {}, BUILTIN)
-        self.assertFalse(learned)
+        kept, why = recipes.learn(self.book, same, {}, BUILTIN)
+        # Its example uses the standard library only, as the recipe's own does: nothing to keep.
+        self.assertIsNone(kept)
         self.assertIn("xss-escape-html", why)
 
     def test_an_incomplete_proposal_is_refused(self):
         broken = dict(proposal("xss-x", "Escape."), example="")
-        self.assertEqual(recipes.learn(self.book, broken, {}, BUILTIN), (False, "the proposal has no `example`"))
+        self.assertEqual(recipes.learn(self.book, broken, {}, BUILTIN), (None, "the proposal has no `example`"))
 
     def test_a_class_holds_a_few_learned_recipes(self):
         distinct = [
@@ -62,7 +63,7 @@ class LearnedBookTest(unittest.TestCase):
         ]
         results = [recipes.learn(self.book, proposal("xss-%d" % index, change, when=when), {}, BUILTIN)[0]
                    for index, (change, when) in enumerate(distinct)]
-        self.assertEqual(results, [True] * recipes.MAX_PER_CLASS + [False] * (len(distinct) - recipes.MAX_PER_CLASS))
+        self.assertEqual(results, ["recipe"] * recipes.MAX_PER_CLASS + [None] * (len(distinct) - recipes.MAX_PER_CLASS))
 
     def test_a_learned_recipe_that_never_proves_a_fix_is_retired(self):
         recipes.learn(self.book, proposal("xss-json-in-script", "Serialize into the script with serde_json and "
@@ -75,7 +76,7 @@ class LearnedBookTest(unittest.TestCase):
         self.assertEqual(book["recipes"], [])
         self.assertEqual(book["retired"][0]["shown"], recipes.RETIRE_AFTER_SHOWN)
         # A retired recipe is not learned again.
-        self.assertFalse(recipes.learn(self.book, proposal("xss-json-in-script", "anything else entirely"), {}, BUILTIN)[0])
+        self.assertIsNone(recipes.learn(self.book, proposal("xss-json-in-script", "anything else entirely"), {}, BUILTIN)[0])
 
     def test_a_recipe_that_proves_fixes_stays(self):
         recipes.learn(self.book, proposal("xss-json-in-script", "Serialize into the script with serde_json and "
@@ -90,23 +91,36 @@ class LearnedBookTest(unittest.TestCase):
 
         def judge(candidate, known):
             asked.append((candidate["id"], [recipe["id"] for recipe in known]))
-            return candidate["id"] == "xss-svg-attachment", "a different mechanism"
+            new = candidate["id"] == "xss-svg-attachment"
+            return new, "a different mechanism" if new else "the same escaping", None if new else "xss-escape-html"
 
         paraphrase = proposal("xss-escape-before-reflecting", "Replace angle brackets and quotes by entities in the "
                               "reflected parameter.", when="A handler reflects a query parameter into markup.")
-        self.assertEqual(recipes.learn(self.book, paraphrase, {}, BUILTIN, judge=judge),
-                         (False, "not a new strategy: a different mechanism"))
+        paraphrase["example"] = "use askama::filters::escape;\nfn page(q: &str) -> String { format!(\"<p>{}</p>\", askama::filters::escape(q)) }"
+        # Not a new strategy, but a proven example of the recipe it follows, for a crate it had none for.
+        kept, why = recipes.learn(self.book, paraphrase, {"repository": "o/r"}, BUILTIN, judge=judge)
+        self.assertEqual(kept, "example", why)
+        examples = json.loads(self.book.read_text())["examples"]["xss-escape-html"]
+        self.assertEqual((examples[0]["crates"], examples[0]["learned"]["repository"]), (["askama"], "o/r"))
+        # The same crates again add nothing.
+        again = dict(paraphrase, id="xss-escape-again")
+        self.assertIsNone(recipes.learn(self.book, again, {}, BUILTIN, judge=judge)[0])
         svg = proposal("xss-svg-attachment", "Serve uploaded SVG images as attachments under a restrictive content "
                        "security policy.", when="Uploaded images are displayed inline from the site's origin.")
-        self.assertTrue(recipes.learn(self.book, svg, {}, BUILTIN, judge=judge)[0])
+        self.assertEqual(recipes.learn(self.book, svg, {}, BUILTIN, judge=judge)[0], "recipe")
         self.assertEqual(asked[0], ("xss-escape-before-reflecting", ["xss-escape-html"]))
         # A model that cannot be asked learns nothing.
         other = proposal("xss-attribute", "Quote attribute values and use an attribute encoder.",
                          when="Tag attributes are built from client identifiers.")
-        learned, why = recipes.learn(self.book, other, {}, BUILTIN, judge=lambda candidate, known: (None, "usage limit"))
-        self.assertFalse(learned)
+        kept, why = recipes.learn(self.book, other, {}, BUILTIN, judge=lambda candidate, known: (None, "usage limit", None))
+        self.assertIsNone(kept)
         self.assertIn("could not be decided", why)
-        self.assertIn("untrusted_proposal", recipes.novelty_prompt(svg, BUILTIN))
+
+    def test_the_crates_an_example_uses(self):
+        code = "use rusqlite::{params, Connection};\nlet rows = conn.query_row(\"SELECT ?1\", params![name], |r| r.get(0))?;\n" \
+               "let body = std::fs::read(path)?; let c = reqwest::Client::builder().build()?; io::stdout();"
+        self.assertEqual(recipes.crates_of(code), ["reqwest", "rusqlite"])
+        self.assertIn("untrusted_proposal", recipes.novelty_prompt(BUILTIN[0], BUILTIN))
 
     def test_the_built_in_book_is_found_beside_the_package(self):
         ids = [recipe["id"] for recipe in recipes.builtin_recipes()]

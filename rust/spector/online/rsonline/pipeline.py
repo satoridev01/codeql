@@ -284,26 +284,27 @@ class Pipeline:
             return
         if not isinstance(proposal, dict):
             return
-        def judge(candidate: Mapping[str, Any], known: Sequence[Mapping[str, Any]]) -> Tuple[Optional[bool], str]:
+        def judge(candidate: Mapping[str, Any], known: Sequence[Mapping[str, Any]]) -> Tuple[Optional[bool], str, Optional[str]]:
             try:
                 reply = self.claude.ask_structured(recipes.novelty_prompt(candidate, known), recipes.NOVELTY_SCHEMA,
                                                    model=self.options.review_model, timeout_s=300.0)
             except Exception as error:  # noqa: BLE001 - an unavailable model learns nothing
-                return None, str(error)[:200]
+                return None, str(error)[:200], None
             value = reply.value if isinstance(reply.value, dict) else {}
             if not isinstance(value.get("new"), bool):
-                return None, "the model gave no decision"
-            same = value.get("same_as")
-            return value["new"], "%s%s" % (str(value.get("reason") or "")[:300], " (as `%s`)" % same if same else "")
+                return None, "the model gave no decision", None
+            same = value.get("same_as") if isinstance(value.get("same_as"), str) else None
+            return value["new"], str(value.get("reason") or "")[:300], same
 
         try:
-            learned, why = recipes.learn(self.recipe_book(), proposal,
-                                         {"repository": job.name, "fingerprint": fingerprint, "run": self.store.run_id},
-                                         judge=judge)
+            kept, why = recipes.learn(self.recipe_book(), proposal,
+                                      {"repository": job.name, "fingerprint": fingerprint, "run": self.store.run_id},
+                                      judge=judge)
         except OSError as error:
             self.log("warning", "the learned recipe book could not be updated: %s" % error)
             return
-        self.emit("recipe_learned" if learned else "recipe_not_learned", repository=job.name, fingerprint=fingerprint,
+        kind = {"recipe": "recipe_learned", "example": "recipe_example_learned"}.get(str(kept), "recipe_not_learned")
+        self.emit(kind, repository=job.name, fingerprint=fingerprint,
                   recipe=proposal.get("id"), **{"class": proposal.get("class")}, reason=why)
 
     def scanner_env(self, job: Job, extra: Optional[Mapping[str, str]] = None) -> Dict[str, str]:

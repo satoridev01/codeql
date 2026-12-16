@@ -206,7 +206,7 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
                                                          "reason", "oracle", "recipes", "auth") if event.get(name) is not None})
         elif kind == "repo_finished":
             outcomes[str(event.get("outcome"))] += 1
-        elif kind in ("recipe_learned", "recipe_not_learned", "recipe_retired"):
+        elif kind in ("recipe_learned", "recipe_example_learned", "recipe_not_learned", "recipe_retired"):
             learning.append([kind.replace("recipe_", "").replace("_", " "), str(event.get("class")), str(event.get("recipe")),
                              str(event.get("repository")), str(event.get("reason") or "")])
         elif kind == "log" and event.get("level") in ("warning", "error"):

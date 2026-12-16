@@ -51,8 +51,29 @@ fn fix_recipes(class: &str) -> Vec<FixRecipe> {
     let builtin: Vec<FixRecipe> = serde_json::from_str::<RecipeBook>(FIX_RECIPES)
         .map(|book| book.recipes.into_iter().filter(|recipe| recipe.class == class).collect())
         .unwrap_or_default();
-    let learned = std::env::var_os("SPECTOR_FIX_RECIPE_BOOK").and_then(|path| std::fs::read_to_string(path).ok());
-    with_learned(builtin, learned.as_deref(), class)
+    with_learned(builtin, learned_book().as_deref(), class)
+}
+
+/// The learned book's text, when the controller keeps one (`SPECTOR_FIX_RECIPE_BOOK`).
+fn learned_book() -> Option<String> {
+    std::env::var_os("SPECTOR_FIX_RECIPE_BOOK").and_then(|path| std::fs::read_to_string(path).ok())
+}
+
+/// The proven example of `recipe` that fits `file` best: a fix made with that recipe on another
+/// program, proven and accepted, whose crates `file` uses too (the most of them first); one that
+/// uses only the standard library when none does. (crates, example).
+fn proven_example(book: &serde_json::Value, recipe: &str, file: &str) -> Option<(Vec<String>, String)> {
+    let uses = |name: &str| file.contains(&format!("{name}::")) || file.contains(&format!("use {name}"));
+    book.get("examples")?
+        .get(recipe)?
+        .as_array()?
+        .iter()
+        .filter_map(|example| {
+            let crates: Vec<String> = example.get("crates")?.as_array()?.iter().filter_map(|name| name.as_str().map(str::to_string)).collect();
+            let code = example.get("example")?.as_str()?.to_string();
+            crates.iter().all(|name| uses(name)).then_some((crates, code))
+        })
+        .max_by_key(|(crates, _)| crates.len())
 }
 
 /// `builtin` and, after them, the recipes of `class` in a learned book: each one read on its
@@ -412,17 +433,26 @@ fn prompt(
         text.push_str(&format!("\nGuidance for this class: {}\n", info.remediation));
     }
     let recipes = fix_recipes(&candidate.class);
+    let book = learned_book().and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
     if !recipes.is_empty() {
         text.push_str("\nFix recipes for this class: strategies that fixed this kind of flow before. Use the one that fits this code, adapted to it; the examples are shapes, not code to paste.\n");
         for recipe in &recipes {
+            let indent = |code: &str| code.lines().map(|line| format!("    {line}")).collect::<Vec<_>>().join("\n");
             text.push_str(&format!(
                 "- {}: when {}; not when {}.\n  {}\n  Example:\n{}\n",
                 recipe.id,
                 recipe.when,
                 recipe.not_when,
                 recipe.change,
-                recipe.example.lines().map(|line| format!("    {line}")).collect::<Vec<_>>().join("\n")
+                indent(&recipe.example)
             ));
+            if let Some((crates, code)) = book.as_ref().and_then(|book| proven_example(book, &recipe.id, target.pristine)) {
+                let with = if crates.is_empty() { "the standard library".to_string() } else { crates.join(", ") };
+                text.push_str(&format!(
+                    "  Proven on another program with {with}, which this file uses too (it compiled, stopped the exploit and kept the route working):\n{}\n",
+                    indent(&code)
+                ));
+            }
         }
     }
     if !rejected.is_empty() {
@@ -733,6 +763,19 @@ mod tests {
         expected.push("xss-attribute-encoder".to_string());
         assert_eq!(ids, expected);
         assert_eq!(with_learned(builtin.clone(), Some("not json"), "xss").len(), builtin.len());
+    }
+
+    #[test]
+    fn the_proven_example_that_fits_the_file_is_shown() {
+        let book: serde_json::Value = serde_json::from_str(r#"{"examples": {"sql-bind-parameter": [
+            {"crates": ["rusqlite"], "example": "conn.query_row(\"SELECT 1 WHERE a = ?1\", rusqlite::params![a], |r| r.get(0))"},
+            {"crates": ["sqlx"], "example": "sqlx::query(\"SELECT 1 WHERE a = $1\").bind(a)"},
+            {"crates": [], "example": "plain"}
+        ]}}"#).unwrap();
+        let file = "use sqlx::PgPool;\nasync fn search(pool: &PgPool, q: &str) {}";
+        assert_eq!(proven_example(&book, "sql-bind-parameter", file).unwrap().0, vec!["sqlx".to_string()]);
+        assert_eq!(proven_example(&book, "sql-bind-parameter", "fn main() {}").unwrap().1, "plain");
+        assert!(proven_example(&book, "sql-identifier-allow-list", file).is_none());
     }
 
     fn fix_recipes_of(class: &str) -> Vec<FixRecipe> {
