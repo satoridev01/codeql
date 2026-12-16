@@ -363,6 +363,7 @@ fn run_group(
     let mut serving = false;
     let mut moved = false;
     let mut granted: Vec<String> = Vec::new();
+    let mut configured = false;
     let mut hints = 0;
     // Satori's callback service names the marker when the account's token is at hand.
     let mut callbacks = std::env::var("SATORI_TOKEN").is_ok_and(|token| !token.trim().is_empty());
@@ -415,6 +416,18 @@ fn run_group(
                     sandbox.set_workdir(directory);
                     started = sandbox.start("original");
                     continue;
+                }
+            }
+            if !configured {
+                // A configuration file the repository ships as an example.
+                if let Some((path, content)) = config_from_example(message, root, launch) {
+                    if sandbox.update_source(&path, &content).is_ok() {
+                        configured = true;
+                        progress.debug(format!("start remedy: `{path}` from the repository's example"));
+                        notes.push(format!("`{}` was started with `{path}` copied from the repository's example of it", launch.bin));
+                        started = sandbox.start("original");
+                        continue;
+                    }
                 }
             }
             if granted.len() < MAX_WRITABLE {
@@ -806,6 +819,58 @@ fn writable_directories(output: &str) -> Vec<String> {
     found
 }
 
+const CONFIG_EXTENSIONS: &[&str] = &["toml", "yaml", "yml", "json", "ini", "conf", "cfg", "ron", "json5"];
+
+/// A configuration file the program could not read and the repository ships an example of:
+/// the path to create (relative to the repository root) and the example's content. The
+/// program's message names the file (`could not read config.toml`, in any language).
+fn config_from_example(message: &str, root: &Path, launch: &Launch) -> Option<(String, String)> {
+    let separators = |character: char| character.is_whitespace() || matches!(character, '"' | '\'' | '`' | ':' | ',' | '(' | ')' | '[' | ']' | '=');
+    let wanted: Vec<&str> = message
+        .split(separators)
+        .map(|token| token.trim_start_matches("./").trim_end_matches(['.', ';']))
+        .filter(|token| {
+            !token.is_empty()
+                && token.len() <= 120
+                && !token.starts_with('/')
+                && !token.contains("..")
+                && token.rsplit_once('.').is_some_and(|(_, extension)| CONFIG_EXTENSIONS.contains(&extension))
+                && token.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/'))
+        })
+        .collect();
+    let mut directories = vec![launch.package_dir.clone(), launch.workspace_dir.clone(), String::new()];
+    directories.dedup();
+    let join = |directory: &str, name: &str| if directory.is_empty() { name.to_string() } else { format!("{directory}/{name}") };
+    for token in wanted {
+        let (stem, extension) = token.rsplit_once('.')?;
+        let examples = [
+            format!("{stem}.example.{extension}"),
+            format!("{token}.example"),
+            format!("{stem}.sample.{extension}"),
+            format!("{token}.sample"),
+            format!("{token}.dist"),
+            format!("{token}.template"),
+            format!("{stem}.default.{extension}"),
+            format!("{stem}.dist.{extension}"),
+        ];
+        for directory in &directories {
+            let target = join(directory, token);
+            if root.join(&target).exists() {
+                continue;
+            }
+            for example in &examples {
+                let source = root.join(join(directory, example));
+                if source.is_file() && source.metadata().is_ok_and(|meta| meta.len() <= 256 * 1024) {
+                    if let Ok(content) = std::fs::read_to_string(&source) {
+                        return Some((target, content));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The directories a program that panicked on a read-only file system or a denied permission
 /// wanted, when its message names none: the absolute paths written as string literals in the
 /// lines before the panic's location (`panicked at src/config.rs:89:36`), where a program
@@ -1033,6 +1098,25 @@ mod tests {
         assert_eq!(util::base64_encode(b"M"), "TQ==");
         assert_eq!(shaped_value("FEATURE must be true or false").as_deref(), Some("true"));
         assert!(shaped_value("something else").is_none());
+    }
+
+    #[test]
+    fn a_missing_configuration_comes_from_the_repository_example() {
+        let root = util::temp_dir("rustspector-config").unwrap();
+        std::fs::create_dir_all(root.join("server")).unwrap();
+        std::fs::write(root.join("server/config.example.toml"), "port = 8080\n").unwrap();
+        let launch = Launch {
+            package: "app".into(),
+            bin: "app".into(),
+            package_dir: "server".into(),
+            workspace_dir: String::new(),
+            dependency_digest: String::new(),
+            has_lockfile: false,
+        };
+        let message = "Error: tidak bisa membaca config.toml\n\nCaused by:\n    No such file or directory (os error 2)";
+        assert_eq!(config_from_example(message, &root, &launch), Some(("server/config.toml".to_string(), "port = 8080\n".to_string())));
+        assert_eq!(config_from_example("could not read settings.yaml", &root, &launch), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
