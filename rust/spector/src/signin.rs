@@ -230,13 +230,18 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<Vec<(String, St
     };
     // The account the program seeded from the settings the verifier set comes first.
     if plan.seeded {
-        let seed = Account { username: SEED_USERNAME.to_string(), email: SEED_EMAIL.to_string(), password: SEED_PASSWORD.to_string() };
-        for use_email in [false, true] {
-            let response = sandbox.send(&request(&plan.login, &seed, use_email));
-            if response.status / 100 == 2 {
-                let session = session_of(&response);
-                if !session.is_empty() {
-                    return Ok(session);
+        // The seeded identity, then the fixed ones a program that reads only a password
+        // setting gives its first account (`admin`, `admin@example.com`).
+        let identities = [(SEED_USERNAME, SEED_EMAIL), ("admin", "admin@example.com"), ("administrator", "administrator@example.com"), ("root", "root@example.com")];
+        for (username, email) in identities {
+            let seed = Account { username: username.to_string(), email: email.to_string(), password: SEED_PASSWORD.to_string() };
+            for use_email in [false, true] {
+                let response = sandbox.send(&request(&plan.login, &seed, use_email));
+                if response.status / 100 == 2 {
+                    let session = session_of(&response);
+                    if !session.is_empty() {
+                        return Ok(session);
+                    }
                 }
             }
         }
