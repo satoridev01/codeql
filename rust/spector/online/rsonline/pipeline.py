@@ -239,6 +239,7 @@ class Pipeline:
         self.secrets: List[str] = list(client.secrets) if client is not None else []
         #: Repositories the operator named (`--repo`, `--repos`), case-folded.
         self.named: set = set()
+        self._callback_token: Optional[str] = None
 
     # -- helpers ----------------------------------------------------------------------
     def emit(self, kind: str, **fields: Any) -> None:
@@ -251,6 +252,21 @@ class Pipeline:
         slug = state.repo_dirname(candidate.full_name)
         digest = hashlib.sha256(("%s %s" % (self.store.run_id, candidate.full_name)).encode("utf-8")).hexdigest()[:12]
         return Job(candidate=candidate, slug=slug, label=self.label_prefix + digest)
+
+    def callback_token(self) -> str:
+        """The Satori account token for registering callbacks, read once from the CLI's
+        profile when the pass publishes to Satori; `""` otherwise. Never logged: it joins the
+        secrets every log line is redacted of."""
+        if self._callback_token is None:
+            self._callback_token = ""
+            if self.options.satori_sync and self.satori_client is not None:
+                try:
+                    self._callback_token = self.satori_client.token() or ""
+                except Exception:  # noqa: BLE001 - no callback service, the marker keeps its private name
+                    self._callback_token = ""
+                if self._callback_token:
+                    self.secrets.append(self._callback_token)
+        return self._callback_token
 
     def scanner_env(self, job: Job, extra: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
         env = util.child_env({
@@ -266,6 +282,11 @@ class Pipeline:
             env["SPECTOR_CPU_SHARES"] = str(self.options.cpu_shares)
         if self.options.slow_link:
             env["SPECTOR_SLOW_LINK"] = "1"
+        # Satori's callback service names the SSRF marker (`src/callback.rs`): the adapter
+        # registers callbacks as the account the findings are published with.
+        token = self.callback_token()
+        if token:
+            env["SATORI_TOKEN"] = token
         # The fix stage of the adapter runs the model CLI itself, under the operator's login.
         for name in ("CLAUDE_CODE_OAUTH_TOKEN", "LLM_API_KEY", "LLM_BASE_URL", "RUSTSPECTOR_CODEQL"):
             if os.environ.get(name):

@@ -90,6 +90,8 @@ pub struct DockerSandbox {
     browser_started: bool,
     /// The files container runs (`files_exec`).
     files_started: bool,
+    /// A registered Satori callback host the marker also answers under.
+    callback_host: Option<String>,
     notes: Vec<String>,
 }
 
@@ -204,6 +206,7 @@ impl DockerSandbox {
             writable: Vec::new(),
             browser_started: false,
             files_started: false,
+            callback_host: None,
             notes: Vec::new(),
         })
     }
@@ -901,7 +904,26 @@ impl Sandbox for DockerSandbox {
         if public {
             self.has_public_network.then(|| format!("http://{PUBLIC_ALIAS}"))
         } else {
-            Some(format!("http://{MARKER_ALIAS}"))
+            Some(format!("http://{}", self.callback_host.as_deref().unwrap_or(MARKER_ALIAS)))
+        }
+    }
+
+    fn set_callback_host(&mut self, host: &str) -> bool {
+        if crate::callback::token_of(host).is_none() || self.ensure_networks().is_err() {
+            return false;
+        }
+        // An alias is given when a container joins a network: the marker joins again with both.
+        let (network, marker) = (self.name("net"), self.name("marker"));
+        let _ = docker(&["network", "disconnect", "-f", &network, &marker], None, QUICK);
+        let joined = docker(&["network", "connect", "--alias", MARKER_ALIAS, "--alias", host, &network, &marker], None, QUICK);
+        if joined.ok() {
+            self.callback_host = Some(host.to_string());
+            true
+        } else {
+            // Back under its own name only.
+            let _ = docker(&["network", "connect", "--alias", MARKER_ALIAS, &network, &marker], None, QUICK);
+            self.callback_host = None;
+            false
         }
     }
 

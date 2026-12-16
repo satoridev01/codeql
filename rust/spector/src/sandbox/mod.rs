@@ -155,6 +155,12 @@ pub trait Sandbox {
     /// start on, instead of its package's.
     fn set_workdir(&mut self, directory: String);
 
+    /// Makes the marker also answer under `host` (a registered Satori callback host) on the
+    /// sandbox network, and name it as its base from then on. Returns whether it does.
+    fn set_callback_host(&mut self, _host: &str) -> bool {
+        false
+    }
+
     /// How the program ended, when it did and the runtime recorded it: its exit status, or
     /// 128 plus the signal that ended it.
     fn exit_status(&mut self) -> Option<i32> {

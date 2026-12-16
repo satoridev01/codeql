@@ -13,6 +13,7 @@ use crate::classes;
 use crate::exploit::{self, Session};
 use crate::fix::{self, FixOptions, FixTarget};
 use crate::instrument::{self, SinkSite};
+use crate::callback;
 use crate::model::{Candidate, CandidateFile, Exploitation, Finding, Fix, Report, Tool};
 use crate::progress::Progress;
 use crate::project::{self, Launch, Workspace};
@@ -362,6 +363,9 @@ fn run_group(
     let mut serving = false;
     let mut moved = false;
     let mut granted: Vec<String> = Vec::new();
+    // Satori's callback service names the marker when the account's token is at hand.
+    let mut callbacks = std::env::var("SATORI_TOKEN").is_ok_and(|token| !token.trim().is_empty());
+    let mut lease: Option<callback::Lease> = None;
     let switches = crate::switches::find(root, &launch.workspace_dir);
     let mut stopped_after_first = false;
     for index in &active {
@@ -442,6 +446,22 @@ fn run_group(
             continue;
         }
         progress.event("app_ready", Some(&candidate.fingerprint), None, None);
+        if exploit::family_of(candidate) == Ok(crate::classes::Family::Ssrf) && callbacks && !lease.as_ref().is_some_and(callback::Lease::fresh) {
+            // The marker answers under a registered Satori callback host for this attack, so
+            // the request the program makes can be mirrored to Satori once it is proven.
+            match callback::register() {
+                Ok(new) => {
+                    if sandbox.set_callback_host(&new.host) {
+                        progress.debug(format!("the marker answers as {}", new.host));
+                        lease = Some(new);
+                    }
+                }
+                Err(error) => {
+                    progress.debug(format!("no Satori callback: {error}"));
+                    callbacks = false;
+                }
+            }
+        }
 
         let mut session = Session::new(sandbox.as_mut(), candidate, progress, "original");
         let (mut exploitation, mut hit) = exploit::verify(&mut session);

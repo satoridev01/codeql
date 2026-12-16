@@ -269,6 +269,9 @@ pub struct Poc {
     /// output of `id` run through an injected command). It never decides the verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub demonstration: Option<Demonstration>,
+    /// The marker's hit mirrored to Satori's public callback service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback: Option<crate::callback::Relay>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
