@@ -609,6 +609,26 @@ mod tests {
     }
 
     #[test]
+    fn a_login_through_the_projects_own_json_extractor() {
+        let source = r#"
+            use axum::{routing::post, Router};
+            pub struct ApiJson<T>(pub T);
+            #[derive(serde::Deserialize)] struct LoginBody { username: String, password: String }
+            #[derive(serde::Deserialize)] struct Signup { email: String, password: String }
+            async fn login(headers: axum::http::HeaderMap, ApiJson(body): ApiJson<LoginBody>) -> String { String::new() }
+            async fn signup(axum_valid::Valid(axum::Json(body)): axum_valid::Valid<axum::Json<Signup>>) -> String { String::new() }
+            pub fn app() -> Router { Router::new().route("/auth/login", post(login)).route("/auth/signup", post(signup)) }
+        "#;
+        let project = Project::from_sources(vec![("src/main.rs".to_string(), source.to_string())]);
+        let plan = plan(&project).expect("a sign-in plan");
+        let names: Vec<&str> = plan.login.fields.iter().map(|field| field.name.as_str()).collect();
+        assert_eq!(names, vec!["username", "password"]);
+        assert!(plan.login.json);
+        let register = plan.register.expect("the registration behind a validating wrapper");
+        assert_eq!(register.fields.iter().map(|field| field.name.as_str()).collect::<Vec<_>>(), vec!["email", "password"]);
+    }
+
+    #[test]
     fn a_login_that_parses_its_body_itself() {
         let source = r#"
             use axum::{body::Bytes, routing::post, Router};

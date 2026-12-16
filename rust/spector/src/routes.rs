@@ -1165,11 +1165,30 @@ fn classify(ty: &Type) -> (Extractor, Option<&Type>) {
         _ => None,
     };
     let name = segment.ident.to_string();
+    // A validating wrapper around an extractor (`Valid<Json<T>>`, `WithRejection<Json<T>, E>`)
+    // reads what the extractor reads.
+    if matches!(name.as_str(), "Valid" | "Validated" | "WithRejection" | "Garde" | "Strict") {
+        if let Some(wrapped) = inner {
+            let (extractor, wrapped_inner) = classify(wrapped);
+            if !matches!(extractor, Extractor::Other(_)) {
+                return (extractor, wrapped_inner);
+            }
+        }
+    }
+    // A project's own extractor named after the one it wraps (`ApiJson<T>`, `AppJson<T>`,
+    // `ValidatedForm<T>`, `QsQuery<T>`), which it does for its own rejection answer.
+    let wraps = |kind: &str| {
+        inner.is_some() && name != kind && (name.ends_with(kind) || (kind == "Json" && name.starts_with(kind))) && name.len() <= kind.len() + 12
+    };
     let extractor = match name.as_str() {
         "Query" => Extractor::Query,
         "Path" => Extractor::Path,
         "Json" => Extractor::Json,
         "Form" => Extractor::Form,
+        _ if wraps("Json") => Extractor::Json,
+        _ if wraps("Form") && !name.contains("Multipart") => Extractor::Form,
+        _ if wraps("Query") => Extractor::Query,
+        _ if name.ends_with("Path") && inner.is_some() && name != "Path" => Extractor::Path,
         "String" | "Bytes" | "Body" | "str" | "Payload" => Extractor::Body,
         "Vec" if inner.is_some_and(|item| render(item) == "u8") => Extractor::Body,
         "HeaderMap" | "TypedHeader" | "HeaderValue" => Extractor::Header,

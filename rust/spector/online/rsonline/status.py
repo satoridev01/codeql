@@ -218,7 +218,8 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
         family = str(entry.get("class"))
         finding_table[family][str(entry.get("outcome"))] += 1
         if entry.get("outcome") == "skipped":
-            reasons[(family, str(entry.get("reason")))] += 1
+            # A reason that names another finding (`… as rss1-…, which stands for both`) is one reason.
+            reasons[(family, re.sub(r"rss1-[0-9a-f]+", "another finding", str(entry.get("reason"))))] += 1
         elif entry.get("outcome") == "not-reproduced":
             reasons[(family, "not reproduced (behind authentication)" if entry.get("auth") else "not reproduced")] += 1
         if entry.get("outcome") == "verified":
