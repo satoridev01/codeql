@@ -92,6 +92,8 @@ pub struct DockerSandbox {
     files_started: bool,
     /// How many times the application container moved to a new name (`app_name`).
     app_generation: usize,
+    /// Application containers whose removal did not finish when it was asked for.
+    stale_apps: Vec<String>,
     /// A registered Satori callback host the marker also answers under.
     callback_host: Option<String>,
     notes: Vec<String>,
@@ -132,7 +134,7 @@ fn container_status(name: &str) -> Option<String> {
 /// Whether a container in that state was started: its program ran, whatever it did since.
 /// One that was only created never started it.
 fn was_started(status: Option<&str>) -> bool {
-    matches!(status, Some(status) if !status.is_empty() && status != "created")
+    matches!(status, Some(status) if !status.is_empty() && !matches!(status, "created" | "removing" | "dead"))
 }
 
 /// Removes the container `name` and waits until the daemon has let go of its name.
@@ -223,6 +225,7 @@ impl DockerSandbox {
             browser_started: false,
             files_started: false,
             app_generation: 0,
+            stale_apps: Vec::new(),
             callback_host: None,
             notes: Vec::new(),
         })
@@ -573,8 +576,13 @@ impl DockerSandbox {
         docker_owned(&args, None, SLOW).ok()
     }
 
-    fn remove_app(&self) {
-        let _ = docker(&["rm", "-f", "-v", &self.app_name()], None, SLOW);
+    fn remove_app(&mut self) {
+        let name = self.app_name();
+        let removed = docker(&["rm", "-f", "-v", &name], None, SLOW);
+        if !removed.ok() && !removed.combined().contains("No such container") {
+            // The daemon may still be removing it: the teardown asks again.
+            self.stale_apps.push(name);
+        }
     }
 }
 
@@ -714,7 +722,10 @@ impl Sandbox for DockerSandbox {
 
     fn start(&mut self, variant: &str) -> Result<(), StageError> {
         self.ensure_networks()?;
+        // Every start runs under a name of its own: the previous container, still being
+        // removed by a busy daemon, never holds the new one's name (the teardown removes them all).
         self.remove_app();
+        self.app_generation += 1;
         self.port = None;
         let mut args = vec!["run".to_string(), "-d".to_string(), "--name".to_string(), "APP-NAME".to_string()];
         args.extend(self.labels());
@@ -774,7 +785,7 @@ impl Sandbox for DockerSandbox {
             args[3] = name.clone();
             started = run_detached(&args, &name);
             match &started {
-                Err(failure) if name_in_use(failure) && self.app_generation < 8 => {
+                Err(failure) if name_in_use(failure) => {
                     // The old container still holds the name: leave it to the daemon (the
                     // teardown removes every name used) and start under the next one.
                     self.app_generation += 1;
@@ -1019,10 +1030,8 @@ impl Sandbox for DockerSandbox {
 
     fn teardown(&mut self) {
         let mut containers = vec![self.name("marker"), self.name("build"), self.name("browser"), self.name("files")];
-        containers.extend((0..=self.app_generation).map(|generation| match generation {
-            0 => self.name("app"),
-            generation => format!("{}-{generation}", self.name("app")),
-        }));
+        containers.push(self.app_name());
+        containers.extend(self.stale_apps.drain(..));
         containers.extend(Service::ALL.iter().map(|service| self.name(&format!("svc-{}", service.name()))));
         self.services.clear();
         for container in containers {
