@@ -362,6 +362,9 @@ pub struct Fix {
     pub attempts: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rejected: Vec<Rejected>,
+    /// The fix recipes the model was shown (`recipes/fix.json`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipes: Vec<String>,
 }
 
 impl Fix {

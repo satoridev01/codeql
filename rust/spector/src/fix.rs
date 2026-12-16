@@ -23,6 +23,32 @@ use crate::model::{Candidate, Fix, Poc, Rejected};
 use crate::sandbox::StageError;
 use crate::util;
 
+/// Fix recipes: the strategies shown to the model, per class. Data, not code: a recipe
+/// names when it applies and when it does not, and shows the change.
+const FIX_RECIPES: &str = include_str!("../recipes/fix.json");
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct RecipeBook {
+    recipes: Vec<FixRecipe>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct FixRecipe {
+    id: String,
+    class: String,
+    when: String,
+    not_when: String,
+    change: String,
+    example: String,
+}
+
+/// The fix recipes of a class, in the book's order.
+fn fix_recipes(class: &str) -> Vec<FixRecipe> {
+    serde_json::from_str::<RecipeBook>(FIX_RECIPES)
+        .map(|book| book.recipes.into_iter().filter(|recipe| recipe.class == class).collect())
+        .unwrap_or_default()
+}
+
 const FILE_OPEN: &str = "<<<RUSTSPECTOR_FILE";
 const FILE_CLOSE: &str = "RUSTSPECTOR_FILE>>>";
 /// Above this size only the lines around the flow are sent to the model.
@@ -67,7 +93,11 @@ pub fn fix(session: &mut Session, hit: &Attempt, poc: &Poc, target: &FixTarget, 
     let started = Instant::now();
     let candidate = session.candidate;
     session.progress.event("fix_started", Some(&candidate.fingerprint), None, None);
-    let outcome = search(session, hit, poc, target, options, started);
+    let mut outcome = search(session, hit, poc, target, options, started);
+    if outcome.strategy.as_deref() != Some("replay") && outcome.attempts.unwrap_or(0) > 0 {
+        // Which recipes the model was shown: what proven fixes are counted against.
+        outcome.recipes = fix_recipes(&candidate.class).into_iter().map(|recipe| recipe.id).collect();
+    }
     // Whatever happened, the next candidate must find the source as verification built it.
     let _ = session.sandbox.update_source(target.file, target.instrumented);
     session.progress.event("fix_finished", Some(&candidate.fingerprint), Some(&outcome.outcome), Some(started.elapsed()));
@@ -103,6 +133,7 @@ fn search(session: &mut Session, hit: &Attempt, poc: &Poc, target: &FixTarget, o
         proof_controls: controls,
         attempts: Some(attempts),
         rejected,
+        recipes: Vec::new(),
     };
 
     // A fix recorded for exactly this finding and this file replays without a model.
@@ -333,6 +364,20 @@ fn prompt(
     text.push_str(&format!("\nA legitimate use of this route that must keep working: {}.\n", benign.description));
     if let Some(info) = classes::by_class(&candidate.class) {
         text.push_str(&format!("\nGuidance for this class: {}\n", info.remediation));
+    }
+    let recipes = fix_recipes(&candidate.class);
+    if !recipes.is_empty() {
+        text.push_str("\nFix recipes for this class: strategies that fixed this kind of flow before. Use the one that fits this code, adapted to it; the examples are shapes, not code to paste.\n");
+        for recipe in &recipes {
+            text.push_str(&format!(
+                "- {}: when {}; not when {}.\n  {}\n  Example:\n{}\n",
+                recipe.id,
+                recipe.when,
+                recipe.not_when,
+                recipe.change,
+                recipe.example.lines().map(|line| format!("    {line}")).collect::<Vec<_>>().join("\n")
+            ));
+        }
     }
     if !rejected.is_empty() {
         text.push_str("\nEarlier changes were tested and rejected. Do not repeat them; address the reasons.\n<untrusted_rejected_changes>\n");
@@ -589,6 +634,21 @@ mod tests {
 
     const PRISTINE: &str = "fn read(name: String) -> String {\n    std::fs::read_to_string(name).unwrap_or_default()\n}\n";
     const FIXED: &str = "fn read(name: String) -> String {\n    if name.contains(\"..\") {\n        return String::new();\n    }\n    std::fs::read_to_string(name).unwrap_or_default()\n}\n";
+
+    #[test]
+    fn every_class_with_an_oracle_has_fix_recipes() {
+        let book: RecipeBook = serde_json::from_str(FIX_RECIPES).expect("recipes/fix.json parses");
+        for recipe in &book.recipes {
+            assert!(classes::by_class(&recipe.class).is_some(), "{}: unknown class {}", recipe.id, recipe.class);
+            assert!(!recipe.when.is_empty() && !recipe.not_when.is_empty() && !recipe.change.is_empty() && !recipe.example.is_empty(), "{}", recipe.id);
+            assert_eq!(book.recipes.iter().filter(|other| other.id == recipe.id).count(), 1, "{}", recipe.id);
+        }
+        for info in classes::CATALOG {
+            if matches!(info.drive, classes::Drive::Driven(_)) {
+                assert!(!fix_recipes(info.class).is_empty(), "{} has no fix recipe", info.class);
+            }
+        }
+    }
 
     #[test]
     fn extracts_the_file_from_a_reply() {

@@ -557,6 +557,7 @@ class Pipeline:
             self.emit("finding", repository=job.name, fingerprint=item.get("fingerprint"), **{"class": item.get("class")},
                       severity=item.get("severity"), outcome=outcome, reason=reason, entry=item.get("entry"),
                       fix=(fix or {}).get("outcome") if outcome == "verified" else None,
+                      recipes=list((fix or {}).get("recipes") or []) or None if outcome == "verified" else None,
                       oracle=exploitation.get("oracle"), tried=exploitation.get("tried"))
         job.verified = [item for item in driven
                         if isinstance(item.get("exploitation"), dict) and item["exploitation"].get("outcome") == "verified"]

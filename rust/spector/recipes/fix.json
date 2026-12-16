@@ -1,0 +1,93 @@
+{
+  "comment": "Fix recipes: strategies shown to the model that writes a fix, per vulnerability class. Each names when it applies and when it does not, and shows the change in standard-library Rust or the crate the sink already uses, so that it compiles with the project's existing dependencies. A recipe never names a repository, a route or a payload. `proven` counts the fixes proven while the recipe was shown (a report's `fix.recipes`); a recipe is kept, reworded or dropped by what those counts show.",
+  "recipes": [
+    {
+      "id": "path-normal-components",
+      "class": "path-traversal",
+      "when": "the value names a file, or a relative path, inside a directory the route serves, reads or writes",
+      "not_when": "the route exists to accept absolute paths",
+      "change": "Before the path is built, require every component of `Path::new(&value).components()` to be `Component::Normal(_)`: no `..`, no root, no drive prefix. Answer a value that fails the way the route answers a missing file (its usual error status and body), then build the path exactly as before.",
+      "example": "use std::path::{Component, Path};\nif !Path::new(&value).components().all(|part| matches!(part, Component::Normal(_))) {\n    return /* the route's not-found or bad-request answer */;\n}"
+    },
+    {
+      "id": "path-canonical-prefix",
+      "class": "path-traversal",
+      "when": "the value may contain subdirectories and the file must already exist (a read or a delete)",
+      "not_when": "the file is being created (it cannot be canonicalized before it exists)",
+      "change": "Canonicalize both the base directory and the joined path with `std::fs::canonicalize` and require the joined one to `starts_with` the base before using it; this also refuses symbolic links that leave the directory.",
+      "example": "let base = std::fs::canonicalize(BASE_DIR)?;\nlet full = std::fs::canonicalize(base.join(&value))?;\nif !full.starts_with(&base) {\n    return /* the route's error answer */;\n}"
+    },
+    {
+      "id": "command-positional-argument",
+      "class": "command-injection",
+      "when": "the program runs `sh -c` (or `bash -c`) with the value formatted into the command line, and the command line must stay a shell command",
+      "not_when": "the shell is not needed: then run the program directly (command-direct-program)",
+      "change": "Keep the command line constant and pass the value as a positional parameter of the shell: `sh -c 'program --fixed-options -- \"$1\"' sh <value>`. The shell expands `$1` as one word and never parses it. Keep `--` before it when the program reads options, so a value starting with `-` is not an option.",
+      "example": "std::process::Command::new(\"sh\")\n    .arg(\"-c\")\n    .arg(\"ping -c 3 -- \\\"$1\\\"\")\n    .arg(\"sh\")\n    .arg(&value)\n    .output()"
+    },
+    {
+      "id": "command-direct-program",
+      "class": "command-injection",
+      "when": "the shell only runs one program with fixed options and the value",
+      "not_when": "the command line relies on pipes, redirections or expansions that the route's output depends on",
+      "change": "Run the program itself with `Command::new(\"program\")` and pass the value with `.arg(&value)` after the fixed options, never through a shell. When the program reads options from its arguments, reject a value that starts with `-` (or pass `--` first when the program supports it).",
+      "example": "if value.starts_with('-') {\n    return /* the route's error answer */;\n}\nstd::process::Command::new(\"ping\").args([\"-c\", \"3\"]).arg(&value).output()"
+    },
+    {
+      "id": "command-allow-list",
+      "class": "command-injection",
+      "when": "the value selects a program, a subcommand or an option, or must have a known shape (a host name, an identifier, a number)",
+      "not_when": "the value is free text that the program legitimately receives",
+      "change": "Check the value against the shape the route needs before it reaches the command: an allow-list of names, or characters such as `is_ascii_alphanumeric()`, `.`, `-` and `:` for a host name, and no leading `-`. Answer a value that fails with the route's error answer.",
+      "example": "let valid = !value.is_empty() && !value.starts_with('-')\n    && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));\nif !valid {\n    return /* the route's error answer */;\n}"
+    },
+    {
+      "id": "sql-bind-parameter",
+      "class": "sql-injection",
+      "when": "a value is formatted into a SQL statement",
+      "not_when": "the value is an identifier (a column or a table name): use sql-identifier-allow-list",
+      "change": "Keep the statement text constant and bind the value with the driver the code already uses. rusqlite: `?1` placeholders and `rusqlite::params![value]` (or `[&value]`); sqlx: `sqlx::query(\"... = $1\")` for PostgreSQL or `?` for SQLite and MySQL, then `.bind(value)`; tokio-postgres/postgres: `$1` and `&[&value]`; mysql/mysql_async: `?` and `(value,)`; diesel: `diesel::sql_query(\"... = $1\").bind::<diesel::sql_types::Text, _>(value)`. A `LIKE` pattern becomes a bound `format!(\"%{value}%\")`. Keep the selected columns and the order of the rows as they are.",
+      "example": "let mut statement = conn.prepare(\"SELECT id, name FROM users WHERE name LIKE ?1\")?;\nlet rows = statement.query_map([format!(\"%{value}%\")], |row| Ok((row.get(0)?, row.get(1)?)))?;"
+    },
+    {
+      "id": "sql-identifier-allow-list",
+      "class": "sql-injection",
+      "when": "the value chooses a column, a table or a sort direction, which cannot be bound",
+      "not_when": "the value is data: bind it (sql-bind-parameter)",
+      "change": "Map the value to one of a fixed set of identifiers with a `match` and refuse anything else; format only the mapped identifier into the statement.",
+      "example": "let column = match value.as_str() {\n    \"name\" => \"name\",\n    \"created\" => \"created_at\",\n    _ => return /* the route's error answer */,\n};"
+    },
+    {
+      "id": "ssrf-resolve-and-pin",
+      "class": "ssrf",
+      "when": "the value is a URL the server fetches",
+      "not_when": "the route only ever fetches from a fixed set of hosts: allow-list them instead",
+      "change": "Parse the URL (`reqwest::Url::parse`), accept only `http` and `https`, resolve the host (`tokio::net::lookup_host((host, port)).await`, or `std::net::ToSocketAddrs` in synchronous code) and refuse it when any address is loopback, private, link-local, unspecified, broadcast, documentation, carrier-grade NAT (100.64.0.0/10), unique-local or link-local IPv6, or an IPv4-mapped IPv6 form of those. Then connect to the address that was checked (`reqwest::Client::builder().resolve(host, addr)`) with redirects off (`reqwest::redirect::Policy::none()`), so neither a second lookup nor a redirect reaches another address. Public destinations must keep working exactly as before. Do not decide by looking at the host name's text: names resolve to internal addresses.",
+      "example": "use std::net::IpAddr;\nfn public(ip: IpAddr) -> bool {\n    match ip {\n        IpAddr::V4(v4) => {\n            let [a, b, ..] = v4.octets();\n            !(v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()\n                || v4.is_broadcast() || v4.is_documentation() || a == 0 || (a == 100 && (64..128).contains(&b)))\n        }\n        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {\n            Some(v4) => public(IpAddr::V4(v4)),\n            None => !(v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00\n                || (v6.segments()[0] & 0xffc0) == 0xfe80),\n        },\n    }\n}"
+    },
+    {
+      "id": "log-escape-line-breaks",
+      "class": "log-injection",
+      "when": "a value is written into a log message",
+      "not_when": "the logger already writes structured fields that escape it",
+      "change": "Write the value with its line breaks escaped: `value.escape_debug()` in the format arguments, or `value.replace(['\\r', '\\n'], \" \")`. Keep the rest of the message and the log level as they are.",
+      "example": "tracing::info!(\"login failed for {}\", user.escape_debug());"
+    },
+    {
+      "id": "xss-escape-html",
+      "class": "xss",
+      "when": "a value is written into an HTML response, in element content or a quoted attribute",
+      "not_when": "the value is written inside an inline script: use xss-script-json",
+      "change": "Escape the value for HTML before it is formatted into the page: `&` to `&amp;`, `<` to `&lt;`, `>` to `&gt;`, `\"` to `&quot;`, `'` to `&#x27;`. Add a small function for it when the file has none; when the page comes from a template engine with automatic escaping (askama, tera, maud), render the value through it instead of marking it safe. The page must look the same for ordinary text.",
+      "example": "fn escape_html(text: &str) -> String {\n    let mut out = String::with_capacity(text.len());\n    for c in text.chars() {\n        match c {\n            '&' => out.push_str(\"&amp;\"),\n            '<' => out.push_str(\"&lt;\"),\n            '>' => out.push_str(\"&gt;\"),\n            '\"' => out.push_str(\"&quot;\"),\n            '\\'' => out.push_str(\"&#x27;\"),\n            _ => out.push(c),\n        }\n    }\n    out\n}"
+    },
+    {
+      "id": "xss-script-json",
+      "class": "xss",
+      "when": "a value is written into a string inside an inline `<script>`",
+      "not_when": "the value is written into HTML element content or an attribute: use xss-escape-html",
+      "change": "Encode the value as a JavaScript string literal: `serde_json::to_string(&value)` when serde_json is a dependency, then replace `<` with `\\u003c` so `</script>` cannot close the element; otherwise escape `\\\\`, quotes, line breaks and `<` by hand.",
+      "example": "let literal = serde_json::to_string(&value).unwrap_or_default().replace('<', \"\\\\u003c\");"
+    }
+  ]
+}

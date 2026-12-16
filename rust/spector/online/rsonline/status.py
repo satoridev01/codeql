@@ -173,7 +173,7 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
             key = (repository, str(event.get("fingerprint")))
             entry = findings.setdefault(key, {"repository": repository})
             entry.update({name: event[name] for name in ("class", "severity", "outcome", "entry", "fix", "decision",
-                                                         "reason", "oracle") if event.get(name) is not None})
+                                                         "reason", "oracle", "recipes") if event.get(name) is not None})
         elif kind == "repo_finished":
             outcomes[str(event.get("outcome"))] += 1
         elif kind == "log" and event.get("level") in ("warning", "error"):
@@ -183,6 +183,9 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
                                                                    "slots", "running", "queued", "github", "ts")}
     finding_table: Dict[str, Counter] = defaultdict(Counter)
     verified: List[Dict[str, Any]] = []
+    #: recipe -> [verified findings whose fix the model wrote with it shown, of those proven]
+    recipes: Dict[str, List[int]] = defaultdict(lambda: [0, 0])
+    fix_rate: Dict[str, List[int]] = defaultdict(lambda: [0, 0])
     for entry in findings.values():
         family = str(entry.get("class"))
         finding_table[family][str(entry.get("outcome"))] += 1
@@ -193,6 +196,12 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
         if entry.get("outcome") == "verified":
             verified.append(entry)
             finding_table[family]["fix:%s" % entry.get("fix")] += 1
+            for key in ("all", family):
+                fix_rate[key][0] += 1
+                fix_rate[key][1] += entry.get("fix") == "proven"
+            for recipe in entry.get("recipes") or []:
+                recipes[str(recipe)][0] += 1
+                recipes[str(recipe)][1] += entry.get("fix") == "proven"
             if entry.get("decision"):
                 decisions[str(entry["decision"])] += 1
                 finding_table[family]["decision:%s" % entry["decision"]] += 1
@@ -217,6 +226,8 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
                    "undrivable": dict(undrivable.most_common()),
                    "errors": [[error, detail, count] for (error, detail), count in static_errors.most_common(12)]},
         "findings": {family: dict(table) for family, table in sorted(finding_table.items())},
+        "fix_rate": {key: {"verified": counts[0], "proven": counts[1]} for key, counts in sorted(fix_rate.items())},
+        "recipes": {name: {"shown": counts[0], "proven": counts[1]} for name, counts in sorted(recipes.items())},
         "reasons": [[family, reason, count] for (family, reason), count in reasons.most_common(25)],
         "builds": dict(builds.most_common()),
         "build_errors": [[error, count] for error, count in build_errors.most_common(15)],
@@ -298,6 +309,16 @@ def render(summary: Dict[str, Any]) -> str:
     lines.append("DRIVEN FINDINGS BY CLASS")
     lines += _table([[family] + ["%s=%s" % pair for pair in sorted(table.items())]
                      for family, table in summary.get("findings", {}).items()]) or ["  none"]
+    rate = summary.get("fix_rate", {})
+    if rate.get("all"):
+        overall = rate["all"]
+        lines.append("")
+        lines.append("PROVEN FIXES: %s of %s verified findings (%d%%; goal 80%%)" % (
+            overall["proven"], overall["verified"], round(100.0 * overall["proven"] / max(overall["verified"], 1))))
+        lines += _table([[key, "%s/%s" % (table["proven"], table["verified"])] for key, table in rate.items() if key != "all"])
+    if summary.get("recipes"):
+        lines.append("FIX RECIPES (shown to the model for a verified finding, fix proven)")
+        lines += _table([[name, table["shown"], table["proven"]] for name, table in summary["recipes"].items()])
     lines.append("")
     lines.append("WHY DRIVEN FINDINGS WERE NOT PROVEN (class, reason, count)")
     lines += _table(summary.get("reasons", [])) or ["  none"]
