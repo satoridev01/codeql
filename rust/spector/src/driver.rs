@@ -37,7 +37,6 @@ impl Response {
         self.status != 0
     }
 
-    #[cfg(test)]
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()

@@ -25,6 +25,7 @@ pub enum Family {
     SqlInjection,
     Ssrf,
     LogInjection,
+    Xss,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -96,7 +97,7 @@ pub const CATALOG: &[ClassInfo] = &[
         cwe: "CWE-79",
         severity: Severity::High,
         name: "Cross-site scripting",
-        drive: Drive::NotYet("server-side XSS needs a browser oracle (script execution observed in a headless browser), which this adapter does not have yet"),
+        drive: Drive::Driven(Family::Xss),
         description: "A value an attacker controls is written into an HTML response without escaping, so a crafted link makes the victim's browser run the attacker's script in the application's origin.",
         remediation: "Escape the value for its HTML context, or render it through a template engine with auto-escaping enabled.",
         cvss_impact: "VC:L/VI:L/VA:N/SC:L/SI:L/SA:N",

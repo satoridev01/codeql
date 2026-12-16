@@ -67,7 +67,7 @@ enum Commands {
     },
     /// Download the pinned CodeQL bundle
     InstallCodeql,
-    /// Build the sandbox image when it is missing and print its tag
+    /// Build the sandbox and browser images when they are missing and print their tags
     BaseImage,
     /// Show what this host can and cannot do
     Doctor,
@@ -305,8 +305,9 @@ fn run() -> ExitCode {
             0
         }),
         Commands::BaseImage => sandbox::docker::ensure_base_image()
-            .map(|tag| {
-                println!("{tag}");
+            .and_then(|base| sandbox::docker::ensure_browser_image().map(|browser| (base, browser)))
+            .map(|(base, browser)| {
+                println!("{base}\n{browser}");
                 0
             })
             .map_err(|error| anyhow!(error.message().to_string())),

@@ -155,6 +155,12 @@ pub trait Sandbox {
     /// start on, instead of its package's.
     fn set_workdir(&mut self, directory: String);
 
+    /// Renders an HTML document in a headless browser with no network and returns the
+    /// document as its scripts left it. Runtimes without a browser say so.
+    fn render_html(&mut self, _html: &str) -> Result<String, String> {
+        Err("this runtime has no browser".to_string())
+    }
+
     /// Gives the program an empty, writable directory at this absolute path from the next
     /// start on: one it wanted to create or write into outside its working tree. Returns
     /// whether the runtime can; one that runs the program on the host cannot.

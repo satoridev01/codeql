@@ -49,6 +49,20 @@ RUN apt-get update -qq \
 "#;
 
 const MARKER_SOURCE: &str = include_str!("../marker.rs");
+
+/// The browser a response is rendered in: Debian's Chromium, run headless, as the sandbox
+/// user, with no network at all. It never reaches the program; it is handed the HTML the
+/// program answered with.
+const BROWSER_DOCKERFILE: &str = r#"FROM debian:13-slim
+RUN apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends chromium \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd -g 10001 spector && useradd -u 10001 -g 10001 -m -d /home/spector spector
+"#;
+/// Renders the page on standard input and prints the document as the scripts left it.
+const BROWSER_SCRIPT: &str = "cat > /tmp/page.html && exec timeout 45 chromium --headless --no-sandbox --disable-gpu \
+    --disable-dev-shm-usage --no-first-run --no-default-browser-check --disable-extensions --disable-sync \
+    --user-data-dir=/tmp/profile --virtual-time-budget=3000 --dump-dom file:///tmp/page.html 2>/dev/null";
 pub(super) const USER: &str = "10001:10001";
 pub(super) const CARGO_VOLUME: &str = "rustspector-cargo-v1";
 pub(super) const LABEL: &str = "ci.satori.rustspector";
@@ -70,6 +84,8 @@ pub struct DockerSandbox {
     services: Vec<Service>,
     /// Absolute directories the program is given empty and writable (`add_writable`).
     writable: Vec<String>,
+    /// The browser container runs (`render_html`).
+    browser_started: bool,
     notes: Vec<String>,
 }
 
@@ -182,6 +198,7 @@ impl DockerSandbox {
             has_public_network: false,
             services: Vec::new(),
             writable: Vec::new(),
+            browser_started: false,
             notes: Vec::new(),
         })
     }
@@ -490,24 +507,34 @@ impl DockerSandbox {
 /// Builds the base image once per content of its Dockerfile and helper.
 pub fn ensure_base_image() -> Result<String, StageError> {
     let digest = util::sha256_hex(format!("{DOCKERFILE}\0{MARKER_SOURCE}").as_bytes());
-    let tag = format!("rustspector-base:{}", &digest[..12]);
-    if docker(&["image", "inspect", "--format", "{{.Id}}", &tag], None, QUICK).ok() {
-        return Ok(tag);
+    ensure_image(&format!("rustspector-base:{}", &digest[..12]), "base", &[("Dockerfile", DOCKERFILE), ("marker.rs", MARKER_SOURCE)])
+}
+
+/// Builds the browser image once per content of its Dockerfile.
+pub fn ensure_browser_image() -> Result<String, StageError> {
+    let digest = util::sha256_hex(BROWSER_DOCKERFILE.as_bytes());
+    ensure_image(&format!("rustspector-browser:{}", &digest[..12]), "browser", &[("Dockerfile", BROWSER_DOCKERFILE)])
+}
+
+fn ensure_image(tag: &str, kind: &str, files: &[(&str, &str)]) -> Result<String, StageError> {
+    if docker(&["image", "inspect", "--format", "{{.Id}}", tag], None, QUICK).ok() {
+        return Ok(tag.to_string());
     }
     let context = util::temp_dir("rustspector-image")
         .map_err(|error| StageError::Infrastructure(format!("could not create the image build directory: {error}")))?;
     // The Dockerfile lives inside the context: `-f -` and paths outside it are unreliable
     // under Docker Desktop.
-    let write = std::fs::write(context.join("Dockerfile"), DOCKERFILE)
-        .and_then(|()| std::fs::write(context.join("marker.rs"), MARKER_SOURCE));
-    if let Err(error) = write {
-        return Err(StageError::Infrastructure(format!("could not write the image build context: {error}")));
+    for (name, content) in files {
+        if let Err(error) = std::fs::write(context.join(name), content) {
+            let _ = std::fs::remove_dir_all(&context);
+            return Err(StageError::Infrastructure(format!("could not write the image build context: {error}")));
+        }
     }
-    eprintln!("rustspector: building the sandbox base image {tag} (once)");
+    eprintln!("rustspector: building the sandbox {kind} image {tag} (once)");
     let dockerfile = context.join("Dockerfile");
     let built = util::run(
         Command::new("docker")
-            .args(["build", "-t", &tag, "--label", &format!("{LABEL}.base=1"), "-f"])
+            .args(["build", "-t", tag, "--label", &format!("{LABEL}.{kind}=1"), "-f"])
             .arg(&dockerfile)
             .arg(&context),
         None,
@@ -516,11 +543,11 @@ pub fn ensure_base_image() -> Result<String, StageError> {
     let _ = std::fs::remove_dir_all(&context);
     if !built.ok() {
         return Err(StageError::Infrastructure(format!(
-            "could not build the sandbox base image:\n{}",
+            "could not build the sandbox {kind} image:\n{}",
             util::tail(&built.combined(), 30)
         )));
     }
-    Ok(tag)
+    Ok(tag.to_string())
 }
 
 impl Sandbox for DockerSandbox {
@@ -836,8 +863,34 @@ impl Sandbox for DockerSandbox {
         logs.combined()
     }
 
+    fn render_html(&mut self, html: &str) -> Result<String, String> {
+        let name = self.name("browser");
+        if !self.browser_started {
+            let image = ensure_browser_image().map_err(|error| error.message().to_string())?;
+            let mut args = vec!["run".to_string(), "-d".to_string(), "--name".to_string(), name.clone()];
+            args.extend(self.labels());
+            args.extend(self.weight());
+            args.extend(
+                [
+                    "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,exec,nosuid,size=512m,mode=1777",
+                    "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "1g", "--memory-swap", "1g",
+                    "--pids-limit", "512", "--user", USER, "-e", "HOME=/tmp", &image, "sleep", "infinity",
+                ]
+                .iter()
+                .map(|arg| (*arg).to_string()),
+            );
+            run_detached(&args, &name).map_err(|failure| format!("could not start the browser: {}", util::clip(&failure, 300)))?;
+            self.browser_started = true;
+        }
+        let rendered = docker(&["exec", "-i", &name, "sh", "-c", BROWSER_SCRIPT], Some(html.as_bytes()), Duration::from_secs(90));
+        if rendered.stdout.is_empty() {
+            return Err(format!("the browser rendered nothing: {}", util::clip(&rendered.combined(), 300)));
+        }
+        Ok(rendered.out())
+    }
+
     fn teardown(&mut self) {
-        let mut containers = vec![self.name("app"), self.name("marker"), self.name("build")];
+        let mut containers = vec![self.name("app"), self.name("marker"), self.name("build"), self.name("browser")];
         containers.extend(Service::ALL.iter().map(|service| self.name(&format!("svc-{}", service.name()))));
         self.services.clear();
         for container in containers {

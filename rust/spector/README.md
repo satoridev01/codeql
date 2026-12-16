@@ -113,9 +113,12 @@ spent.
 ## Scope
 
 Driven end to end: path traversal (read, write, delete), command injection, SQL injection,
-SSRF and log injection, in axum and actix-web handlers. Log injection is proven by a line of
-the program's own output that starts with a token minted for the request, after a line break
-in the value; the same text without the line break must not start one.
+SSRF, log injection and reflected XSS, in axum and actix-web handlers. Log injection is proven
+by a line of the program's own output that starts with a token minted for the request, after a
+line break in the value; the same text without the line break must not start one. Reflected
+XSS is proven by rendering the HTML the program answered with in a headless Chromium that has
+no network: the injected script writes the product of two numbers minted for the request into
+the page, under the response's own content security policy.
 
 When an attack is not reproduced and the program's workspace compares environment variables
 to string literals (`env::var("MODE").as_deref() == Ok("on")`), it is tried once more with
@@ -123,7 +126,6 @@ those configuration switches set; a finding proven that way names them as its pr
 
 Reported with the reason they are not driven:
 
-- `xss`: needs a browser oracle.
 - `regex-injection`, `deserialization`, `uncontrolled-allocation`,
   `invalid-pointer-access`, `use-after-lifetime`: no oracle yet.
 - The configuration and cryptography queries (cleartext logging, storage and transmission,
