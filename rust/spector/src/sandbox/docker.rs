@@ -484,9 +484,10 @@ impl DockerSandbox {
         if !(state.ok() && state.out().trim() == "true") {
             return false;
         }
+        // Only a recorded exit ends it: an exec the busy daemon does not answer in time says
+        // nothing about the program.
         let ended = self.exec(&["test", "-e", EXIT_FILE], None, QUICK);
-        // `test` answers 1 while the file is absent; anything else is a failed exec.
-        ended.code == Some(1)
+        ended.code != Some(0)
     }
 
     /// Runs a command in the files container: one per sandbox, started when first needed,
