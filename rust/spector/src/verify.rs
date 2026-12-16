@@ -100,8 +100,16 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
             turn.insert(*index, *count);
             *count += 1;
         }
+        // Within a severity, a sink whose effect an oracle can observe comes before one it
+        // cannot: a path that is only probed (`metadata`, `exists`) never returns a canary.
         drivable.sort_by(|a, b| {
-            file.candidates[*b].severity.cmp(&file.candidates[*a].severity).then(turn[a].cmp(&turn[b])).then(a.cmp(b))
+            let (left, right) = (&file.candidates[*a], &file.candidates[*b]);
+            right
+                .severity
+                .cmp(&left.severity)
+                .then(observable(right).cmp(&observable(left)))
+                .then(turn[a].cmp(&turn[b]))
+                .then(a.cmp(b))
         });
     }
     for index in drivable.split_off(drivable.len().min(options.max_candidates)) {
@@ -586,6 +594,19 @@ fn shaped_value(context: &str) -> Option<String> {
     None
 }
 
+/// Whether a candidate's sink has an effect its oracle can observe. A path sink that only
+/// asks about a file (its metadata, whether it exists, its canonical name) reads nothing the
+/// response could carry and writes nothing: its flow is proven, if at all, through the sink
+/// that uses the path next.
+fn observable(candidate: &Candidate) -> bool {
+    if candidate.class != "path-traversal" {
+        return true;
+    }
+    let name = candidate.sink.api.trim_end_matches("()").rsplit("::").next().unwrap_or_default();
+    let name = name.rsplit('.').next().unwrap_or(name);
+    !matches!(name, "metadata" | "symlink_metadata" | "exists" | "try_exists" | "is_file" | "is_dir" | "is_symlink" | "canonicalize")
+}
+
 /// The most directories a program is given to write into.
 const MAX_WRITABLE: usize = 4;
 /// Directories never replaced by an empty one: the system's own, and the sandbox's.
@@ -806,6 +827,26 @@ mod tests {
         assert_eq!(serving_subcommand("Commands:\n  migrate  Apply migrations\n  export   Write a dump\n"), None);
         assert_eq!(serving_subcommand("thread 'main' panicked: could not connect to the database"), None);
         assert_eq!(serving_subcommand("Commands:\n  serve;rm  x\n"), None, "only a plain name is ever passed");
+    }
+
+    #[test]
+    fn a_probed_path_is_not_an_observable_effect() {
+        let mut candidate: Candidate = serde_json::from_value(serde_json::json!({
+            "class": "path-traversal", "cwe": "CWE-22", "severity": "high", "confidence": "proven-flow",
+            "analyzer": {"name": "codeql", "rule": "rust/path-injection"}, "file": "src/main.rs",
+            "source": {"kind": "http", "expr": "p", "file": "src/main.rs", "line": 1, "col": 1},
+            "sink": {"file": "src/main.rs", "api": "std::fs::read_to_string", "line": 2, "col": 1},
+            "entry": {"kind": "http", "method": "GET", "route": "/f"}, "auth": "none-detected", "fingerprint": "rss1-x",
+            "title": "t", "description": "d", "remediation": "r"
+        }))
+        .unwrap();
+        assert!(observable(&candidate));
+        candidate.sink.api = "<std::path::Path>::is_file".to_string();
+        assert!(!observable(&candidate));
+        candidate.sink.api = "std::fs::metadata".to_string();
+        assert!(!observable(&candidate));
+        candidate.class = "command-injection".to_string();
+        assert!(observable(&candidate));
     }
 
     #[test]
