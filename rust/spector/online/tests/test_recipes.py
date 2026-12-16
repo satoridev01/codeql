@@ -85,6 +85,29 @@ class LearnedBookTest(unittest.TestCase):
             self.assertEqual(recipes.record(self.book, ["xss-json-in-script"], proven=False), [])
         self.assertEqual(json.loads(self.book.read_text())["recipes"][0]["proven"], 1)
 
+    def test_a_model_decides_whether_a_strategy_is_new(self):
+        asked = []
+
+        def judge(candidate, known):
+            asked.append((candidate["id"], [recipe["id"] for recipe in known]))
+            return candidate["id"] == "xss-svg-attachment", "a different mechanism"
+
+        paraphrase = proposal("xss-escape-before-reflecting", "Replace angle brackets and quotes by entities in the "
+                              "reflected parameter.", when="A handler reflects a query parameter into markup.")
+        self.assertEqual(recipes.learn(self.book, paraphrase, {}, BUILTIN, judge=judge),
+                         (False, "not a new strategy: a different mechanism"))
+        svg = proposal("xss-svg-attachment", "Serve uploaded SVG images as attachments under a restrictive content "
+                       "security policy.", when="Uploaded images are displayed inline from the site's origin.")
+        self.assertTrue(recipes.learn(self.book, svg, {}, BUILTIN, judge=judge)[0])
+        self.assertEqual(asked[0], ("xss-escape-before-reflecting", ["xss-escape-html"]))
+        # A model that cannot be asked learns nothing.
+        other = proposal("xss-attribute", "Quote attribute values and use an attribute encoder.",
+                         when="Tag attributes are built from client identifiers.")
+        learned, why = recipes.learn(self.book, other, {}, BUILTIN, judge=lambda candidate, known: (None, "usage limit"))
+        self.assertFalse(learned)
+        self.assertIn("could not be decided", why)
+        self.assertIn("untrusted_proposal", recipes.novelty_prompt(svg, BUILTIN))
+
     def test_the_built_in_book_is_found_beside_the_package(self):
         ids = [recipe["id"] for recipe in recipes.builtin_recipes()]
         self.assertIn("ssrf-revalidate-redirects", ids)
