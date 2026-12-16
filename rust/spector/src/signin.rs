@@ -24,6 +24,9 @@ pub struct Step {
 #[derive(Debug, Clone)]
 pub struct Plan {
     pub register: Option<Step>,
+    /// A first-run setup route that creates the program's first (administrator) account while
+    /// it has none (`POST /api/auth/setup`).
+    pub setup: Option<Step>,
     pub login: Step,
     /// The program creates an account from settings the verifier seeded (`seed_settings`).
     pub seeded: bool,
@@ -136,7 +139,8 @@ pub fn seed_settings(variables: &[String]) -> Vec<(String, String)> {
 impl Plan {
     /// The routes, for a report: `POST /register, POST /login`.
     pub fn describe(&self) -> String {
-        let mut steps: Vec<String> = self.register.iter().map(|step| format!("{} {}", step.method, step.path)).collect();
+        let mut steps: Vec<String> =
+            self.setup.iter().chain(self.register.iter()).map(|step| format!("{} {}", step.method, step.path)).collect();
         steps.push(format!("{} {}", self.login.method, self.login.path));
         steps.join(", ")
     }
@@ -166,6 +170,15 @@ fn is_login(path: &str) -> bool {
     !path.contains("logout")
         && !path.contains("sign-out")
         && ["login", "signin", "sign-in", "sign_in", "/token", "/session", "authenticate"].iter().any(|word| path.contains(word))
+}
+
+/// A first-run setup route: the last segment names a first start (`setup`, `install`,
+/// `initialize`, `onboarding`, `bootstrap`, `first-run`), never a second factor's setup.
+fn is_setup(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+    ["setup", "install", "initialize", "init", "onboard", "onboarding", "bootstrap", "first-run", "first_run"].contains(&last)
+        && !["totp", "2fa", "mfa", "otp", "passkey", "webauthn"].iter().any(|word| path.contains(word))
 }
 
 fn is_register(path: &str) -> bool {
@@ -205,7 +218,11 @@ pub fn plan(project: &Project) -> Option<Plan> {
         .iter()
         .filter(|route| is_register(&route.path) && route.path != login.path)
         .find_map(|route| step(project, route));
-    Some(Plan { register, login, seeded: false })
+    let setup = routes
+        .iter()
+        .filter(|route| is_setup(&route.path) && route.path != login.path)
+        .find_map(|route| step(project, route));
+    Some(Plan { register, setup, login, seeded: false })
 }
 
 struct Account {
@@ -461,8 +478,25 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, S
     // A program that protects its forms against CSRF hands the token out on the form's page.
     let csrf = fetch_csrf(sandbox, &plan.login);
     let opened_with = |session: Vec<(String, String)>| with_csrf(session, &csrf);
+    // A program without an account yet creates its first one through its setup route: the
+    // seed identity becomes its administrator, signed in as the seeded account is below.
+    let mut set_up = false;
+    if let Some(setup) = &plan.setup {
+        let form = match fetch_csrf(sandbox, setup) {
+            found if found.token.is_some() => found,
+            _ => csrf.clone(),
+        };
+        let first = Account { username: SEED_USERNAME.to_string(), email: SEED_EMAIL.to_string(), password: SEED_PASSWORD.to_string() };
+        let response = sandbox.send(&request_with(setup, &first, false, &form));
+        set_up = response.status / 100 == 2 || is_redirect(response.status);
+        // Some setups open the administrator's session at once.
+        let session = session_of(&response);
+        if set_up && !session.is_empty() {
+            return Ok((opened_with(session), Privilege::High));
+        }
+    }
     // The account the program seeded from the settings the verifier set comes first.
-    if plan.seeded {
+    if plan.seeded || set_up {
         // The seeded identity, then the fixed ones a program that reads only a password
         // setting gives its first account (`admin`, `admin@example.com`).
         let identities = [(SEED_USERNAME, SEED_EMAIL), ("admin", "admin@example.com"), ("administrator", "administrator@example.com"), ("root", "root@example.com")];
@@ -614,7 +648,7 @@ mod tests {
     fn the_first_run_defaults_are_tried_last_and_few() {
         let field = |name: &str| Field { name: name.to_string(), ty: "String".to_string(), optional: false };
         let login = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("login"), field("password")] };
-        let attempts = default_attempts(&Plan { register: None, login, seeded: false }, &Csrf::default());
+        let attempts = default_attempts(&Plan { register: None, setup: None, login, seeded: false }, &Csrf::default());
         assert!(attempts.len() <= 12, "{}", attempts.len());
         let bodies: Vec<serde_json::Value> = attempts.iter().map(|spec| serde_json::from_str(spec.body.as_deref().unwrap()).unwrap()).collect();
         assert_eq!((bodies[0]["login"].as_str(), bodies[0]["password"].as_str()), (Some("admin"), Some("admin")));
@@ -622,7 +656,31 @@ mod tests {
         assert!(bodies.iter().any(|body| body["password"] == ""));
         // A `username` field takes no email: one request per password.
         let named = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("username"), field("password")] };
-        assert_eq!(default_attempts(&Plan { register: None, login: named, seeded: false }, &Csrf::default()).len(), DEFAULT_PASSWORDS.len());
+        assert_eq!(default_attempts(&Plan { register: None, setup: None, login: named, seeded: false }, &Csrf::default()).len(), DEFAULT_PASSWORDS.len());
+    }
+
+    #[test]
+    fn a_first_run_setup_creates_the_administrator() {
+        let source = r#"
+            use axum::{routing::post, Json, Router};
+            #[derive(serde::Deserialize)] struct AuthSetupReq { username: String, password: String }
+            #[derive(serde::Deserialize)] struct LoginReq { username: String, password: String }
+            #[derive(serde::Deserialize)] struct TotpSetup { password: String, code: String }
+            async fn auth_setup(Json(req): Json<AuthSetupReq>) -> String { String::new() }
+            async fn auth_login(Json(req): Json<LoginReq>) -> String { String::new() }
+            async fn totp_setup(Json(req): Json<TotpSetup>) -> String { String::new() }
+            pub fn app() -> Router {
+                Router::new()
+                    .route("/api/auth/totp/setup", post(totp_setup))
+                    .route("/api/auth/setup", post(auth_setup))
+                    .route("/api/auth/login", post(auth_login))
+            }
+        "#;
+        let project = Project::from_sources(vec![("src/main.rs".to_string(), source.to_string())]);
+        let plan = plan(&project).expect("a sign-in plan");
+        assert_eq!(plan.setup.as_ref().map(|step| step.path.as_str()), Some("/api/auth/setup"));
+        assert!(plan.register.is_none());
+        assert!(is_setup("/install") && is_setup("/api/v1/onboarding/") && !is_setup("/api/auth/totp/setup") && !is_setup("/settings"));
     }
 
     #[test]
