@@ -173,7 +173,7 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
             key = (repository, str(event.get("fingerprint")))
             entry = findings.setdefault(key, {"repository": repository})
             entry.update({name: event[name] for name in ("class", "severity", "outcome", "entry", "fix", "decision",
-                                                         "reason", "oracle", "recipes") if event.get(name) is not None})
+                                                         "reason", "oracle", "recipes", "auth") if event.get(name) is not None})
         elif kind == "repo_finished":
             outcomes[str(event.get("outcome"))] += 1
         elif kind == "log" and event.get("level") in ("warning", "error"):
@@ -192,7 +192,7 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
         if entry.get("outcome") == "skipped":
             reasons[(family, str(entry.get("reason")))] += 1
         elif entry.get("outcome") == "not-reproduced":
-            reasons[(family, "not reproduced")] += 1
+            reasons[(family, "not reproduced (behind authentication)" if entry.get("auth") else "not reproduced")] += 1
         if entry.get("outcome") == "verified":
             verified.append(entry)
             finding_table[family]["fix:%s" % entry.get("fix")] += 1

@@ -583,7 +583,8 @@ class Pipeline:
                       severity=item.get("severity"), outcome=outcome, reason=reason, entry=item.get("entry"),
                       fix=(fix or {}).get("outcome") if outcome == "verified" else None,
                       recipes=list((fix or {}).get("recipes") or []) or None if outcome == "verified" else None,
-                      oracle=exploitation.get("oracle"), tried=exploitation.get("tried"))
+                      oracle=exploitation.get("oracle"), tried=exploitation.get("tried"),
+                      auth=item.get("auth") if str(item.get("auth") or "").startswith("extractor:") else None)
         job.verified = [item for item in driven
                         if isinstance(item.get("exploitation"), dict) and item["exploitation"].get("outcome") == "verified"]
         build = build_state(driven)

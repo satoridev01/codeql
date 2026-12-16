@@ -369,7 +369,11 @@ fn candidate(
             col: sink_location.col,
         },
         entry,
-        auth: "none-detected".to_string(),
+        auth: param_step
+            .as_ref()
+            .and_then(|(_, site)| auth_extractor(&site.params))
+            .map(|name| format!("extractor:{name}"))
+            .unwrap_or_else(|| "none-detected".to_string()),
         trace,
         fingerprint,
         title,
@@ -613,6 +617,28 @@ fn plan_input(site: &SourceSite, steps: &[Step], sources: &mut Sources, numbers:
     Ok(InputPlan { location, names, position, siblings })
 }
 
+/// The handler parameter that authenticates the caller, by its type: an extractor that
+/// yields a user, claims, a session or an identity (`AuthUser`, `Claims`, `CurrentUser`,
+/// `Session`, `Identity`, `BearerAuth`), directly or inside `Extension<..>`, or the
+/// `Authorization` header itself. A request without credentials is refused before the body
+/// runs, so an attack on that route needs a signed-in caller.
+fn auth_extractor(params: &[crate::routes::ParamInfo]) -> Option<String> {
+    let authish = |name: &str| {
+        let lower = name.to_ascii_lowercase();
+        ["auth", "claims", "user", "session", "identity", "jwt", "bearer", "principal", "token", "admin", "login", "account"]
+            .iter()
+            .any(|word| lower.contains(word))
+    };
+    params.iter().find_map(|param| match &param.extractor {
+        Extractor::Other(name) if authish(name) => Some(name.clone()),
+        Extractor::State if param.inner_type.split(['<', ':']).any(|part| authish(part.trim())) => {
+            Some(format!("Extension<{}>", param.inner_type))
+        }
+        Extractor::Header if param.inner_type.contains("Authorization") => Some(format!("TypedHeader<{}>", param.inner_type)),
+        _ => None,
+    })
+}
+
 /// The handler's source text, for reading which fields it uses.
 fn handler_text(site: &SourceSite, sources: &mut Sources) -> Option<String> {
     let (file, start, end) = match &site.handler {
@@ -752,6 +778,23 @@ pub fn benign_value(ty: &str) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_authenticating_extractor_is_recognized() {
+        let param = |extractor: Extractor, inner: &str| crate::routes::ParamInfo {
+            index: 0,
+            bindings: Vec::new(),
+            extractor,
+            inner_type: inner.to_string(),
+            fields: Vec::new(),
+            tuple_arity: None,
+        };
+        let query = param(Extractor::Query, "Search");
+        assert_eq!(auth_extractor(&[query.clone(), param(Extractor::Other("AuthUser".into()), "")]).as_deref(), Some("AuthUser"));
+        assert_eq!(auth_extractor(&[param(Extractor::State, "Claims"), query.clone()]).as_deref(), Some("Extension<Claims>"));
+        assert!(auth_extractor(&[param(Extractor::Header, "Authorization<Bearer>")]).is_some());
+        assert!(auth_extractor(&[query, param(Extractor::State, "AppState")]).is_none());
+    }
 
     #[test]
     fn a_number_cannot_carry_a_payload_and_an_unknown_type_might() {
