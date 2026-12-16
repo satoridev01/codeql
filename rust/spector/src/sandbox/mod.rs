@@ -207,6 +207,67 @@ pub trait Sandbox {
     fn teardown(&mut self);
 }
 
+/// A build input that does not exist: a directory a crate embeds (`#[derive(RustEmbed)]`,
+/// `include_dir!`) or a file it includes (`include_str!`, `include_bytes!`). Such inputs are
+/// usually produced by another build (a web frontend) that the repository does not commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingInput {
+    /// Relative to the source root, normalized, never leaving it.
+    pub path: String,
+    pub directory: bool,
+}
+
+/// Normalizes `path` (as the compiler printed it, under `root`) to a path relative to `root`;
+/// `None` when it is elsewhere or would leave it.
+fn under(root: &str, path: &str) -> Option<String> {
+    let rest = path.strip_prefix(root)?.trim_start_matches('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// The missing build inputs a failed build names, for a source tree at `root` as the
+/// compiler saw it (`/src` in the Docker runtime).
+pub fn missing_inputs(output: &str, root: &str) -> Vec<MissingInput> {
+    let mut found: Vec<MissingInput> = Vec::new();
+    let mut add = |path: &str, directory: bool| {
+        if let Some(path) = under(root, path) {
+            let input = MissingInput { path, directory };
+            if !found.contains(&input) {
+                found.push(input);
+            }
+        }
+    };
+    for line in output.lines() {
+        // `#[derive(RustEmbed)] folder '/src/web/../dist' does not exist. cwd: '/src'`
+        if let Some(rest) = line.split("folder '").nth(1) {
+            if let Some((path, tail)) = rest.split_once('\'') {
+                if tail.trim_start().starts_with("does not exist") {
+                    add(path, true);
+                }
+            }
+        }
+        // `error: couldn't read `/src/templates/index.html`: No such file or directory (os error 2)`
+        if let Some(rest) = line.split("couldn't read `").nth(1) {
+            if let Some((path, tail)) = rest.split_once('`') {
+                if tail.contains("No such file or directory") {
+                    add(path, false);
+                }
+            }
+        }
+    }
+    found.truncate(8);
+    found
+}
+
 /// Why a build failed, from everything cargo printed: the compiler's own error blocks, which
 /// are rarely at the end (cargo keeps printing the crates that were still compiling), or the
 /// fact that the build was killed. The end of the output is the fallback.
@@ -305,6 +366,19 @@ mod tests {
             assert_eq!(env_memory("RUSTSPECTOR_TEST_MEMORY"), None, "{bad}");
         }
         std::env::remove_var("RUSTSPECTOR_TEST_MEMORY");
+    }
+
+    #[test]
+    fn missing_build_inputs_are_found_and_kept_inside_the_tree() {
+        let output = "error: proc-macro derive panicked\n  = help: message: #[derive(RustEmbed)] folder '/src/crates/server/../../web/dist' does not exist. cwd: '/src'\nerror: couldn't read `/src/templates/index.html`: No such file or directory (os error 2)\nerror: couldn't read `/etc/x`: No such file or directory\nerror: #[derive(RustEmbed)] folder '/src/../../etc' does not exist.\n";
+        assert_eq!(
+            missing_inputs(output, "/src"),
+            vec![
+                MissingInput { path: "web/dist".to_string(), directory: true },
+                MissingInput { path: "templates/index.html".to_string(), directory: false },
+            ]
+        );
+        assert!(missing_inputs("error[E0432]: unresolved import", "/src").is_empty());
     }
 
     #[test]

@@ -396,6 +396,27 @@ impl DockerSandbox {
         state.ok() && state.out().trim() == "true"
     }
 
+    /// Creates the missing build inputs, empty, in the source volume.
+    fn create_inputs(&self, missing: &[crate::sandbox::MissingInput]) -> bool {
+        let mut script = String::from("set -e; cd /src");
+        for input in missing {
+            let path = util::shell_quote(&input.path);
+            if input.directory {
+                script.push_str(&format!("; mkdir -p {path}"));
+            } else {
+                script.push_str(&format!("; mkdir -p \"$(dirname {path})\"; [ -e {path} ] || : > {path}"));
+            }
+        }
+        let mut args = vec!["run".to_string(), "--rm".to_string()];
+        args.extend(self.labels());
+        args.extend(
+            ["--network", "none", "--user", USER, "--cap-drop", "ALL", "-v", &format!("{}:/src", self.name("src")), &self.image, "sh", "-c", &script]
+                .iter()
+                .map(|arg| (*arg).to_string()),
+        );
+        docker_owned(&args, None, SLOW).ok()
+    }
+
     fn remove_app(&self) {
         let _ = docker(&["rm", "-f", "-v", &self.name("app")], None, SLOW);
     }
@@ -475,6 +496,20 @@ impl Sandbox for DockerSandbox {
         if !built.ok() && !built.timed_out && (text.contains("Read-only file system") || text.contains("failed to open") && text.contains("/cargo-home")) {
             // Some cargo versions need to write lock files in their home even when offline.
             built = self.cargo(&script, false, true, remaining(started));
+        }
+        // A crate that embeds the output of another build (a web frontend) the repository
+        // does not commit gets an empty one; the server compiles and its routes still run.
+        for _ in 0..2 {
+            if built.ok() || built.timed_out {
+                break;
+            }
+            let missing = crate::sandbox::missing_inputs(&built.combined(), "/src");
+            if missing.is_empty() || !self.create_inputs(&missing) {
+                break;
+            }
+            let names: Vec<&str> = missing.iter().map(|input| input.path.as_str()).collect();
+            self.notes.push(format!("the build embeds files the repository does not contain; empty ones were created: {}", names.join(", ")));
+            built = self.cargo(&script, false, false, remaining(started));
         }
         if built.ok() {
             return Ok(());

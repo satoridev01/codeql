@@ -160,7 +160,28 @@ impl Sandbox for LocalSandbox {
             .env("CARGO_TARGET_DIR", &target_dir)
             .env("CARGO_TERM_COLOR", "never")
             .env("CARGO_BUILD_JOBS", self.options.build_jobs.to_string());
-        let built = util::run(&mut command, None, self.options.build_timeout);
+        let mut built = util::run(&mut command, None, self.options.build_timeout);
+        let source = self.target.source.to_string_lossy().into_owned();
+        for _ in 0..2 {
+            if built.ok() || built.timed_out {
+                break;
+            }
+            let missing = crate::sandbox::missing_inputs(&built.combined(), &source);
+            if missing.is_empty() {
+                break;
+            }
+            for input in &missing {
+                let path = self.target.source.join(&input.path);
+                let _ = if input.directory {
+                    std::fs::create_dir_all(&path)
+                } else {
+                    path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+                        if path.exists() { Ok(()) } else { std::fs::write(&path, "") }
+                    })
+                };
+            }
+            built = util::run(&mut command, None, self.options.build_timeout);
+        }
         if built.timed_out {
             return Err(StageError::Build(format!(
                 "the build did not finish within {} s",
