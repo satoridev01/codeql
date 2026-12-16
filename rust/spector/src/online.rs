@@ -34,6 +34,7 @@ const FILES: &[(&str, &str)] = controller_files![
     "pipeline.py",
     "prefilter.py",
     "preflight.py",
+    "recipes.py",
     "resources.py",
     "satori.py",
     "screen.py",
@@ -53,6 +54,8 @@ fn unpack() -> Result<PathBuf> {
     for (name, text) in FILES {
         std::fs::write(package.join(name), text).with_context(|| format!("writing {name}"))?;
     }
+    // The built-in fix recipes, which the controller compares a learned recipe with.
+    std::fs::write(package.join("builtin-recipes.json"), include_str!("../recipes/fix.json")).context("writing the built-in recipes")?;
     Ok(directory)
 }
 

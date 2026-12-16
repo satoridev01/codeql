@@ -42,11 +42,33 @@ struct FixRecipe {
     example: String,
 }
 
-/// The fix recipes of a class, in the book's order.
+/// Learned recipes shown for one class at most.
+const MAX_LEARNED: usize = 4;
+
+/// The fix recipes of a class: the built-in book's, then the ones the engine learned from
+/// proven and reviewed fixes (`SPECTOR_FIX_RECIPE_BOOK`, kept by the online controller).
 fn fix_recipes(class: &str) -> Vec<FixRecipe> {
-    serde_json::from_str::<RecipeBook>(FIX_RECIPES)
+    let builtin: Vec<FixRecipe> = serde_json::from_str::<RecipeBook>(FIX_RECIPES)
         .map(|book| book.recipes.into_iter().filter(|recipe| recipe.class == class).collect())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let learned = std::env::var_os("SPECTOR_FIX_RECIPE_BOOK").and_then(|path| std::fs::read_to_string(path).ok());
+    with_learned(builtin, learned.as_deref(), class)
+}
+
+/// `builtin` and, after them, the recipes of `class` in a learned book: each one read on its
+/// own (a malformed one is skipped, not the book), none whose id is already shown.
+fn with_learned(mut recipes: Vec<FixRecipe>, book: Option<&str>, class: &str) -> Vec<FixRecipe> {
+    let Some(book) = book.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok()) else { return recipes };
+    let learned = book.get("recipes").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+    let mut added = 0;
+    for value in learned {
+        let Ok(recipe) = serde_json::from_value::<FixRecipe>(value) else { continue };
+        if recipe.class == class && added < MAX_LEARNED && !recipes.iter().any(|known| known.id == recipe.id) {
+            recipes.push(recipe);
+            added += 1;
+        }
+    }
+    recipes
 }
 
 const FILE_OPEN: &str = "<<<RUSTSPECTOR_FILE";
@@ -696,6 +718,26 @@ pub fn record_fix(stage: &Path, fingerprint: &str, original: &str, file: &str, c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn learned_recipes_follow_the_built_in_ones() {
+        let builtin = fix_recipes_of("xss");
+        let book = r#"{"recipes": [
+            {"id": "xss-attribute-encoder", "class": "xss", "when": "w", "not_when": "n", "change": "c", "example": "e", "learned": {"repository": "o/r"}, "shown": 2, "proven": 1},
+            {"id": "xss-escape-html", "class": "xss", "when": "w", "not_when": "n", "change": "c", "example": "e"},
+            {"id": "sql-x", "class": "sql-injection", "when": "w", "not_when": "n", "change": "c", "example": "e"},
+            {"id": "broken", "class": "xss"}
+        ], "retired": []}"#;
+        let ids: Vec<String> = with_learned(builtin.clone(), Some(book), "xss").into_iter().map(|recipe| recipe.id).collect();
+        let mut expected: Vec<String> = builtin.iter().map(|recipe| recipe.id.clone()).collect();
+        expected.push("xss-attribute-encoder".to_string());
+        assert_eq!(ids, expected);
+        assert_eq!(with_learned(builtin.clone(), Some("not json"), "xss").len(), builtin.len());
+    }
+
+    fn fix_recipes_of(class: &str) -> Vec<FixRecipe> {
+        serde_json::from_str::<RecipeBook>(FIX_RECIPES).unwrap().recipes.into_iter().filter(|recipe| recipe.class == class).collect()
+    }
     use crate::model::{Analyzer, Entry, Severity, Sink, Source};
 
     fn candidate(api: &str, sink_line: usize) -> Candidate {

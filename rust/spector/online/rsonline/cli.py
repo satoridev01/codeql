@@ -99,6 +99,9 @@ def parser() -> argparse.ArgumentParser:
     stages.add_argument("--no-fix", action="store_true", help="do not propose and prove fixes")
     stages.add_argument("--fix-attempts", type=int, default=3)
     stages.add_argument("--fix-timeout", type=int, default=1800)
+    stages.add_argument("--recipe-book", default=None,
+                        help="the book of fix recipes the engine learns from proven and reviewed fixes, shared by "
+                             "the passes on a host (default: learned-recipes.json in the state directory)")
     stages.add_argument("--fix-model", default="claude-sonnet-5-5")
     stages.add_argument("--no-peer-review", action="store_true", help="do not review; nothing can then be synchronized")
     stages.add_argument("--peer-review-model", default="claude-opus-5-5")
@@ -144,6 +147,7 @@ def options_from(args: argparse.Namespace) -> Options:
         build_timeout=args.build_timeout, start_timeout=args.verify_startup_timeout, probe_budget=args.probe_budget,
         max_candidates=args.max_candidates, fix=not args.no_fix, fix_attempts=args.fix_attempts,
         fix_timeout=args.fix_timeout, fix_model=args.fix_model, peer_review=not args.no_peer_review,
+        recipe_book=args.recipe_book,
         review_model=args.peer_review_model, review_effort=args.peer_review_reasoning,
         review_timeout=args.peer_review_timeout, satori_sync=args.satori_sync, satori_profile=args.satori_profile,
         satori_cli=args.satori_cli, analyze_uncontactable=args.analyze_uncontactable,

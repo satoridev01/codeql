@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import contacts as contacts_module
-from . import github, peer_review, prefilter, resources, satori, screen, state, util
+from . import github, peer_review, prefilter, recipes, resources, satori, screen, state, util
 from .claude import ClaudeCLI
 from .discover import RepoCandidate
 
@@ -85,6 +85,9 @@ class Options:
     fix: bool = True
     fix_attempts: int = 3
     fix_timeout: int = 1800
+    #: The book of fix recipes the engine learns (shared by the passes on a host); by
+    #: default `learned-recipes.json` in the state directory.
+    recipe_book: Optional[str] = None
     fix_model: str = "claude-sonnet-5-5"
     peer_review: bool = True
     review_model: str = "claude-opus-5-5"
@@ -268,6 +271,28 @@ class Pipeline:
                     self.secrets.append(self._callback_token)
         return self._callback_token
 
+    def recipe_book(self) -> Path:
+        return Path(self.options.recipe_book) if self.options.recipe_book else self.store.path("learned-recipes.json")
+
+    def _learn_recipe(self, job: Job, fingerprint: str) -> None:
+        """The recipe proposed from a fix that was proven and accepted by the review, into the
+        learned book when it says something new."""
+        proposal_path = self.store.run_dir / "staged-fixes" / job.slug / ("recipe-%s.json" % fingerprint)
+        try:
+            proposal = json.loads(proposal_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(proposal, dict):
+            return
+        try:
+            learned, why = recipes.learn(self.recipe_book(), proposal,
+                                         {"repository": job.name, "fingerprint": fingerprint, "run": self.store.run_id})
+        except OSError as error:
+            self.log("warning", "the learned recipe book could not be updated: %s" % error)
+            return
+        self.emit("recipe_learned" if learned else "recipe_not_learned", repository=job.name, fingerprint=fingerprint,
+                  recipe=proposal.get("id"), **{"class": proposal.get("class")}, reason=why)
+
     def scanner_env(self, job: Job, extra: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
         env = util.child_env({
             "SPECTOR_RUN_LABEL": job.label,
@@ -282,6 +307,8 @@ class Pipeline:
             env["SPECTOR_CPU_SHARES"] = str(self.options.cpu_shares)
         if self.options.slow_link:
             env["SPECTOR_SLOW_LINK"] = "1"
+        # The recipes learned from earlier proven and reviewed fixes, shown after the built-in ones.
+        env["SPECTOR_FIX_RECIPE_BOOK"] = str(self.recipe_book())
         # Satori's callback service names the SSRF marker (`src/callback.rs`): the adapter
         # registers callbacks as the account the findings are published with.
         token = self.callback_token()
@@ -579,6 +606,15 @@ class Pipeline:
             fix = item.get("fix") if isinstance(item.get("fix"), dict) else None
             if outcome == "verified" and fix is not None:
                 fixes[str(fix.get("outcome"))] += 1
+                shown = [str(recipe) for recipe in fix.get("recipes") or []]
+                if shown:
+                    try:
+                        retired = recipes.record(self.recipe_book(), shown, fix.get("outcome") == "proven")
+                    except OSError:
+                        retired = []
+                    for recipe in retired:
+                        self.emit("recipe_retired", repository=job.name, recipe=recipe, **{"class": item.get("class")},
+                                  reason="shown %d times without a proven fix" % recipes.RETIRE_AFTER_SHOWN)
             self.emit("finding", repository=job.name, fingerprint=item.get("fingerprint"), **{"class": item.get("class")},
                       severity=item.get("severity"), outcome=outcome, reason=reason, entry=item.get("entry"),
                       fix=(fix or {}).get("outcome") if outcome == "verified" else None,
@@ -678,6 +714,8 @@ class Pipeline:
                                               "exploit remains reportable"}
                 decision = "publish_unfixed"
             decisions[decision] += 1
+            if decision == "publish_fixed":
+                self._learn_recipe(job, fingerprint)
             if published is not None:
                 job.publishable.append(published)
             self.emit("finding", repository=job.name, fingerprint=fingerprint, **{"class": finding.get("class")},

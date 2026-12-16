@@ -110,6 +110,8 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
     queued_databases: Dict[str, List[str]] = {}
     build_by_database: Dict[str, Counter] = defaultdict(Counter)
     logs: List[Dict[str, Any]] = []
+    #: What the engine learned: [outcome, class, recipe, repository, why].
+    learning: List[List[str]] = []
     windows = {"count": 0, "total": 0, "kept": 0}
     sync = {"executions": 0, "issues": 0, "failed": 0, "duplicates": 0}
     counters: Counter = Counter()
@@ -204,6 +206,9 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
                                                          "reason", "oracle", "recipes", "auth") if event.get(name) is not None})
         elif kind == "repo_finished":
             outcomes[str(event.get("outcome"))] += 1
+        elif kind in ("recipe_learned", "recipe_not_learned", "recipe_retired"):
+            learning.append([kind.replace("recipe_", "").replace("_", " "), str(event.get("class")), str(event.get("recipe")),
+                             str(event.get("repository")), str(event.get("reason") or "")])
         elif kind == "log" and event.get("level") in ("warning", "error"):
             logs.append({"ts": event.get("ts"), "level": event.get("level"), "message": event.get("message")})
         elif kind == "resources":
@@ -257,6 +262,7 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
         "findings": {family: dict(table) for family, table in sorted(finding_table.items())},
         "fix_rate": {key: {"verified": counts[0], "proven": counts[1]} for key, counts in sorted(fix_rate.items())},
         "recipes": {name: {"shown": counts[0], "proven": counts[1]} for name, counts in sorted(recipes.items())},
+        "learning": learning,
         "reasons": [[family, reason, count] for (family, reason), count in reasons.most_common(25)],
         "builds": dict(builds.most_common()),
         "build_errors": [[error, count] for error, count in build_errors.most_common(15)],
@@ -349,6 +355,10 @@ def render(summary: Dict[str, Any]) -> str:
     if summary.get("recipes"):
         lines.append("FIX RECIPES (shown to the model for a verified finding, fix proven)")
         lines += _table([[name, table["shown"], table["proven"]] for name, table in summary["recipes"].items()])
+    if summary.get("learning"):
+        lines.append("")
+        lines.append("WHAT THE ENGINE LEARNED (recipe proposals of proven, reviewed fixes: outcome, class, recipe, from, why)")
+        lines += _table(summary["learning"][-15:])
     lines.append("")
     lines.append("WHY DRIVEN FINDINGS WERE NOT PROVEN (class, reason, count)")
     lines += _table(summary.get("reasons", [])) or ["  none"]
