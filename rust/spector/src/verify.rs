@@ -383,6 +383,8 @@ fn run_group(
     let mut moved = false;
     let mut granted: Vec<String> = Vec::new();
     let mut configured = false;
+    let mut flagged = false;
+    let mut program_args: Vec<String> = Vec::new();
     let mut hints = 0;
     // Satori's callback service names the marker when the account's token is at hand.
     let mut callbacks = std::env::var("SATORI_TOKEN").is_ok_and(|token| !token.trim().is_empty());
@@ -421,7 +423,23 @@ fn run_group(
                     serving = true;
                     progress.debug(format!("start remedy: running the `{subcommand}` subcommand"));
                     notes.push(format!("`{}` was started with its `{subcommand}` subcommand", launch.bin));
-                    sandbox.set_args(vec![subcommand]);
+                    program_args = vec![subcommand];
+                    sandbox.set_args(program_args.clone());
+                    started = sandbox.start("original");
+                    continue;
+                }
+            }
+            if !flagged {
+                // A command line that requires options (clap names them): each with a value of
+                // the shape its name asks for.
+                let required = required_options(message, &provided);
+                if !required.is_empty() {
+                    flagged = true;
+                    let shown: Vec<String> = required.chunks(2).map(|pair| pair.join(" ")).collect();
+                    progress.debug(format!("start remedy: required options {}", shown.join(", ")));
+                    notes.push(format!("`{}` was started with the options it requires: {}", launch.bin, shown.join(", ")));
+                    program_args.extend(required);
+                    sandbox.set_args(program_args.clone());
                     started = sandbox.start("original");
                     continue;
                 }
@@ -783,6 +801,44 @@ fn observable(candidate: &Candidate) -> bool {
     let name = candidate.sink.api.trim_end_matches("()").rsplit("::").next().unwrap_or_default();
     let name = name.rsplit('.').next().unwrap_or(name);
     !matches!(name, "metadata" | "symlink_metadata" | "exists" | "try_exists" | "is_file" | "is_dir" | "is_symlink" | "canonicalize")
+}
+
+/// The options a command line said it requires (clap: `the following required arguments were
+/// not provided: --database-url <DATABASE_URL>`), as `[--name, value, …]`: a database URL is
+/// the sidecar's, another URL the program's own address, a port, host, path or directory
+/// the sandbox's, anything else a neutral word. Positional arguments are not guessed.
+fn required_options(message: &str, provided: &[services::Service]) -> Vec<String> {
+    let Some(rest) = message.split("required arguments were not provided:").nth(1) else { return Vec::new() };
+    let mut out = Vec::new();
+    for line in rest.lines().map(str::trim).take_while(|line| !line.starts_with("Usage") && !line.starts_with("For more")) {
+        let Some(flag) = line.split_whitespace().next().filter(|flag| flag.starts_with("--") && flag.len() > 2) else { continue };
+        let flag = flag.trim_end_matches(['=', ',']);
+        if out.iter().any(|known: &String| known == flag) {
+            continue;
+        }
+        let name = flag.trim_start_matches('-').to_ascii_lowercase();
+        let variable = name.replace('-', "_").to_ascii_uppercase();
+        let value = if name.contains("database") || name.contains("db") || name.ends_with("dsn") {
+            services::value_for(provided, &variable)
+                .or_else(|| services::value_for(provided, "DATABASE_URL"))
+                .unwrap_or_else(|| "sqlite::memory:".to_string())
+        } else if name.contains("url") || name.contains("uri") || name.contains("endpoint") {
+            services::value_for(provided, &variable).unwrap_or_else(|| "http://127.0.0.1:8080".to_string())
+        } else if name.contains("port") {
+            "8080".to_string()
+        } else if name.contains("host") || name.contains("bind") || name.contains("addr") || name.contains("listen") {
+            "0.0.0.0:8080".to_string()
+        } else if ["path", "dir", "file", "root", "data", "storage"].iter().any(|word| name.contains(word)) {
+            "/tmp/spector".to_string()
+        } else if ["secret", "key", "token", "password"].iter().any(|word| name.contains(word)) {
+            "5f3a9c1e7b2d4f6a8c0e2b4d6f8a1c3e5f7a9b1d3f5e7c9a2b4d6f8e0a1c3e5f".to_string()
+        } else {
+            "spector".to_string()
+        };
+        out.push(flag.to_string());
+        out.push(value);
+    }
+    out
 }
 
 /// The most request shapes a model is asked for in one repository.
@@ -1197,6 +1253,17 @@ mod tests {
         assert!(!observable(&candidate));
         candidate.class = "command-injection".to_string();
         assert!(observable(&candidate));
+    }
+
+    #[test]
+    fn required_options_get_values_of_their_shape() {
+        let message = "error: the following required arguments were not provided:\n  --database-url <DATABASE_URL>\n  --public-url <PUBLIC_URL>\n\nUsage: original --database-url <DATABASE_URL> --public-url <PUBLIC_URL>\n\nFor more information, try '--help'.";
+        assert_eq!(
+            required_options(message, &[]),
+            vec!["--database-url", "sqlite::memory:", "--public-url", "http://127.0.0.1:8080"]
+        );
+        assert!(required_options("error: the following required arguments were not provided:\n  <INPUT>\n", &[]).is_empty());
+        assert!(required_options("Address already in use", &[]).is_empty());
     }
 
     #[test]
