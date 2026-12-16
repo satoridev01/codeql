@@ -55,6 +55,32 @@ fn identifier(text: &str) -> bool {
 }
 
 /// The hint, when its every part is of the shape the verifier accepts.
+impl Hint {
+    /// The kinds of change the hint makes to the built-in request, structure only.
+    pub fn kinds(&self) -> Vec<&'static str> {
+        let mut kinds = Vec::new();
+        if self.route.is_some() {
+            kinds.push("route");
+        }
+        if self.method.is_some() {
+            kinds.push("method");
+        }
+        if self.location.is_some() {
+            kinds.push("location");
+        }
+        if self.name.is_some() {
+            kinds.push("name");
+        }
+        if !self.siblings.is_empty() {
+            kinds.push("siblings");
+        }
+        if !self.setup.is_empty() {
+            kinds.push("setup");
+        }
+        kinds
+    }
+}
+
 pub fn parse(reply: &str) -> Option<Hint> {
     let start = reply.find('{')?;
     let end = reply.rfind('}')?;

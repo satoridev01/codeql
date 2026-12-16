@@ -568,12 +568,17 @@ fn run_group(
         // The request with its other fields repaired from the framework's own message.
         let repaired: Option<Candidate>;
         let mut session = Session::new(sandbox.as_mut(), candidate, progress, "original");
+        // What changed the outcome, for the exploit recipes the engine learns.
+        let mut enabled_by: Vec<String> = Vec::new();
         // A handler that authenticates its caller refuses the attack without a session: the
         // program's own registration and login open one first.
         if candidate.auth.starts_with("extractor:") {
             if let Some(plan) = &signin_plan {
                 match session.sign_in(plan) {
-                    Ok(()) => progress.debug(format!("signed in through {}", plan.describe())),
+                    Ok(()) => {
+                        progress.debug(format!("signed in through {}", plan.describe()));
+                        enabled_by.push("sign-in".to_string());
+                    }
                     Err(error) => progress.debug(error),
                 }
             }
@@ -584,6 +589,7 @@ fn run_group(
         // the route does not accept.
         if exploitation.outcome == "not-reproduced" && session.auth.is_empty() && session.answered_with(&[401, 403]) {
             let mut signed = false;
+            let mut via = "sign-in";
             if let Some(plan) = &signin_plan {
                 match session.sign_in(plan) {
                     Ok(()) => {
@@ -600,6 +606,7 @@ fn run_group(
                 session.auth = crate::signin::token_headers();
                 session.privileges = Some(crate::signin::Privilege::High);
                 signed = true;
+                via = "seeded-token";
             }
             if !signed {
                 // A token the program generated at its first start and wrote for its own
@@ -610,10 +617,14 @@ fn run_group(
                     session.privileges = Some(crate::signin::Privilege::High);
                     session.written_token = true;
                     signed = true;
+                    via = "written-token";
                 }
             }
             if signed {
                 let (retried, retried_hit) = exploit::verify(&mut session);
+                if retried.is_verified() {
+                    enabled_by.push(via.to_string());
+                }
                 exploitation = retried;
                 hit = retried_hit;
             }
@@ -641,6 +652,7 @@ fn run_group(
                     if retried.is_verified() {
                         exploitation = retried;
                         hit = retried_hit;
+                        enabled_by.push("re-encode".to_string());
                     } else {
                         session.candidate = candidate;
                     }
@@ -675,6 +687,7 @@ fn run_group(
                 if retried.is_verified() {
                     exploitation = retried;
                     hit = retried_hit;
+                    enabled_by.push("repair-fields".to_string());
                 } else {
                     session.candidate = previous;
                 }
@@ -709,6 +722,7 @@ fn run_group(
                     exploitation = retried;
                     hit = retried_hit;
                     switched = true;
+                    enabled_by.push("configuration-switch".to_string());
                     let precondition = crate::switches::precondition(&switches);
                     exploitation.how = Some(match exploitation.how.take() {
                         Some(how) => format!("{how}; {precondition}"),
@@ -728,6 +742,7 @@ fn run_group(
                 let answered = exploit::answer_to_harmless(&mut session).unwrap_or_default();
                 let hint = crate::hint::ask(root, candidate, &answered, model);
                 let shaped = hint.as_ref().and_then(|hint| crate::hint::apply(candidate, hint));
+                let kinds = hint.as_ref().map(crate::hint::Hint::kinds).unwrap_or_default();
                 hints += 1;
                 if let Some(shaped) = shaped {
                     session.setup = hint.map(|hint| hint.setup.iter().map(crate::hint::Setup::request).collect()).unwrap_or_default();
@@ -746,6 +761,8 @@ fn run_group(
                         exploitation.how = exploitation.how.take().map(|how| {
                             format!("{how}; the request's shape (route, input, other fields) was suggested by a model after the built-in shapes did not reach the sink")
                         });
+                        enabled_by.push("model-hint".to_string());
+                        enabled_by.extend(kinds.iter().map(|kind| format!("hint:{kind}")));
                     } else {
                         session.candidate = candidate;
                         session.setup.clear();
@@ -765,6 +782,9 @@ fn run_group(
             for switch in &switches {
                 session.sandbox.remove_env(&switch.name);
             }
+        }
+        if exploitation.is_verified() {
+            exploitation.enabled_by = enabled_by;
         }
         progress.event("candidate_finished", Some(&candidate.fingerprint), Some(&exploitation.outcome), Some(candidate_started.elapsed()));
         stopped_after_first = options.until_first && exploitation.is_verified();

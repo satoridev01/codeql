@@ -618,6 +618,14 @@ class Pipeline:
             elif outcome == "not-reproduced":
                 reason = "the requests sent did not reproduce it"
             fix = item.get("fix") if isinstance(item.get("fix"), dict) else None
+            if outcome == "verified":
+                try:
+                    executable = recipes.record_exploit(recipes.exploit_book_path(self.recipe_book()), item, job.name)
+                except OSError:
+                    executable = None
+                if executable:
+                    self.emit("exploit_recipe_executable", repository=job.name, **{"class": item.get("class")},
+                              recipe=executable, reason="seen verified in %d independent repositories" % recipes.EXECUTABLE_AFTER)
             if outcome == "verified" and fix is not None:
                 fixes[str(fix.get("outcome"))] += 1
                 shown = [str(recipe) for recipe in fix.get("recipes") or []]
@@ -634,6 +642,8 @@ class Pipeline:
                       fix=(fix or {}).get("outcome") if outcome == "verified" else None,
                       recipes=list((fix or {}).get("recipes") or []) or None if outcome == "verified" else None,
                       oracle=exploitation.get("oracle"), tried=exploitation.get("tried"),
+                      enabled_by=list(exploitation.get("enabled_by") or []) or None if outcome == "verified" else None,
+                      spelling=exploitation.get("spelling") if outcome == "verified" else None,
                       auth=item.get("auth") if str(item.get("auth") or "").startswith("extractor:") else None)
         job.verified = [item for item in driven
                         if isinstance(item.get("exploitation"), dict) and item["exploitation"].get("outcome") == "verified"]

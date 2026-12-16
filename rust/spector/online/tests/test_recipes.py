@@ -125,6 +125,28 @@ class LearnedBookTest(unittest.TestCase):
         self.assertEqual(recipes.crates_of(noisy), ["axum"])
         self.assertIn("untrusted_proposal", recipes.novelty_prompt(BUILTIN[0], BUILTIN))
 
+    def test_what_verified_a_finding_becomes_an_exploit_recipe(self):
+        book = recipes.exploit_book_path(self.book)
+
+        def finding(spelling, enabled_by):
+            return {"class": "path-traversal", "entry": {"kind": "http"}, "input": {"location": "json"},
+                    "sink": {"api": "std::fs::read"},
+                    "exploitation": {"outcome": "verified", "privileges": "low", "spelling": spelling,
+                                     "oracle": "canary-file-read", "enabled_by": enabled_by}}
+
+        self.assertIsNone(recipes.record_exploit(book, finding("dot-dot", ["sign-in", "repair-fields"]), "o/one"))
+        self.assertIsNone(recipes.record_exploit(book, finding("dot-dot", ["sign-in"]), "O/One"), "the same repository")
+        key = recipes.record_exploit(book, finding("absolute", ["sign-in"]), "o/two")
+        self.assertIsNotNone(key)
+        entry = json.loads(book.read_text())["exploits"][key]
+        self.assertEqual(entry["maturity"], "executable")
+        self.assertEqual(entry["operators"], {"sign-in": 3, "repair-fields": 1})
+        self.assertEqual(entry["spellings"], {"dot-dot": 2, "absolute": 1})
+        self.assertEqual(len(entry["repositories"]), 2)
+        self.assertNotIn("o/one", book.read_text(), "a recipe never names a repository")
+        self.assertEqual(entry["signature"], {"class": "path-traversal", "entry": "http", "input": "json",
+                                              "sink": "std::fs::read", "session": "yes"})
+
     def test_the_built_in_book_is_found_beside_the_package(self):
         ids = [recipe["id"] for recipe in recipes.builtin_recipes()]
         self.assertIn("ssrf-revalidate-redirects", ids)

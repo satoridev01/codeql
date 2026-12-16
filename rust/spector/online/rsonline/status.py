@@ -110,6 +110,8 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
     queued_databases: Dict[str, List[str]] = {}
     build_by_database: Dict[str, Counter] = defaultdict(Counter)
     logs: List[Dict[str, Any]] = []
+    #: What changed the outcome of the verified findings: operator -> findings.
+    enablers: Counter = Counter()
     #: What the engine learned: [outcome, class, recipe, repository, why].
     learning: List[List[str]] = []
     windows = {"count": 0, "total": 0, "kept": 0}
@@ -203,10 +205,12 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
             key = (repository, str(event.get("fingerprint")))
             entry = findings.setdefault(key, {"repository": repository})
             entry.update({name: event[name] for name in ("class", "severity", "outcome", "entry", "fix", "decision",
-                                                         "reason", "oracle", "recipes", "auth") if event.get(name) is not None})
+                                                         "reason", "oracle", "recipes", "auth", "enabled_by", "spelling")
+                          if event.get(name) is not None})
         elif kind == "repo_finished":
             outcomes[str(event.get("outcome"))] += 1
-        elif kind in ("recipe_learned", "recipe_example_learned", "recipe_not_learned", "recipe_retired"):
+        elif kind in ("recipe_learned", "recipe_example_learned", "recipe_not_learned", "recipe_retired",
+                      "exploit_recipe_executable"):
             learning.append([kind.replace("recipe_", "").replace("_", " "), str(event.get("class")), str(event.get("recipe")),
                              str(event.get("repository")), str(event.get("reason") or "")])
         elif kind == "log" and event.get("level") in ("warning", "error"):
@@ -229,6 +233,8 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
             reasons[(family, "not reproduced (behind authentication)" if entry.get("auth") else "not reproduced")] += 1
         if entry.get("outcome") == "verified":
             verified.append(entry)
+            for operator in entry.get("enabled_by") or ["built-in request"]:
+                enablers[str(operator)] += 1
             finding_table[family]["fix:%s" % entry.get("fix")] += 1
             for key in ("all", family):
                 fix_rate[key][0] += 1
@@ -263,6 +269,7 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
         "fix_rate": {key: {"verified": counts[0], "proven": counts[1]} for key, counts in sorted(fix_rate.items())},
         "recipes": {name: {"shown": counts[0], "proven": counts[1]} for name, counts in sorted(recipes.items())},
         "learning": learning,
+        "enablers": dict(enablers.most_common()),
         "reasons": [[family, reason, count] for (family, reason), count in reasons.most_common(25)],
         "builds": dict(builds.most_common()),
         "build_errors": [[error, count] for error, count in build_errors.most_common(15)],
@@ -355,6 +362,9 @@ def render(summary: Dict[str, Any]) -> str:
     if summary.get("recipes"):
         lines.append("FIX RECIPES (shown to the model for a verified finding, fix proven)")
         lines += _table([[name, table["shown"], table["proven"]] for name, table in summary["recipes"].items()])
+    if summary.get("enablers"):
+        lines.append("")
+        lines.append("WHAT ENABLED THE VERIFIED FINDINGS (operator: findings): %s" % summary["enablers"])
     if summary.get("learning"):
         lines.append("")
         lines.append("WHAT THE ENGINE LEARNED (recipe proposals of proven, reviewed fixes: outcome, class, recipe, from, why)")

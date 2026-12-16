@@ -14,6 +14,7 @@ One book is shared by every pass on the host; updates hold an exclusive lock on 
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -258,3 +259,68 @@ def record(path: Path, shown: Sequence[str], proven: bool) -> List[str]:
                 kept.append(recipe)
         book["recipes"] = kept
     return retired
+
+
+# -- exploit recipes ------------------------------------------------------------------------
+#
+# What made a verification succeed, by the structure of the finding: the remedies the verifier
+# applied and the kinds of change a model suggested (`enabled_by`), and the attack's spelling.
+# Keyed by a signature that names no repository, route, parameter or payload: the class, how
+# the input arrives, the sink's API and whether a session was needed. A signature seen in two
+# independent repositories is `executable`: the adapter tries what verified it first.
+
+#: Independent repositories a signature needs before the adapter acts on it.
+EXECUTABLE_AFTER = 2
+
+
+def exploit_book_path(recipe_book: Path) -> Path:
+    return Path(recipe_book).with_name("learned-exploits.json")
+
+
+def signature_of(finding: Mapping[str, Any]) -> Dict[str, str]:
+    entry = finding.get("entry") if isinstance(finding.get("entry"), Mapping) else {}
+    sink = finding.get("sink") if isinstance(finding.get("sink"), Mapping) else {}
+    plan = finding.get("input") if isinstance(finding.get("input"), Mapping) else {}
+    exploitation = finding.get("exploitation") if isinstance(finding.get("exploitation"), Mapping) else {}
+    return {
+        "class": str(finding.get("class") or ""),
+        "entry": str(entry.get("kind") or ""),
+        "input": str(plan.get("location") or ""),
+        "sink": str(sink.get("api") or ""),
+        "session": "yes" if exploitation.get("privileges") else "no",
+    }
+
+
+def signature_key(signature: Mapping[str, str]) -> str:
+    return "|".join("%s=%s" % (name, signature[name]) for name in sorted(signature))
+
+
+def record_exploit(path: Path, finding: Mapping[str, Any], repository: str) -> Optional[str]:
+    """Counts what verified `finding` under its signature. The signature's key when it became
+    executable with this finding, else `None`."""
+    exploitation = finding.get("exploitation") if isinstance(finding.get("exploitation"), Mapping) else {}
+    if exploitation.get("outcome") != "verified":
+        return None
+    signature = signature_of(finding)
+    if not signature["class"] or not signature["sink"]:
+        return None
+    key = signature_key(signature)
+    with _locked(Path(path)) as book:
+        entry = book.setdefault("exploits", {}).setdefault(key, {
+            "signature": signature, "operators": {}, "spellings": {}, "oracles": {}, "repositories": [],
+            "verified": 0, "maturity": "guidance",
+        })
+        entry["verified"] += 1
+        for operator in exploitation.get("enabled_by") or []:
+            entry["operators"][str(operator)] = entry["operators"].get(str(operator), 0) + 1
+        for name, value in (("spellings", exploitation.get("spelling")), ("oracles", exploitation.get("oracle"))):
+            if value:
+                entry[name][str(value)] = entry[name].get(str(value), 0) + 1
+        # Repositories are counted, never named in the recipe: a digest tells them apart.
+        digest = hashlib.sha256(repository.lower().encode("utf-8")).hexdigest()[:12]
+        if digest not in entry["repositories"]:
+            entry["repositories"].append(digest)
+        if entry["maturity"] == "guidance" and len(entry["repositories"]) >= EXECUTABLE_AFTER:
+            entry["maturity"] = "executable"
+            return key
+    return None

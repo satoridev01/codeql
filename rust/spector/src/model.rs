@@ -321,6 +321,16 @@ pub struct Exploitation {
     /// `high` (the program's administrator, or its own access token); none without a session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub privileges: Option<String>,
+    /// What changed the outcome, beyond the built-in request: the remedies the verifier applied
+    /// (`sign-in`, `seeded-token`, `written-token`, `re-encode`, `repair-fields`,
+    /// `configuration-switch`) and the kind of change a model suggested (`model-hint`, with
+    /// `hint:route`, `hint:method`, `hint:location`, `hint:name`, `hint:siblings`, `hint:setup`).
+    /// Structure only: what the engine learns its exploit recipes from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enabled_by: Vec<String>,
+    /// The spelling of the attack that verified it (`dot-dot`, `absolute`, `semicolon` ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spelling: Option<String>,
 }
 
 impl Exploitation {
@@ -337,6 +347,8 @@ impl Exploitation {
             sink_observed: false,
             poc: None,
             privileges: None,
+            enabled_by: Vec::new(),
+            spelling: None,
         }
     }
 
