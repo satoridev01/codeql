@@ -108,8 +108,6 @@ pub struct DockerSandbox {
 
 /// Seconds a service may take to accept connections.
 const SERVICE_READY: Duration = Duration::from_secs(300);
-/// A build's dependency download, at most.
-const FETCH_LIMIT: Duration = Duration::from_secs(600);
 
 /// An image of `repository` to run: one of the preferred tags when the host has it, else any
 /// tag the host has, else the first preferred tag, downloaded.
@@ -682,14 +680,15 @@ impl Sandbox for DockerSandbox {
         let remaining = |started: Instant| budget.saturating_sub(started.elapsed()).max(Duration::from_secs(30));
         if !self.fetched {
             let locked = if self.target.launch.has_lockfile { " --locked" } else { "" };
-            // Bounded on its own: a fetch holds cargo's package-cache lock, shared by every scan
-            // and build on the host, and a dependency that never arrives must not hold it.
-            let limit = remaining(started).min(FETCH_LIMIT);
-            let mut fetched = self.cargo(&format!("timeout {} cargo fetch{locked}", FETCH_LIMIT.as_secs()), true, true, limit);
-            if !fetched.ok() && !locked.is_empty() && !fetched.timed_out && fetched.code != Some(124) {
+            // The build's whole budget: a fetch may first wait for cargo's package-cache lock,
+            // which every scan and build on the host shares, and a download that crawls is
+            // aborted by the low-speed limit (`fetch_env`), never by a clock that also counts the
+            // wait. Ten minutes ended five builds an hour while they waited.
+            let mut fetched = self.cargo(&format!("cargo fetch{locked}"), true, true, remaining(started));
+            if !fetched.ok() && !locked.is_empty() && !fetched.timed_out {
                 // A lockfile that is behind the manifest is common in repositories under
                 // development; let cargo update it in the sandbox copy.
-                fetched = self.cargo(&format!("timeout {} cargo fetch", FETCH_LIMIT.as_secs()), true, true, limit);
+                fetched = self.cargo("cargo fetch", true, true, remaining(started));
             }
             if !fetched.ok() {
                 return Err(StageError::Build(format!(

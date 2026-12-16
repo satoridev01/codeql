@@ -26,11 +26,11 @@ pub const PACKS_WORK: &str = "/work/packs";
 /// Manifests whose dependencies are downloaded, shallowest first. A workspace is covered by
 /// its root manifest; the bound is for repositories that are a collection of projects.
 const MAX_MANIFESTS: usize = 24;
-/// One manifest's dependencies are given this long. A download that crawls is aborted by the
-/// low-speed limit (`fetch_env`); this bounds one that keeps moving, since a fetch holds cargo's
-/// package-cache lock, shared by every scan and build on the host. A large workspace's root
-/// takes several minutes on a slow link: five were too few.
-const FETCH_PER_MANIFEST_S: u64 = 900;
+/// One manifest's dependencies are given at most this long, as the whole fetch step is. A
+/// download that crawls is aborted by the low-speed limit (`fetch_env`); a clock of its own would
+/// also count the wait for cargo's package-cache lock, which every scan and build on the host
+/// shares, and cut downloads that never started (five minutes cut large workspaces' roots).
+const FETCH_PER_MANIFEST_S: u64 = 1800;
 
 pub struct Request<'a> {
     pub source: &'a Path,
