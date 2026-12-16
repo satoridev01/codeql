@@ -353,6 +353,7 @@ fn run_group(
     let mut remedies = 0;
     let mut serving = false;
     let mut moved = false;
+    let mut granted: Vec<String> = Vec::new();
     let mut stopped_after_first = false;
     for index in &active {
         let candidate = &file.candidates[*index];
@@ -398,6 +399,26 @@ fn run_group(
                     continue;
                 }
             }
+            if granted.len() < MAX_WRITABLE {
+                // The sandbox's root is read-only and the program runs unprivileged: a data,
+                // state or lock directory it creates outside its working tree is refused.
+                let wanted: Vec<String> = writable_directories(message)
+                    .into_iter()
+                    .filter(|directory| !granted.contains(directory))
+                    .take(MAX_WRITABLE - granted.len())
+                    .collect();
+                if !wanted.is_empty() && wanted.iter().all(|directory| sandbox.add_writable(directory.clone())) {
+                    progress.debug(format!("start remedy: writable {}", wanted.join(", ")));
+                    notes.push(format!(
+                        "`{}` was given empty writable directories it wanted outside its working tree: {}",
+                        launch.bin,
+                        wanted.iter().map(|directory| format!("`{directory}`")).collect::<Vec<_>>().join(", ")
+                    ));
+                    granted.extend(wanted);
+                    started = sandbox.start("original");
+                    continue;
+                }
+            }
             let Some((key, value)) = start_remedy(message, remedies, &provided) else { break };
             remedies += 1;
             progress.debug(format!("start remedy: setting {key} and trying again"));
@@ -437,7 +458,7 @@ fn start_remedy(message: &str, used: usize, provided: &[services::Service]) -> O
         return None;
     }
     let lower = message.to_ascii_lowercase();
-    let complains = ["environment variable", "env var", "must be set", "notpresent", "is not set", "missing"]
+    let complains = ["environment variable", "env var", "must be set", "notpresent", "is not set", "missing", "is required"]
         .iter()
         .any(|phrase| lower.contains(phrase));
     if !complains {
@@ -464,6 +485,72 @@ fn start_remedy(message: &str, used: usize, provided: &[services::Service]) -> O
         "rustspector-placeholder-0123456789abcdef".to_string()
     };
     Some((name, value))
+}
+
+/// The most directories a program is given to write into.
+const MAX_WRITABLE: usize = 4;
+/// Directories never replaced by an empty one: the system's own, and the sandbox's.
+const SYSTEM_DIRECTORIES: &[&str] = &[
+    "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/proc", "/root", "/sbin", "/sys", "/usr",
+    "/usr/bin", "/usr/lib", "/usr/local", "/usr/local/bin", "/usr/share", "/var", "/var/lib", "/var/log",
+    "/var/cache", "/opt",
+];
+const SANDBOX_DIRECTORIES: &[&str] = &["/app", "/tmp", "/src", "/cargo-home", "/target", "/work"];
+
+/// The absolute directories a program that exited wanted to write into: those its output
+/// names on a line that reports a read-only file system or a denied permission, or on one
+/// of the three lines before it (an error chain prints the cause under the operation). A
+/// file's directory is given for a file (a name with an extension), the directory itself
+/// otherwise. System directories, the sandbox's own and anything under them that the
+/// program already has are left out: giving those would replace what is there.
+fn writable_directories(output: &str) -> Vec<String> {
+    let lines: Vec<&str> = output.lines().collect();
+    let mut considered: Vec<usize> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        let refused = ["read-only file system", "os error 30", "permission denied", "os error 13"]
+            .iter()
+            .any(|phrase| lower.contains(phrase));
+        if refused {
+            considered.extend(index.saturating_sub(3)..=index);
+        }
+    }
+    considered.sort_unstable();
+    considered.dedup();
+    let mut found: Vec<String> = Vec::new();
+    for line in considered.into_iter().map(|index| lines[index]) {
+        let separators = |character: char| character.is_whitespace() || matches!(character, '"' | '\'' | '`' | ':' | ',' | '(' | ')' | '[' | ']' | '=');
+        for token in line.split(separators) {
+            let token = token.trim_end_matches(['.', ';']);
+            if !token.starts_with('/')
+                || token.len() > 200
+                || token.contains("/.")
+                || token.contains("//")
+                || !token.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/'))
+            {
+                continue;
+            }
+            let token = token.trim_end_matches('/');
+            let last = token.rsplit('/').next().unwrap_or_default();
+            let directory = if last.contains('.') { token.rsplit_once('/').map_or("", |(parent, _)| parent) } else { token };
+            let inside = |base: &&str| directory == *base || directory.starts_with(&format!("{base}/"));
+            if directory.is_empty()
+                || SYSTEM_DIRECTORIES.contains(&directory)
+                || SANDBOX_DIRECTORIES.iter().any(inside)
+                || directory.starts_with("/spector")
+                || directory.starts_with("/proc/")
+                || directory.starts_with("/sys/")
+                || directory.starts_with("/dev/")
+            {
+                continue;
+            }
+            if !found.iter().any(|known| known == directory) {
+                found.push(directory.to_string());
+            }
+        }
+    }
+    found.truncate(MAX_WRITABLE);
+    found
 }
 
 /// The directory to start the program in, when its output says a file is missing and names a
@@ -623,6 +710,26 @@ mod tests {
     }
 
     #[test]
+    fn directories_a_program_could_not_write_are_given() {
+        // The operation and its cause on different lines (an error chain).
+        let chained = "Error: creating /var/lib/tugport and /etc/tugport\n\nCaused by:\n    Read-only file system (os error 30)";
+        assert_eq!(writable_directories(chained), vec!["/var/lib/tugport", "/etc/tugport"]);
+        // A file: its directory.
+        let lock = "aifw-api: singleton lock unavailable: could not open lockfile /var/run/aifw-api.lock: Read-only file system (os error 30)";
+        assert_eq!(writable_directories(lock), vec!["/var/run"]);
+        // Any language: only the path and the cause matter.
+        assert_eq!(writable_directories("Error: não consegui criar /data\n\nCaused by:\n    Read-only file system (os error 30)"), vec!["/data"]);
+        // System and sandbox directories, and the program's own, are never replaced.
+        assert!(writable_directories("open /etc/app.conf: Permission denied (os error 13)").is_empty());
+        assert!(writable_directories("cannot create the data folder /spector-bin/data\nCaused by:\n    Read-only file system (os error 30)").is_empty());
+        assert!(writable_directories("mkdir /app/data: Read-only file system").is_empty());
+        assert!(writable_directories("open /var/../etc/x: Read-only file system").is_empty());
+        // A path far from the refusal is not a directory the program wanted.
+        assert!(writable_directories("serving /static from /srv/www\n\n\n\nfailed: Read-only file system").is_empty());
+        assert!(writable_directories("Error: /data/db is not a directory").is_empty());
+    }
+
+    #[test]
     fn remedies_only_a_named_missing_variable() {
         let (key, value) = start_remedy("thread 'main' panicked: JWT_SECRET must be set: NotPresent", 0, &[]).unwrap();
         assert_eq!(key, "JWT_SECRET");
@@ -632,6 +739,9 @@ mod tests {
         assert!(start_remedy("Address already in use (os error 98)", 0, &[]).is_none());
         assert!(start_remedy("API_KEY must be set", MAX_START_REMEDIES, &[]).is_none());
         assert!(start_remedy("the configuration is missing", 0, &[]).is_none());
+        let (key, _) = start_remedy("ogit: config error: OSTORE_TOKEN is required (a scoped rw token)", 0, &[]).unwrap();
+        assert_eq!(key, "OSTORE_TOKEN");
+        assert!(start_remedy("error: the following required arguments were not provided:\n  --config <CONFIG>", 0, &[]).is_none());
         let with_database = [services::Service::Postgres];
         let (_, value) = start_remedy("environment variable not found: DATABASE_URL", 0, &with_database).unwrap();
         assert!(value.starts_with("postgres://"), "a provided database answers the variable: {value}");

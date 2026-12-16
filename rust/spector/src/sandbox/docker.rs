@@ -44,6 +44,7 @@ RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
       iputils-ping dnsutils netcat-openbsd traceroute whois iproute2 procps file zip unzip xz-utils jq \
       wget openssl sqlite3 \
+      libdbus-1-dev libasound2-dev libudev-dev libheif-dev \
  && rm -rf /var/lib/apt/lists/*
 "#;
 
@@ -67,6 +68,8 @@ pub struct DockerSandbox {
     has_public_network: bool,
     /// Services that are up beside the program.
     services: Vec<Service>,
+    /// Absolute directories the program is given empty and writable (`add_writable`).
+    writable: Vec<String>,
     notes: Vec<String>,
 }
 
@@ -178,6 +181,7 @@ impl DockerSandbox {
             fetched: false,
             has_public_network: false,
             services: Vec::new(),
+            writable: Vec::new(),
             notes: Vec::new(),
         })
     }
@@ -422,8 +426,14 @@ impl DockerSandbox {
                 "-w", &self.package_dir("/src"),
                 &self.image, "sh", "-c",
                 // The image's own toolchain is used whatever the project pins: a pinned
-                // toolchain would have to be downloaded, and the build has no network.
-                &format!("export RUSTUP_TOOLCHAIN=\"$RUST_VERSION\"; {script}"),
+                // toolchain would have to be downloaded, and the build has no network. On
+                // an ARM host the code is compiled for its CPU: crates with inline assembly
+                // for its extensions (half-precision arithmetic, in machine-learning crates)
+                // do not assemble for the baseline target, and the program only runs here.
+                &format!(
+                    "export RUSTUP_TOOLCHAIN=\"$RUST_VERSION\"; \
+                     case \"$(uname -m)\" in aarch64|arm64) export RUSTFLAGS=\"-C target-cpu=native\";; esac; {script}"
+                ),
             ]
             .iter()
             .map(|arg| (*arg).to_string()),
@@ -633,6 +643,10 @@ impl Sandbox for DockerSandbox {
             .iter()
             .map(|arg| (*arg).to_string()),
         );
+        for directory in &self.writable {
+            args.push("--tmpfs".to_string());
+            args.push(tmpfs(directory, "64m", false));
+        }
         let mut environment = base_env(APP_PORT, "0.0.0.0");
         for (key, value) in &self.target.env {
             if !environment.iter().any(|(known, _)| known == key) {
@@ -704,6 +718,13 @@ impl Sandbox for DockerSandbox {
 
     fn set_workdir(&mut self, directory: String) {
         self.target.workdir = Some(directory);
+    }
+
+    fn add_writable(&mut self, directory: String) -> bool {
+        if !self.writable.contains(&directory) {
+            self.writable.push(directory);
+        }
+        true
     }
 
     fn take_notes(&mut self) -> Vec<String> {

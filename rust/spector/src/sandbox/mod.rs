@@ -152,6 +152,13 @@ pub trait Sandbox {
     /// start on, instead of its package's.
     fn set_workdir(&mut self, directory: String);
 
+    /// Gives the program an empty, writable directory at this absolute path from the next
+    /// start on: one it wanted to create or write into outside its working tree. Returns
+    /// whether the runtime can; one that runs the program on the host cannot.
+    fn add_writable(&mut self, _directory: String) -> bool {
+        false
+    }
+
     /// Whether the started program is still running.
     fn alive(&mut self) -> bool;
 
@@ -260,6 +267,22 @@ pub fn missing_inputs(output: &str, root: &str) -> Vec<MissingInput> {
             if let Some((path, tail)) = rest.split_once('`') {
                 if tail.contains("No such file or directory") {
                     add(path, false);
+                }
+            }
+        }
+        // `include_dir!`: `= help: message: "/src/server/../web/dist" is not a directory`
+        if let Some(rest) = line.split("message: \"").nth(1) {
+            if let Some((path, tail)) = rest.split_once('"') {
+                if tail.trim_start().starts_with("is not a directory") {
+                    add(path, true);
+                }
+            }
+        }
+        // `sqlx::migrate!`: `error canonicalizing migration directory /src/api/../migrations: No such file …`
+        if let Some(rest) = line.split("migration directory ").nth(1) {
+            if let Some((path, tail)) = rest.split_once(": ") {
+                if tail.contains("No such file or directory") {
+                    add(path, true);
                 }
             }
         }
@@ -379,6 +402,18 @@ mod tests {
             ]
         );
         assert!(missing_inputs("error[E0432]: unresolved import", "/src").is_empty());
+    }
+
+    #[test]
+    fn directories_that_include_dir_and_sqlx_migrations_want_are_found() {
+        let output = "error: proc macro panicked\n    = help: message: \"/src/crates/server/../../ui/dist\" is not a directory\nerror: error canonicalizing migration directory /src/backend/crates/api/../../migrations: No such file or directory (os error 2)\n    = help: message: \"/etc/../x\" is not a directory\n";
+        assert_eq!(
+            missing_inputs(output, "/src"),
+            vec![
+                MissingInput { path: "ui/dist".to_string(), directory: true },
+                MissingInput { path: "backend/migrations".to_string(), directory: true },
+            ]
+        );
     }
 
     #[test]
