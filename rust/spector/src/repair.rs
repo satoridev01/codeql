@@ -1,0 +1,170 @@
+//! Repairing the other fields of a request from what the framework said was wrong with them.
+//!
+//! A handler's extractor rejects a body or a query that does not deserialize into its type
+//! (axum answers 400 or 422 with serde's message), and the attack never reaches the code it
+//! aims at. The message names what to change: a missing field, the variants an enum allows,
+//! the type a value must have, with the column of the body it was found at, which points at
+//! the field in the body the verifier built itself. Only the other fields change; the input
+//! the attack goes through never does.
+
+use crate::model::{Candidate, InputLocation, Sibling};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    Missing(String),
+    Variant { expected: Vec<String>, column: Option<usize> },
+    Type { expected: String, column: Option<usize> },
+}
+
+/// The names between backticks in `text`.
+fn quoted(text: &str) -> Vec<String> {
+    text.split('`').skip(1).step_by(2).map(str::to_string).collect()
+}
+
+fn column_of(text: &str) -> Option<usize> {
+    let rest = text.split(" column ").nth(1)?;
+    rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
+}
+
+/// What a serde message (in an axum rejection or any other answer) says is wrong.
+pub fn problems(answer: &str) -> Vec<Problem> {
+    let mut found = Vec::new();
+    for line in answer.lines() {
+        if let Some(rest) = line.split("missing field `").nth(1) {
+            if let Some(name) = rest.split('`').next().filter(|name| !name.is_empty()) {
+                found.push(Problem::Missing(name.to_string()));
+            }
+        }
+        if let Some(rest) = line.split("unknown variant `").nth(1) {
+            let expected: Vec<String> = rest.split_once("expected").map(|(_, list)| quoted(list)).unwrap_or_default();
+            if !expected.is_empty() {
+                found.push(Problem::Variant { expected, column: column_of(line) });
+            }
+        }
+        if let Some(rest) = line.split("invalid type: ").nth(1) {
+            if let Some((_, expected)) = rest.split_once(", expected ") {
+                let expected = expected.split(" at line").next().unwrap_or(expected).trim().to_string();
+                found.push(Problem::Type { expected, column: column_of(line) });
+            }
+        }
+    }
+    found
+}
+
+/// The key of the JSON object `body` whose value the 1-based `column` falls in or right after.
+pub fn field_at(body: &str, column: usize) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    let mut index = 0;
+    while let Some(at) = body[index..].find('"') {
+        let start = index + at + 1;
+        let Some(length) = body[start..].find('"') else { break };
+        let key = &body[start..start + length];
+        let after = start + length + 1;
+        if body[after..].trim_start().starts_with(':') && after <= column {
+            best = Some((after, key.to_string()));
+        }
+        index = after;
+    }
+    best.map(|(_, key)| key)
+}
+
+/// The type a sibling must be declared with for a value of `expected` to be sent.
+fn type_for(expected: &str) -> Option<&'static str> {
+    let expected = expected.to_ascii_lowercase();
+    if ["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "integer"].iter().any(|word| expected.contains(word)) {
+        Some("u32")
+    } else if expected.contains("f32") || expected.contains("f64") || expected.contains("float") || expected.contains("number") {
+        Some("f64")
+    } else if expected.contains("bool") {
+        Some("bool")
+    } else if expected.contains("sequence") || expected.contains("array") {
+        Some("Vec<String>")
+    } else if expected.contains("map") || expected.contains("struct") {
+        Some("HashMap<String, String>")
+    } else if expected.contains("string") {
+        Some("String")
+    } else {
+        None
+    }
+}
+
+/// The candidate with its other fields repaired as `answer` asks, for the request whose body
+/// was `sent`; `None` when the answer asks for nothing that can be changed (or for a change
+/// to the input the attack goes through).
+pub fn repair(candidate: &Candidate, sent: Option<&str>, answer: &str) -> Option<Candidate> {
+    let mut shaped = candidate.clone();
+    let plan = shaped.input.as_mut()?;
+    let input = plan.names.first().cloned().unwrap_or_default();
+    let location = match plan.location {
+        InputLocation::Json | InputLocation::Form | InputLocation::Query => plan.location,
+        _ => return None,
+    };
+    let mut changed = false;
+    for problem in problems(answer) {
+        match problem {
+            Problem::Missing(name) => {
+                if name != input && !plan.siblings.iter().any(|sibling| sibling.name == name) {
+                    plan.siblings.push(Sibling { location, name, ty: "String".to_string(), value: None });
+                    changed = true;
+                }
+            }
+            Problem::Variant { expected, column } => {
+                let field = column.and_then(|column| sent.and_then(|body| field_at(body, column)));
+                if field.as_deref() == Some(input.as_str()) {
+                    return None;
+                }
+                // The field the column points at, else the first other field still sent by type.
+                let target = plan.siblings.iter_mut().find(|sibling| match &field {
+                    Some(field) => &sibling.name == field,
+                    None => sibling.value.is_none() && !matches!(sibling.ty.as_str(), "String" | "&str" | "bool"),
+                });
+                if let (Some(target), Some(first)) = (target, expected.first()) {
+                    if target.value.as_deref() != Some(first.as_str()) {
+                        target.value = Some(first.clone());
+                        changed = true;
+                    }
+                }
+            }
+            Problem::Type { expected, column } => {
+                let Some(field) = column.and_then(|column| sent.and_then(|body| field_at(body, column))) else { continue };
+                if field == input {
+                    return None;
+                }
+                let (Some(ty), Some(target)) = (type_for(&expected), plan.siblings.iter_mut().find(|sibling| sibling.name == field)) else {
+                    continue;
+                };
+                if target.ty != ty || target.value.is_some() {
+                    target.ty = ty.to_string();
+                    target.value = None;
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed.then_some(shaped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_what_serde_said() {
+        let answer = "Failed to deserialize the JSON body into the target type: missing field `project_id` at line 1 column 40";
+        assert_eq!(problems(answer), vec![Problem::Missing("project_id".to_string())]);
+        let variant = "Failed to deserialize the JSON body into the target type: kind: unknown variant `spector`, expected one of `full`, `incremental` at line 1 column 31";
+        assert_eq!(
+            problems(variant),
+            vec![Problem::Variant { expected: vec!["full".to_string(), "incremental".to_string()], column: Some(31) }]
+        );
+        let typed = "invalid type: string \"spector\", expected u32 at line 1 column 26";
+        assert_eq!(problems(typed), vec![Problem::Type { expected: "u32".to_string(), column: Some(26) }]);
+    }
+
+    #[test]
+    fn a_column_points_at_the_field_the_verifier_sent() {
+        let body = r#"{"kind":"spector","path":"../x","limit":"spector"}"#;
+        assert_eq!(field_at(body, 17).as_deref(), Some("kind"));
+        assert_eq!(field_at(body, 49).as_deref(), Some("limit"));
+    }
+}

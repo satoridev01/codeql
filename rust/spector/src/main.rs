@@ -20,6 +20,7 @@ mod model;
 mod online;
 mod progress;
 mod project;
+mod repair;
 mod report;
 mod routes;
 mod sandbox;

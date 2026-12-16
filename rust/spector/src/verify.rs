@@ -531,6 +531,8 @@ fn run_group(
         let rescued: Option<Candidate>;
         // The same request with the other body encoding, after a 415.
         let reencoded: Option<Candidate>;
+        // The request with its other fields repaired from the framework's own message.
+        let repaired: Option<Candidate>;
         let mut session = Session::new(sandbox.as_mut(), candidate, progress, "original");
         // A handler that authenticates its caller refuses the attack without a session: the
         // program's own registration and login open one first.
@@ -596,6 +598,39 @@ fn run_group(
                     } else {
                         session.candidate = candidate;
                     }
+                }
+            }
+        }
+        if exploitation.outcome == "not-reproduced" && session.answered_with(&[400, 422]) {
+            // The body or the query did not deserialize: what the framework said is wrong with
+            // the other fields is repaired, a round at a time.
+            let mut shaped = session.candidate.clone();
+            let mut rounds = 0;
+            for _ in 0..4 {
+                let Some(spec) = exploit::harmless_request(&shaped, &session.auth) else { break };
+                let answer = session.sandbox.send(&spec);
+                if !matches!(answer.status, 400 | 422) {
+                    break;
+                }
+                match crate::repair::repair(&shaped, spec.body.as_deref(), &answer.body) {
+                    Some(next) => {
+                        shaped = next;
+                        rounds += 1;
+                    }
+                    None => break,
+                }
+            }
+            if rounds > 0 {
+                progress.debug(format!("answered 400/422: other fields repaired in {rounds} round(s) from the framework's message"));
+                repaired = Some(shaped);
+                let previous = session.candidate;
+                session.candidate = repaired.as_ref().unwrap_or(candidate);
+                let (retried, retried_hit) = exploit::verify(&mut session);
+                if retried.is_verified() {
+                    exploitation = retried;
+                    hit = retried_hit;
+                } else {
+                    session.candidate = previous;
                 }
             }
         }
