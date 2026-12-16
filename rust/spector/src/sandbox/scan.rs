@@ -26,9 +26,11 @@ pub const PACKS_WORK: &str = "/work/packs";
 /// Manifests whose dependencies are downloaded, shallowest first. A workspace is covered by
 /// its root manifest; the bound is for repositories that are a collection of projects.
 const MAX_MANIFESTS: usize = 24;
-/// One manifest's dependencies are given this long: a fetch that outlasts it holds cargo's
-/// package-cache lock, shared by every scan and build on the host.
-const FETCH_PER_MANIFEST_S: u64 = 300;
+/// One manifest's dependencies are given this long. A download that crawls is aborted by the
+/// low-speed limit (`fetch_env`); this bounds one that keeps moving, since a fetch holds cargo's
+/// package-cache lock, shared by every scan and build on the host. A large workspace's root
+/// takes several minutes on a slow link: five were too few.
+const FETCH_PER_MANIFEST_S: u64 = 900;
 
 pub struct Request<'a> {
     pub source: &'a Path,
@@ -212,7 +214,9 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
                  cargo metadata --no-deps --offline --format-version 1 --manifest-path \"$manifest\" 2>/dev/null \
                    | grep -o '\"manifest_path\":\"[^\"]*\"' | sed 's/^\"manifest_path\":\"//; s/\"$//; s|^/src/|./|' >> /tmp/members; \
              else \
-                 echo \"$manifest: $(grep -m1 -A2 '^error' /tmp/fetch.err | tr '\\n' ' ' | cut -c1-300)\" >> /tmp/failed; \
+                 code=$?; \
+                 if [ \"$code\" = 124 ]; then echo \"$manifest: the download did not finish within {FETCH_PER_MANIFEST_S} s\" >> /tmp/failed; \
+                 else echo \"$manifest: $(grep -m1 -A2 '^error' /tmp/fetch.err | tr '\\n' ' ' | cut -c1-300)\" >> /tmp/failed; fi; \
              fi; \
          done < /tmp/manifests; \
          echo \"{FETCH_SUMMARY} manifests=$(($(wc -l < /tmp/manifests))) failed=$(($(wc -l < /tmp/failed)))\" >&2; \
