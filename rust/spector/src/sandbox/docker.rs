@@ -92,8 +92,11 @@ pub struct DockerSandbox {
     files_started: bool,
     /// How many times the application container moved to a new name (`app_name`).
     app_generation: usize,
-    /// Application containers whose removal did not finish when it was asked for.
+    /// Containers whose removal did not finish when it was asked for, or whose names a
+    /// slow daemon held: the teardown removes them.
     stale_apps: Vec<String>,
+    /// The marker container's name (`start_marker` may move it to a fresh one).
+    marker_name: String,
     /// A registered Satori callback host the marker also answers under.
     callback_host: Option<String>,
     notes: Vec<String>,
@@ -127,8 +130,13 @@ fn name_in_use(output: &str) -> bool {
 /// The state of the container `name` (`running`, `exited`, `created`, …); `None` when there
 /// is none, or when the daemon does not answer.
 fn container_status(name: &str) -> Option<String> {
-    let state = docker(&["inspect", "-f", "{{.State.Status}}", name], None, QUICK);
-    state.ok().then(|| state.out().trim().to_string())
+    let state = docker(&["inspect", "-f", "{{.State.Status}}", name], None, SLOW);
+    if state.ok() {
+        return Some(state.out().trim().to_string());
+    }
+    // A daemon that did not answer says nothing about the container: it may well exist.
+    let gone = state.combined().contains("No such object") || state.combined().contains("No such container");
+    (!gone).then(|| "unknown".to_string())
 }
 
 /// Whether a container in that state was started: its program ran, whatever it did since.
@@ -210,8 +218,10 @@ const SLOW: Duration = Duration::from_secs(240);
 impl DockerSandbox {
     pub fn new(target: Target, options: Options) -> Result<DockerSandbox, StageError> {
         let image = ensure_base_image()?;
+        let id = util::hex(&util::random_bytes(6));
         Ok(DockerSandbox {
-            id: util::hex(&util::random_bytes(6)),
+            marker_name: format!("rustspector-marker-{id}"),
+            id,
             image,
             target,
             options,
@@ -394,7 +404,7 @@ impl DockerSandbox {
     }
 
     fn start_marker(&mut self) -> Result<(), StageError> {
-        let mut args = vec!["run".to_string(), "-d".to_string(), "--name".to_string(), self.name("marker")];
+        let mut args = vec!["run".to_string(), "-d".to_string(), "--name".to_string(), "MARKER-NAME".to_string()];
         args.extend(self.labels());
         args.extend(
             [
@@ -406,12 +416,31 @@ impl DockerSandbox {
             .iter()
             .map(|arg| (*arg).to_string()),
         );
-        if let Err(failure) = run_detached(&args, &self.name("marker")) {
+        // A name the busy daemon still holds is left to the teardown; the marker starts under
+        // the next one.
+        let mut started = Err(String::new());
+        for generation in 0..3 {
+            let name = match generation {
+                0 => self.name("marker"),
+                generation => format!("{}-{generation}", self.name("marker")),
+            };
+            args[3] = name.clone();
+            started = run_detached(&args, &name);
+            match &started {
+                Ok(()) => {
+                    self.marker_name = name;
+                    break;
+                }
+                Err(failure) if name_in_use(failure) || failure.contains("time limit") => self.stale_apps.push(name),
+                Err(_) => break,
+            }
+        }
+        if let Err(failure) = started {
             return Err(StageError::Infrastructure(format!("could not start the marker service: {failure}")));
         }
         if self.has_public_network {
             let connected = docker(
-                &["network", "connect", "--alias", PUBLIC_ALIAS, &self.name("pub"), &self.name("marker")],
+                &["network", "connect", "--alias", PUBLIC_ALIAS, &self.name("pub"), &self.marker_name],
                 None,
                 QUICK,
             );
@@ -966,7 +995,7 @@ impl Sandbox for DockerSandbox {
     }
 
     fn marker_paths(&mut self) -> Vec<String> {
-        let logs = docker(&["logs", &self.name("marker")], None, QUICK);
+        let logs = docker(&["logs", &self.marker_name], None, QUICK);
         marker::recorded_paths(&logs.out())
     }
 
@@ -983,7 +1012,7 @@ impl Sandbox for DockerSandbox {
             return false;
         }
         // An alias is given when a container joins a network: the marker joins again with both.
-        let (network, marker) = (self.name("net"), self.name("marker"));
+        let (network, marker) = (self.name("net"), self.marker_name.clone());
         let _ = docker(&["network", "disconnect", "-f", &network, &marker], None, QUICK);
         let joined = docker(&["network", "connect", "--alias", MARKER_ALIAS, "--alias", host, &network, &marker], None, QUICK);
         if joined.ok() {
@@ -1029,7 +1058,7 @@ impl Sandbox for DockerSandbox {
     }
 
     fn teardown(&mut self) {
-        let mut containers = vec![self.name("marker"), self.name("build"), self.name("browser"), self.name("files")];
+        let mut containers = vec![self.marker_name.clone(), self.name("build"), self.name("browser"), self.name("files")];
         containers.push(self.app_name());
         containers.extend(self.stale_apps.drain(..));
         containers.extend(Service::ALL.iter().map(|service| self.name(&format!("svc-{}", service.name()))));
