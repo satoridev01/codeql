@@ -90,6 +90,8 @@ pub struct DockerSandbox {
     browser_started: bool,
     /// The files container runs (`files_exec`).
     files_started: bool,
+    /// How many times the application container moved to a new name (`app_name`).
+    app_generation: usize,
     /// A registered Satori callback host the marker also answers under.
     callback_host: Option<String>,
     notes: Vec<String>,
@@ -206,6 +208,7 @@ impl DockerSandbox {
             writable: Vec::new(),
             browser_started: false,
             files_started: false,
+            app_generation: 0,
             callback_host: None,
             notes: Vec::new(),
         })
@@ -275,6 +278,15 @@ impl DockerSandbox {
 
     fn name(&self, kind: &str) -> String {
         format!("rustspector-{kind}-{}", self.id)
+    }
+
+    /// The application container's name. A daemon slow to remove the previous one can hold
+    /// its name for minutes; the program then starts under the next one.
+    fn app_name(&self) -> String {
+        match self.app_generation {
+            0 => self.name("app"),
+            generation => format!("{}-{generation}", self.name("app")),
+        }
     }
 
     fn target_volume(&self) -> String {
@@ -474,7 +486,7 @@ impl DockerSandbox {
     }
 
     fn exec(&self, args: &[&str], stdin: Option<&[u8]>, timeout: Duration) -> Output {
-        let app = self.name("app");
+        let app = self.app_name();
         let mut full = vec!["exec"];
         if stdin.is_some() {
             full.push("-i");
@@ -486,7 +498,7 @@ impl DockerSandbox {
 
     /// Whether the program runs: its container does, and has not recorded its exit.
     fn running(&self) -> bool {
-        let state = docker(&["inspect", "-f", "{{.State.Running}}", &self.name("app")], None, QUICK);
+        let state = docker(&["inspect", "-f", "{{.State.Running}}", &self.app_name()], None, QUICK);
         if !(state.ok() && state.out().trim() == "true") {
             return false;
         }
@@ -548,7 +560,7 @@ impl DockerSandbox {
     }
 
     fn remove_app(&self) {
-        let _ = docker(&["rm", "-f", "-v", &self.name("app")], None, SLOW);
+        let _ = docker(&["rm", "-f", "-v", &self.app_name()], None, SLOW);
     }
 }
 
@@ -690,7 +702,7 @@ impl Sandbox for DockerSandbox {
         self.ensure_networks()?;
         self.remove_app();
         self.port = None;
-        let mut args = vec!["run".to_string(), "-d".to_string(), "--name".to_string(), self.name("app")];
+        let mut args = vec!["run".to_string(), "-d".to_string(), "--name".to_string(), "APP-NAME".to_string()];
         args.extend(self.labels());
         args.extend(self.weight());
         let tmpfs = |path: &str, size: &str, exec: bool| {
@@ -742,11 +754,25 @@ impl Sandbox for DockerSandbox {
         ));
         // The previous program's container can outlive its removal when the daemon is slow to
         // answer: the run removes it and starts again.
-        if let Err(failure) = run_detached(&args, &self.name("app")) {
+        let mut started = Err(String::new());
+        for _ in 0..2 {
+            let name = self.app_name();
+            args[3] = name.clone();
+            started = run_detached(&args, &name);
+            match &started {
+                Err(failure) if name_in_use(failure) && self.app_generation < 8 => {
+                    // The old container still holds the name: leave it to the daemon (the
+                    // teardown removes every name used) and start under the next one.
+                    self.app_generation += 1;
+                }
+                _ => break,
+            }
+        }
+        if let Err(failure) = started {
             return Err(StageError::Infrastructure(format!("could not start the application container: {failure}")));
         }
         if self.has_public_network {
-            let _ = docker(&["network", "connect", &self.name("pub"), &self.name("app")], None, QUICK);
+            let _ = docker(&["network", "connect", &self.name("pub"), &self.app_name()], None, QUICK);
         }
 
         let deadline = Instant::now() + self.options.start_timeout;
@@ -935,7 +961,7 @@ impl Sandbox for DockerSandbox {
     }
 
     fn logs(&mut self) -> String {
-        let logs = docker(&["logs", "--tail", "200", &self.name("app")], None, QUICK);
+        let logs = docker(&["logs", "--tail", "200", &self.app_name()], None, QUICK);
         logs.combined()
     }
 
@@ -966,8 +992,11 @@ impl Sandbox for DockerSandbox {
     }
 
     fn teardown(&mut self) {
-        let mut containers =
-            vec![self.name("app"), self.name("marker"), self.name("build"), self.name("browser"), self.name("files")];
+        let mut containers = vec![self.name("marker"), self.name("build"), self.name("browser"), self.name("files")];
+        containers.extend((0..=self.app_generation).map(|generation| match generation {
+            0 => self.name("app"),
+            generation => format!("{}-{generation}", self.name("app")),
+        }));
         containers.extend(Service::ALL.iter().map(|service| self.name(&format!("svc-{}", service.name()))));
         self.services.clear();
         for container in containers {

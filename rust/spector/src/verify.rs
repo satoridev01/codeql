@@ -504,7 +504,12 @@ fn run_group(
             for switch in &switches {
                 session.sandbox.set_env(&switch.name, switch.value());
             }
-            if session.start("original").is_ok() {
+            let restarted = session.start("original");
+            if let Err(error) = &restarted {
+                progress.debug(format!("the program did not start with the switches: {}", util::clip(error.message(), 300)));
+                notes.push(format!("{}: the program did not start with the configuration switches set", candidate.fingerprint));
+            }
+            if restarted.is_ok() {
                 let (retried, retried_hit) = exploit::verify(&mut session);
                 if retried.is_verified() {
                     exploitation = retried;
