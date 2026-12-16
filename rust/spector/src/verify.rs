@@ -496,22 +496,19 @@ fn start_remedy(message: &str, used: usize, provided: &[services::Service]) -> O
         return None;
     }
     let lower = message.to_ascii_lowercase();
-    let complains = ["environment variable", "env var", "must be set", "notpresent", "is not set", "missing", "is required"]
-        .iter()
-        .any(|phrase| lower.contains(phrase));
+    let complains = [
+        "environment variable", "env var", "must be set", "notpresent", "is not set", "missing", "is required", "must be",
+        "invalid", "expected",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase));
     if !complains {
         return None;
     }
-    let name = message
-        .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
-        .find(|word| {
-            word.len() >= 4
-                && word.contains('_')
-                && word.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
-                && !["RUST_BACKTRACE", "SPECTOR_SINK_LOG"].contains(word)
-        })?
-        .to_string();
+    let (name, context) = named_variable(message)?;
     let value = if let Some(value) = services::value_for(provided, &name) {
+        value
+    } else if let Some(value) = shaped_value(&context) {
         value
     } else if name.contains("DATABASE_URL") || name.ends_with("_DSN") {
         "sqlite::memory:".to_string()
@@ -523,6 +520,70 @@ fn start_remedy(message: &str, used: usize, provided: &[services::Service]) -> O
         "rustspector-placeholder-0123456789abcdef".to_string()
     };
     Some((name, value))
+}
+
+/// The variable a startup failure names, with the text around it (its line and the three
+/// after it: an error chain prints the cause under the operation). A name on a line that
+/// reports an error comes before one on a warning: a program warns about optional settings
+/// before it fails on a required one.
+fn named_variable(message: &str) -> Option<(String, String)> {
+    let lines: Vec<&str> = message.lines().collect();
+    let is_name = |word: &&str| {
+        word.len() >= 4
+            && word.contains('_')
+            && word.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+            && !["RUST_BACKTRACE", "SPECTOR_SINK_LOG", "RUST_LOG"].contains(word)
+    };
+    let failing = |line: &str| {
+        let lower = line.to_ascii_lowercase();
+        ["error", "panicked", "fatal", "failed"].iter().any(|word| lower.contains(word))
+    };
+    let order: Vec<usize> = (0..lines.len()).filter(|index| failing(lines[*index])).chain(0..lines.len()).collect();
+    for index in order {
+        let words = lines[index].split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'));
+        if let Some(name) = words.into_iter().find(is_name) {
+            let context = lines[index..(index + 4).min(lines.len())].join("\n");
+            return Some((name.to_string(), context));
+        }
+    }
+    None
+}
+
+/// A value of the shape a validator's message asks for: `64 hex characters`, `32 bytes`
+/// of hex or base64, `at least 32 characters`, a URL, a number, a boolean.
+fn shaped_value(context: &str) -> Option<String> {
+    let lower = context.to_ascii_lowercase();
+    let number_before = |unit: &str| -> Option<usize> {
+        let at = lower.find(unit)?;
+        let before = lower[..at].trim_end();
+        let digits: String = before.chars().rev().take_while(|character| character.is_ascii_digit()).collect();
+        digits.chars().rev().collect::<String>().parse().ok().filter(|count: &usize| (1..=512).contains(count))
+    };
+    let hex = |count: usize| (0..count).map(|index| b"0123456789abcdef"[(index * 7 + 3) % 16] as char).collect::<String>();
+    if lower.contains("hex") {
+        let count = number_before("hex")
+            .or_else(|| number_before("bytes").map(|bytes| bytes * 2))
+            .or_else(|| number_before("characters"))
+            .unwrap_or(64);
+        return Some(hex(count));
+    }
+    if lower.contains("base64") {
+        let bytes = number_before("bytes").unwrap_or(32);
+        return Some(util::base64_encode(&vec![0x5a; bytes]));
+    }
+    if let Some(count) = number_before("characters").or_else(|| number_before("chars")).or_else(|| number_before("bytes")) {
+        return Some("s".repeat(count.max(32)));
+    }
+    if lower.contains("http://") || lower.contains("https://") || lower.contains(" url") {
+        return Some("http://127.0.0.1:9".to_string());
+    }
+    if lower.contains("true") && lower.contains("false") || lower.contains("boolean") {
+        return Some("true".to_string());
+    }
+    if lower.contains("integer") || lower.contains("a number") || lower.contains("u16") || lower.contains("u32") {
+        return Some("1".to_string());
+    }
+    None
 }
 
 /// The most directories a program is given to write into.
@@ -745,6 +806,23 @@ mod tests {
         assert_eq!(serving_subcommand("Commands:\n  migrate  Apply migrations\n  export   Write a dump\n"), None);
         assert_eq!(serving_subcommand("thread 'main' panicked: could not connect to the database"), None);
         assert_eq!(serving_subcommand("Commands:\n  serve;rm  x\n"), None, "only a plain name is ever passed");
+    }
+
+    #[test]
+    fn a_setting_gets_the_shape_its_validator_asks_for() {
+        let message = "warning: APP_REVIEWER_URL must be an http:// URL on an internal network; review disabled\nError: APP_SECRET_KEY\n\nCaused by:\n    0: the key must be 64 hex characters\n    1: Odd number of digits";
+        let (key, value) = start_remedy(message, 0, &[]).unwrap();
+        assert_eq!(key, "APP_SECRET_KEY");
+        assert_eq!(value.len(), 64);
+        assert!(value.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(shaped_value("SESSION_KEY must be 32 bytes, hex encoded").unwrap().len(), 64);
+        assert_eq!(shaped_value("JWT_SECRET must be at least 48 characters").unwrap().len(), 48);
+        assert!(shaped_value("KEY must be base64").unwrap().ends_with('='));
+        assert_eq!(util::base64_encode(b"Man"), "TWFu");
+        assert_eq!(util::base64_encode(b"Ma"), "TWE=");
+        assert_eq!(util::base64_encode(b"M"), "TQ==");
+        assert_eq!(shaped_value("FEATURE must be true or false").as_deref(), Some("true"));
+        assert!(shaped_value("something else").is_none());
     }
 
     #[test]
