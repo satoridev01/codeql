@@ -84,6 +84,57 @@ fn name_in_use(output: &str) -> bool {
     output.contains("is already in use by container") || output.contains("Conflict. The container name")
 }
 
+/// The state of the container `name` (`running`, `exited`, `created`, …); `None` when there
+/// is none, or when the daemon does not answer.
+fn container_status(name: &str) -> Option<String> {
+    let state = docker(&["inspect", "-f", "{{.State.Status}}", name], None, QUICK);
+    state.ok().then(|| state.out().trim().to_string())
+}
+
+/// Whether a container in that state was started: its program ran, whatever it did since.
+/// One that was only created never started it.
+fn was_started(status: Option<&str>) -> bool {
+    matches!(status, Some(status) if !status.is_empty() && status != "created")
+}
+
+/// Removes the container `name` and waits until the daemon has let go of its name.
+fn remove_container(name: &str) {
+    let deadline = Instant::now() + SLOW;
+    loop {
+        let _ = docker(&["rm", "-f", "-v", name], None, SLOW);
+        if container_status(name).is_none() || Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// Runs `args`, a whole `docker run -d --name <name> …` command. A daemon under load can
+/// create and start the container after the client stopped waiting for it, and a second
+/// `docker run` then fails on the name: a container this call started is kept, whatever is
+/// left under the name otherwise is removed (its removal awaited) before the next attempt.
+fn run_detached(args: &[String], name: &str) -> Result<(), String> {
+    let mut ours_may_exist = false;
+    let mut failure = String::new();
+    for _ in 0..3 {
+        let started = docker_owned(args, None, SLOW);
+        if started.ok() {
+            return Ok(());
+        }
+        failure = started.combined();
+        if started.timed_out {
+            ours_may_exist = true;
+        } else if !name_in_use(&failure) {
+            break;
+        }
+        if ours_may_exist && was_started(container_status(name).as_deref()) {
+            return Ok(());
+        }
+        remove_container(name);
+    }
+    Err(failure)
+}
+
 /// Whether a Docker daemon answers.
 pub fn available() -> bool {
     util::run(Command::new("docker").args(["info", "--format", "{{.ServerVersion}}"]), None, Duration::from_secs(20)).ok()
@@ -150,9 +201,8 @@ impl DockerSandbox {
                 args.push(format!("{key}={value}"));
             }
             args.push(image.clone());
-            let started = docker_owned(&args, None, SLOW);
-            if !started.ok() {
-                self.notes.push(format!("the {} service could not be started: {}", service.name(), util::clip(&started.combined(), 300)));
+            if let Err(failure) = run_detached(&args, &name) {
+                self.notes.push(format!("the {} service could not be started: {}", service.name(), util::clip(&failure, 300)));
                 let _ = docker(&["rm", "-f", "-v", &name], None, QUICK);
                 continue;
             }
@@ -287,14 +337,8 @@ impl DockerSandbox {
             .iter()
             .map(|arg| (*arg).to_string()),
         );
-        let mut started = docker_owned(&args, None, SLOW);
-        if !started.ok() {
-            // Once more, after removing whatever the first attempt left under that name.
-            let _ = docker(&["rm", "-f", "-v", &self.name("marker")], None, QUICK);
-            started = docker_owned(&args, None, SLOW);
-        }
-        if !started.ok() {
-            return Err(StageError::Infrastructure(format!("could not start the marker service: {}", started.combined())));
+        if let Err(failure) = run_detached(&args, &self.name("marker")) {
+            return Err(StageError::Infrastructure(format!("could not start the marker service: {failure}")));
         }
         if self.has_public_network {
             let connected = docker(
@@ -596,15 +640,10 @@ impl Sandbox for DockerSandbox {
             "cp -a /src/. /app/ && cd {} && exec /spector-bin/{variant}{arguments}",
             util::shell_quote(&self.start_dir("/app"))
         ));
-        let mut started = docker_owned(&args, None, SLOW);
-        if !started.ok() && name_in_use(&started.combined()) {
-            // The previous program's container outlived its removal (the daemon was slow to
-            // answer); remove it again and start once more.
-            self.remove_app();
-            started = docker_owned(&args, None, SLOW);
-        }
-        if !started.ok() {
-            return Err(StageError::Infrastructure(format!("could not start the application container: {}", started.combined())));
+        // The previous program's container can outlive its removal when the daemon is slow to
+        // answer: the run removes it and starts again.
+        if let Err(failure) = run_detached(&args, &self.name("app")) {
+            return Err(StageError::Infrastructure(format!("could not start the application container: {failure}")));
         }
         if self.has_public_network {
             let _ = docker(&["network", "connect", &self.name("pub"), &self.name("app")], None, QUICK);
@@ -839,6 +878,18 @@ mod tests {
         let said = "docker: Error response from daemon: Conflict. The container name \"/rustspector-app-bec8f3029763\" is already in use by container \"ce52c0\".";
         assert!(name_in_use(said));
         assert!(!name_in_use("docker: Error response from daemon: pull access denied"));
+    }
+
+    #[test]
+    fn a_container_the_daemon_started_late_is_kept() {
+        // `docker run -d` timed out, yet the daemon started the container afterwards.
+        assert!(was_started(Some("running")));
+        // Its program exited already: the caller reads why from its logs.
+        assert!(was_started(Some("exited")));
+        // Only created: it never ran, and is removed before the next attempt.
+        assert!(!was_started(Some("created")));
+        assert!(!was_started(Some("")));
+        assert!(!was_started(None));
     }
 
     #[test]
