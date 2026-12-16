@@ -10,6 +10,7 @@ fail for one common reason.
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -41,6 +42,33 @@ def read_events(root: util.PathLike, scope: str = "last") -> List[Dict[str, Any]
         return [event for event in events if float(event.get("ts") or 0) >= since]
     last = max((index for index, event in enumerate(events) if event.get("type") == "run_started"), default=0)
     return events[last:]
+
+
+_ATTACK_LINE = re.compile(r"\[verify\] [A-Z]+ \S+ -> HTTP (\d+) effect=(true|false) bound=(true|false)")
+
+
+def attack_requests(root: util.PathLike, events: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """What the attack requests of the scope's verifications were answered (from the verify
+    logs' debug lines): how many per HTTP status, how many ran the planned sink, how many
+    had their effect. Where attacks stop before the code they aim at."""
+    runs = {str(event.get("run")) for event in events if event.get("run")}
+    since = min((float(event.get("ts") or 0) for event in events), default=0.0)
+    statuses: Counter = Counter()
+    bound = effect = total = 0
+    for run in runs:
+        for log in sorted((Path(root) / state.RUNS_DIR / run / "logs").glob("*.verify.log")):
+            try:
+                if log.stat().st_mtime < since:
+                    continue
+                text = log.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for found in _ATTACK_LINE.finditer(text):
+                total += 1
+                statuses[found.group(1)] += 1
+                bound += found.group(3) == "true"
+                effect += found.group(2) == "true"
+    return {"requests": total, "statuses": dict(statuses.most_common(10)), "sink_ran": bound, "effect": effect}
 
 
 def pipeline_reason(note: str) -> str:
@@ -241,6 +269,7 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
         "rates": {"scans_per_hour": round(counters["scanned"] / hours, 1), "verified_per_hour": round(len(verified) / hours, 2)},
         "verified": sorted(verified, key=lambda entry: (str(entry.get("repository")), str(entry.get("class")))),
         "problems": logs[-15:],
+        "attacks": attack_requests(root, events),
         "resources": latest_resources,
     }
 
@@ -322,6 +351,13 @@ def render(summary: Dict[str, Any]) -> str:
     lines.append("")
     lines.append("WHY DRIVEN FINDINGS WERE NOT PROVEN (class, reason, count)")
     lines += _table(summary.get("reasons", [])) or ["  none"]
+    attacks = summary.get("attacks") or {}
+    if attacks.get("requests"):
+        lines.append("")
+        lines.append("ATTACK REQUESTS: %s sent; the planned sink ran during %s; the oracle saw the effect in %s" % (
+            attacks["requests"], attacks.get("sink_ran"), attacks.get("effect")))
+        lines.append("  answered (HTTP status: requests): %s" % ", ".join(
+            "%s: %s" % pair for pair in (attacks.get("statuses") or {}).items()))
     lines.append("")
     lines.append("BUILDS: %s" % (summary.get("builds") or {}))
     if summary.get("builds_by_database"):
