@@ -20,6 +20,12 @@ use crate::util::{self, Output};
 /// `1.99.0` is the toolchain the CodeQL extractor of the pinned release loads a project
 /// with (`codeql::EXTRACTOR_TOOLCHAIN`); it needs the standard library's sources, and it
 /// cannot download either inside a container that has no network.
+///
+/// The last layer holds the programs web services commonly run with `std::process::Command`
+/// (network diagnostics, archives, file inspection). A route whose program is missing fails
+/// on every request, the legitimate one included, so neither its exploit's harmless
+/// spelling nor a fix's proof could pass. It comes last so that adding a program rebuilds
+/// only that layer.
 const DOCKERFILE: &str = r#"FROM rust:1-slim
 RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
@@ -34,6 +40,11 @@ RUN groupadd -g 10001 spector && useradd -u 10001 -g 10001 -m -d /home/spector s
  && mkdir -p /cargo-home /target /src /app /spector-bin /work \
  && chown 10001:10001 /cargo-home /target /src /app /spector-bin /work
 ENV CARGO_HOME=/cargo-home
+RUN apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      iputils-ping dnsutils netcat-openbsd traceroute whois iproute2 procps file zip unzip xz-utils jq \
+      wget openssl sqlite3 \
+ && rm -rf /var/lib/apt/lists/*
 "#;
 
 const MARKER_SOURCE: &str = include_str!("../marker.rs");
