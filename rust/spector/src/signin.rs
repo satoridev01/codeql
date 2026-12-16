@@ -479,15 +479,26 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, S
             }
         }
     }
+    // What each step was answered, for the reason when no session opens.
+    let mut answers: Vec<String> = Vec::new();
     let mut opened = Vec::new();
     if let Some(register) = &plan.register {
-        let form = fetch_csrf(sandbox, register);
+        // The registration form is often served on a page of its own (`/users/sign_up`), not on
+        // the path it posts to: the login page's token, valid for the session, stands in.
+        let mut form = fetch_csrf(sandbox, register);
+        if form.token.is_none() && csrf.token.is_some() {
+            form = csrf.clone();
+        }
         let response = sandbox.send(&request_with(register, &account, false, &form));
+        answers.push(format!("registration {} {} answered {}", register.method, register.path, response.status));
         // Some programs open the session at registration already.
         opened = session_of(&response);
     }
     for use_email in [false, true] {
         let response = sandbox.send(&request_with(&plan.login, &account, use_email, &csrf));
+        if !use_email {
+            answers.push(format!("login answered {}", response.status));
+        }
         if response.status / 100 == 2 || is_redirect(response.status) {
             let session = session_of(&response);
             if !session.is_empty() {
@@ -509,7 +520,8 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, S
             }
         }
     }
-    Err(format!("signing in through {} opened no session", plan.describe()))
+    let protection = if csrf.token.is_some() { "; the login page handed out an anti-CSRF token" } else { "" };
+    Err(format!("signing in through {} opened no session ({}{protection})", plan.describe(), answers.join(", ")))
 }
 
 /// First-run passwords programs ship and expect their operator to change, the empty one for a
