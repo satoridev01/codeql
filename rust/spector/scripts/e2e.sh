@@ -57,6 +57,9 @@ expect "$out/axum-vulnapp.json" "GET /files" verified canary-file-read
 expect "$out/axum-vulnapp.json" "GET /download/{name}" verified canary-file-read
 expect "$out/axum-vulnapp.json" "POST /notes" verified canary-file-written
 expect "$out/axum-vulnapp.json" "GET /users" verified computed-query-value
+expect "$out/axum-vulnapp.json" "GET /search" verified computed-query-value
+expect "$out/axum-vulnapp.json" "GET /lookup" verified computed-query-value
+expect "$out/axum-vulnapp.json" "GET /echo" verified command-effect
 # Reported statically, not exploitable: the whole matrix is sent and nothing reproduces.
 expect "$out/axum-vulnapp.json" "GET /guarded/files" not-reproduced
 expect "$out/axum-vulnapp.json" "GET /greet" skipped

@@ -828,7 +828,7 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
     #[test]
     fn axum_fixture_candidates_are_driveable() {
         let candidates = fixture("axum-vulnapp");
-        assert_eq!(candidates.len(), 8);
+        assert_eq!(candidates.len(), 11);
         // Ranked: the two critical classes first.
         assert_eq!(candidates[0].severity, Severity::Critical);
         assert!(candidates.windows(2).all(|pair| pair[0].severity >= pair[1].severity));
@@ -842,7 +842,8 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         assert_eq!(ping.function.as_deref(), Some("ping"));
         assert_eq!(ping.source.kind, "http");
 
-        // Reported only with the adapter's model row for `Path::join(&value)`.
+        // `base.join(&name)`: reported through the branch's taint step for a reference to
+        // tainted data (upstream models `join` for an owned argument only).
         let files = by_entry(&candidates, "GET /files");
         assert_eq!(files.sink.api, "std::fs::read_to_string");
         assert_eq!(files.input.as_ref().unwrap().names, vec!["name"]);
@@ -862,10 +863,24 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         assert_eq!(by_entry(&candidates, "GET /greet").class, "xss");
         assert!(by_entry(&candidates, "GET /guarded/files").undrivable.is_none());
 
+        // Through a `&str` parameter and `format!`: the reference taint step.
+        let echo = by_entry(&candidates, "GET /echo");
+        assert_eq!((echo.class.as_str(), echo.function.as_deref()), ("command-injection", Some("shell_echo")));
+        assert_eq!(echo.input.as_ref().unwrap().names, vec!["host"]);
+        // A query taken as a map: the adapter's rows for `HashMap::get`, `Option::map` with a
+        // function passed by its path, and `Option::cloned`. The key is read from the handler.
+        for entry in ["GET /search", "GET /lookup"] {
+            let found = by_entry(&candidates, entry);
+            assert_eq!(found.class, "sql-injection", "{entry}");
+            assert!(found.undrivable.is_none(), "{entry}: {:?}", found.undrivable);
+        }
+        assert_eq!(by_entry(&candidates, "GET /search").input.as_ref().unwrap().names, vec!["q"]);
+        assert_eq!(by_entry(&candidates, "GET /lookup").input.as_ref().unwrap().names, vec!["name"]);
+
         let mut fingerprints: Vec<&str> = candidates.iter().map(|candidate| candidate.fingerprint.as_str()).collect();
         fingerprints.sort_unstable();
         fingerprints.dedup();
-        assert_eq!(fingerprints.len(), 8, "every finding has its own fingerprint");
+        assert_eq!(fingerprints.len(), 11, "every finding has its own fingerprint");
         assert!(candidates.iter().all(|candidate| !candidate.trace.is_empty() && candidate.title.contains(" reaches ")));
     }
 

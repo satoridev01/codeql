@@ -1,0 +1,13 @@
+# Flow steps through the standard library's maps, which upstream does not model.
+#
+# A row belongs here only with a fixture under tests/fixtures/apps
+# that is reported with the row and missed without it.
+extensions:
+  - addsTo:
+      pack: codeql/rust-all
+      extensible: summaryModel
+    data:
+      # `params.get("q")` on a `Query<HashMap<String, String>>`: the map holds request data and
+      # hands out a reference to it. Without a model the flow ended at `get`, so every handler
+      # that takes its query or form as a map was invisible.
+      - ["<std::collections::hash::map::HashMap>::get", "Argument[self].Reference", "ReturnValue.Field[core::option::Option::Some(0)].Reference", "taint", "manual"]

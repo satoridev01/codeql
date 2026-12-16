@@ -136,12 +136,14 @@ Not built yet: schemas a program expects to exist already, queries checked again
 database at compile time (`sqlx::query!` without committed metadata), authenticated routes,
 model-proposed exploit alternatives and recipe learning. [`PLAN.txt`](PLAN.txt) has the order.
 
-Detection gaps of the analyzer are listed there too. Two are closed on this branch: model
-rows for `Path::join(&value)`, and a taint step in the QL library for a field read through an
-implicit `Deref` (`params.field` on an actix `web::Query<T>`). The library change applies only
-when the queries come from this checkout: compiled on the fly (`--ql-root`) or built once
-into packs (`scripts/build-packs.sh`, then `--packs`). Without either, the bundle's
-precompiled queries run.
+Detection gaps of the analyzer are listed there too. Closed on this branch: two taint steps
+in the QL library (a field read through an implicit `Deref`, as in `params.field` on an actix
+`web::Query<T>`; and a reference to tainted data, as in `&request.field` or a `&str`
+parameter, which upstream loses at `format!`), and model rows for a query or form taken as a
+map (`HashMap::get`, `Option::map` with a function passed by its path, `Option::cloned`).
+The library changes apply only when the queries come from this checkout: compiled on the fly
+(`--ql-root`) or built once into packs (`scripts/build-packs.sh`, then `--packs`). Without
+either, the bundle's precompiled queries run.
 
 ## The CodeQL CLI and its license
 

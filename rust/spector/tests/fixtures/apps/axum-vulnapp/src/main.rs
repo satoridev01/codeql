@@ -171,6 +171,7 @@ fn app(db: Db) -> Router {
         .route("/fetch", get(fetch))
         .route("/greet", get(greet))
         .nest("/safe", safe)
+        .merge(lookups())
         .with_state(db)
 }
 
@@ -185,4 +186,61 @@ async fn main() {
     axum::serve(listener, app(open_database()))
         .await
         .expect("server");
+}
+
+/// Routes whose handlers take the query as a map of names to values, registered by a
+/// function of their own.
+fn lookups() -> Router<Db> {
+    Router::new()
+        .route("/search", get(search))
+        .route("/lookup", get(lookup))
+        .route("/echo", get(echo))
+}
+
+/// CWE-89 through a map: the term is looked up by name among the query's pairs.
+async fn search(
+    State(db): State<Db>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Result<String, StatusCode> {
+    let term = params.get("q").map(String::as_str).unwrap_or("");
+    let sql = format!("SELECT name FROM users WHERE name = '{}' ORDER BY id", term);
+    let conn = db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut stmt = conn.prepare(&sql).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let names = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .filter_map(Result::ok)
+        .collect::<Vec<_>>();
+    Ok(names.join("\n"))
+}
+
+/// CWE-89 through a map, the value cloned out of it.
+async fn lookup(
+    State(db): State<Db>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Result<String, StatusCode> {
+    let name = params.get("name").cloned().unwrap_or_default();
+    let sql = format!("SELECT name FROM users WHERE name = '{name}' ORDER BY id");
+    let conn = db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut stmt = conn.prepare(&sql).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let names = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .filter_map(Result::ok)
+        .collect::<Vec<_>>();
+    Ok(names.join("\n"))
+}
+
+/// CWE-78 through a helper that takes the value by reference.
+async fn echo(Query(params): Query<PingParams>) -> Result<String, StatusCode> {
+    shell_echo(&params.host)
+}
+
+fn shell_echo(text: &str) -> Result<String, StatusCode> {
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!("echo {text}"))
+        .output()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }

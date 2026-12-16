@@ -48,7 +48,8 @@ const FACTS_PACK: &[(&str, &str)] = &[
 
 const MODELS_PACK: &[(&str, &str)] = &[
     ("qlpack.yml", include_str!("../ql/models/qlpack.yml")),
-    ("std-path.model.yml", include_str!("../ql/models/std-path.model.yml")),
+    ("std-collections.model.yml", include_str!("../ql/models/std-collections.model.yml")),
+    ("core-option.model.yml", include_str!("../ql/models/core-option.model.yml")),
 ];
 
 const MODELS_PACK_NAME: &str = "satori/rust-spector-models";

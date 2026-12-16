@@ -151,19 +151,28 @@ Detection gaps (measured on the fixtures)
 
 Closed by model rows in `ql/models`:
 
-- `Path::join(&value)`: upstream models the owned argument only. One of the four path flows in the axum fixture, and the form
-  flow in the actix fixture, are reported only with the row.
+- A query or form taken as a map (`Query<HashMap<String, String>>`): no model for
+  `HashMap::get`, none for `Option::cloned`, and `Option::map` follows a closure
+  but not a function passed by its path (`.map(String::as_str)`). `/search` and
+  `/lookup` in the axum fixture are reported only with the rows.
 
-Closed by a change in the QL library:
+Closed by changes in the QL library
+(`rust/ql/lib/codeql/rust/dataflow/internal/TaintTrackingImpl.qll`, the branch's
+only changes to an upstream file; they apply only when the queries come from this
+checkout: `--ql-root`, or packs built with `scripts/build-packs.sh`):
 
 - A field read through an implicit `Deref` (`params.tool` where `params` is
   `web::Query<T>`) carried no taint, and model rows cannot express it. Most
-  actix-web handlers read their extractors this way. The taint step is in
-  `rust/ql/lib/codeql/rust/dataflow/internal/TaintTrackingImpl.qll`
-  (`run_tool_by_deref` in the actix fixture is the regression case: reported and
-  verified with the step, missed without it). It is the branch's only change to
-  an upstream file, and it applies only when the queries come from this checkout
-  (`--ql-root`, or packs built with `scripts/build-packs.sh`).
+  actix-web handlers read their extractors this way (`run_tool_by_deref` in the
+  actix fixture is the regression case).
+- Taint held behind a reference was lost at the default taint steps, such as
+  formatting: implicit reads of reference content happen at sinks and at a
+  query's own steps, not at the library's. Every flow through `&request.field`,
+  a `&str` parameter or `s.as_str()` into `format!` was missed, which is most of
+  idiomatic Rust (`/echo` in the axum fixture; the shell injection of a public
+  benchmark application). Storing a value behind a reference is now a taint
+  step. It also made the earlier model row for `Path::join(&value)` redundant,
+  so the row was removed.
 
 Open:
 

@@ -72,6 +72,17 @@ module RustTaintTrackingGen<DataFlowImpl::RustDataFlowInputSig I> implements
         not DataFlow::readStep(pred, _, succ)
       )
       or
+      // Storing a value behind a reference gives rise to a taint step as well: a reference
+      // to tainted data is tainted. Without it, taint held behind a reference (in
+      // `&request.field`, in a `&str` parameter, in the result of `s.as_str()`) stops at
+      // the default steps here, such as formatting, which only take a tainted value:
+      // implicit reads of reference content happen at sinks and at a configuration's own
+      // steps, not at these.
+      exists(ContentSet cs |
+        DataFlow::storeStep(pred, cs, succ) and
+        cs.getAStoreContent() instanceof ReferenceContent
+      )
+      or
       exists(FormatArgsExpr format | succ.asExpr() = format |
         pred.asExpr() = format.getAnArg().getExpr()
         or

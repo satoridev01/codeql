@@ -1,0 +1,15 @@
+# Flow steps through `Option` that the upstream models do not have.
+#
+# A row belongs here only with a fixture under tests/fixtures/apps
+# that is reported with the row and missed without it.
+extensions:
+  - addsTo:
+      pack: codeql/rust-all
+      extensible: summaryModel
+    data:
+      # `params.get("q").cloned()`: `copied` is modeled upstream, `cloned` is not.
+      - ["<core::option::Option>::cloned", "Argument[self].Field[core::option::Option::Some(0)].Reference", "ReturnValue.Field[core::option::Option::Some(0)]", "value", "manual"]
+      # `params.get("q").map(String::as_str)`: upstream follows a closure passed to `map`, not
+      # a function passed by its path. What the function returns is taken to depend on its
+      # argument.
+      - ["<core::option::Option>::map", "Argument[self].Field[core::option::Option::Some(0)]", "ReturnValue.Field[core::option::Option::Some(0)]", "taint", "manual"]

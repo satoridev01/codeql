@@ -763,6 +763,199 @@
           ]
         },
         {
+          "ruleId": "rust/command-line-injection",
+          "message": {
+            "text": "This command line depends on a [user-provided value](1)."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 242,
+                  "startColumn": 14,
+                  "endColumn": 36
+                }
+              }
+            }
+          ],
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 197,
+                            "startColumn": 29,
+                            "endColumn": 33
+                          }
+                        },
+                        "message": {
+                          "text": "echo"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 235,
+                            "startColumn": 15,
+                            "endColumn": 47
+                          }
+                        },
+                        "message": {
+                          "text": "...: Query::<...>"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 236,
+                            "startColumn": 16,
+                            "endColumn": 28
+                          }
+                        },
+                        "message": {
+                          "text": "&..."
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 239,
+                            "startColumn": 15,
+                            "endColumn": 25
+                          }
+                        },
+                        "message": {
+                          "text": "...: ..."
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 242,
+                            "startColumn": 22,
+                            "endColumn": 35
+                          }
+                        },
+                        "message": {
+                          "text": "MacroExpr"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 242,
+                            "startColumn": 22,
+                            "endColumn": 35
+                          }
+                        },
+                        "message": {
+                          "text": "...::format(...)"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 242,
+                            "startColumn": 22,
+                            "endColumn": 35
+                          }
+                        },
+                        "message": {
+                          "text": "{ ... }"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 242,
+                            "startColumn": 22,
+                            "endColumn": 35
+                          }
+                        },
+                        "message": {
+                          "text": "...::must_use(...)"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 242,
+                            "startColumn": 14,
+                            "endColumn": 36
+                          }
+                        },
+                        "message": {
+                          "text": "MacroExpr"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
           "ruleId": "rust/path-injection",
           "message": {
             "text": "This path depends on a [user-provided value](1)."
@@ -971,30 +1164,12 @@
                           },
                           "region": {
                             "startLine": 61,
-                            "startColumn": 44,
-                            "endColumn": 55
-                          }
-                        },
-                        "message": {
-                          "text": "params.name"
-                        }
-                      }
-                    },
-                    {
-                      "location": {
-                        "physicalLocation": {
-                          "artifactLocation": {
-                            "uri": "src/main.rs",
-                            "uriBaseId": "%SRCROOT%"
-                          },
-                          "region": {
-                            "startLine": 61,
                             "startColumn": 43,
                             "endColumn": 55
                           }
                         },
                         "message": {
-                          "text": "&... [&ref]"
+                          "text": "&..."
                         }
                       }
                     },
@@ -1411,42 +1586,6 @@
                           },
                           "region": {
                             "startLine": 102,
-                            "startColumn": 21,
-                            "endColumn": 25
-                          }
-                        },
-                        "message": {
-                          "text": "path"
-                        }
-                      }
-                    },
-                    {
-                      "location": {
-                        "physicalLocation": {
-                          "artifactLocation": {
-                            "uri": "src/main.rs",
-                            "uriBaseId": "%SRCROOT%"
-                          },
-                          "region": {
-                            "startLine": 102,
-                            "startColumn": 20,
-                            "endColumn": 25
-                          }
-                        },
-                        "message": {
-                          "text": "&path [&ref]"
-                        }
-                      }
-                    },
-                    {
-                      "location": {
-                        "physicalLocation": {
-                          "artifactLocation": {
-                            "uri": "src/main.rs",
-                            "uriBaseId": "%SRCROOT%"
-                          },
-                          "region": {
-                            "startLine": 102,
                             "startColumn": 20,
                             "endColumn": 25
                           }
@@ -1626,8 +1765,237 @@
                           },
                           "region": {
                             "startLine": 128,
-                            "startColumn": 34,
+                            "startColumn": 33,
                             "endColumn": 37
+                          }
+                        },
+                        "message": {
+                          "text": "&sql"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "ruleId": "rust/sql-injection",
+          "message": {
+            "text": "This query depends on a [user-provided value](1)."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 208,
+                  "startColumn": 33,
+                  "endColumn": 37
+                }
+              }
+            }
+          ],
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 195,
+                            "startColumn": 31,
+                            "endColumn": 37
+                          }
+                        },
+                        "message": {
+                          "text": "search"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 203,
+                            "startColumn": 5,
+                            "endColumn": 68
+                          }
+                        },
+                        "message": {
+                          "text": "...: Query::<...>"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 205,
+                            "startColumn": 16,
+                            "endColumn": 31
+                          }
+                        },
+                        "message": {
+                          "text": "params.get(...) [Some]"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 205,
+                            "startColumn": 16,
+                            "endColumn": 51
+                          }
+                        },
+                        "message": {
+                          "text": "... .map(...) [Some]"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 205,
+                            "startColumn": 16,
+                            "endColumn": 65
+                          }
+                        },
+                        "message": {
+                          "text": "... .unwrap_or(...)"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 205,
+                            "startColumn": 9,
+                            "endColumn": 13
+                          }
+                        },
+                        "message": {
+                          "text": "term"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 206,
+                            "startColumn": 23,
+                            "endColumn": 83
+                          }
+                        },
+                        "message": {
+                          "text": "MacroExpr"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 206,
+                            "startColumn": 23,
+                            "endColumn": 83
+                          }
+                        },
+                        "message": {
+                          "text": "...::format(...)"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 206,
+                            "startColumn": 23,
+                            "endColumn": 83
+                          }
+                        },
+                        "message": {
+                          "text": "{ ... }"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 206,
+                            "startColumn": 23,
+                            "endColumn": 83
+                          }
+                        },
+                        "message": {
+                          "text": "...::must_use(...)"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 206,
+                            "startColumn": 9,
+                            "endColumn": 12
                           }
                         },
                         "message": {
@@ -1643,13 +2011,62 @@
                             "uriBaseId": "%SRCROOT%"
                           },
                           "region": {
-                            "startLine": 128,
+                            "startLine": 208,
                             "startColumn": 33,
                             "endColumn": 37
                           }
                         },
                         "message": {
-                          "text": "&sql [&ref]"
+                          "text": "&sql"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "ruleId": "rust/sql-injection",
+          "message": {
+            "text": "This query depends on a [user-provided value](1)."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 225,
+                  "startColumn": 33,
+                  "endColumn": 37
+                }
+              }
+            }
+          ],
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 196,
+                            "startColumn": 31,
+                            "endColumn": 37
+                          }
+                        },
+                        "message": {
+                          "text": "lookup"
                         }
                       }
                     },
@@ -1661,7 +2078,187 @@
                             "uriBaseId": "%SRCROOT%"
                           },
                           "region": {
-                            "startLine": 128,
+                            "startLine": 220,
+                            "startColumn": 5,
+                            "endColumn": 68
+                          }
+                        },
+                        "message": {
+                          "text": "...: Query::<...>"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 222,
+                            "startColumn": 16,
+                            "endColumn": 34
+                          }
+                        },
+                        "message": {
+                          "text": "params.get(...) [Some, &ref]"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 222,
+                            "startColumn": 16,
+                            "endColumn": 43
+                          }
+                        },
+                        "message": {
+                          "text": "... .cloned() [Some]"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 222,
+                            "startColumn": 16,
+                            "endColumn": 63
+                          }
+                        },
+                        "message": {
+                          "text": "... .unwrap_or_default()"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 222,
+                            "startColumn": 9,
+                            "endColumn": 13
+                          }
+                        },
+                        "message": {
+                          "text": "name"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 223,
+                            "startColumn": 23,
+                            "endColumn": 81
+                          }
+                        },
+                        "message": {
+                          "text": "MacroExpr"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 223,
+                            "startColumn": 23,
+                            "endColumn": 81
+                          }
+                        },
+                        "message": {
+                          "text": "...::format(...)"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 223,
+                            "startColumn": 23,
+                            "endColumn": 81
+                          }
+                        },
+                        "message": {
+                          "text": "{ ... }"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 223,
+                            "startColumn": 23,
+                            "endColumn": 81
+                          }
+                        },
+                        "message": {
+                          "text": "...::must_use(...)"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 223,
+                            "startColumn": 9,
+                            "endColumn": 12
+                          }
+                        },
+                        "message": {
+                          "text": "sql"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 225,
                             "startColumn": 33,
                             "endColumn": 37
                           }
@@ -1735,42 +2332,6 @@
                         },
                         "message": {
                           "text": "...: Query::<...>"
-                        }
-                      }
-                    },
-                    {
-                      "location": {
-                        "physicalLocation": {
-                          "artifactLocation": {
-                            "uri": "src/main.rs",
-                            "uriBaseId": "%SRCROOT%"
-                          },
-                          "region": {
-                            "startLine": 139,
-                            "startColumn": 34,
-                            "endColumn": 44
-                          }
-                        },
-                        "message": {
-                          "text": "params.url"
-                        }
-                      }
-                    },
-                    {
-                      "location": {
-                        "physicalLocation": {
-                          "artifactLocation": {
-                            "uri": "src/main.rs",
-                            "uriBaseId": "%SRCROOT%"
-                          },
-                          "region": {
-                            "startLine": 139,
-                            "startColumn": 33,
-                            "endColumn": 44
-                          }
-                        },
-                        "message": {
-                          "text": "&... [&ref]"
                         }
                       }
                     },
@@ -2009,6 +2570,72 @@
                   "uriBaseId": "%SRCROOT%"
                 },
                 "region": {
+                  "startLine": 197,
+                  "startColumn": 29,
+                  "endColumn": 33
+                }
+              }
+            }
+          ],
+          "codeFlows": []
+        },
+        {
+          "ruleId": "rust/spector/source-facts",
+          "message": {
+            "text": "model=remote;type=RemoteSource;active=true"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 196,
+                  "startColumn": 31,
+                  "endColumn": 37
+                }
+              }
+            }
+          ],
+          "codeFlows": []
+        },
+        {
+          "ruleId": "rust/spector/source-facts",
+          "message": {
+            "text": "model=remote;type=RemoteSource;active=true"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 195,
+                  "startColumn": 31,
+                  "endColumn": 37
+                }
+              }
+            }
+          ],
+          "codeFlows": []
+        },
+        {
+          "ruleId": "rust/spector/source-facts",
+          "message": {
+            "text": "model=remote;type=RemoteSource;active=true"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
                   "startLine": 168,
                   "startColumn": 31,
                   "endColumn": 40
@@ -2054,6 +2681,50 @@
                 },
                 "region": {
                   "startLine": 130,
+                  "startColumn": 30,
+                  "endColumn": 53
+                }
+              }
+            }
+          ],
+          "codeFlows": []
+        },
+        {
+          "ruleId": "rust/spector/source-facts",
+          "message": {
+            "text": "model=database;type=DatabaseSource;active=false"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 210,
+                  "startColumn": 30,
+                  "endColumn": 53
+                }
+              }
+            }
+          ],
+          "codeFlows": []
+        },
+        {
+          "ruleId": "rust/spector/source-facts",
+          "message": {
+            "text": "model=database;type=DatabaseSource;active=false"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 227,
                   "startColumn": 30,
                   "endColumn": 53
                 }
@@ -2264,6 +2935,50 @@
         {
           "ruleId": "rust/spector/sink-facts",
           "message": {
+            "text": "callee=<rusqlite::Connection>::prepare;kinds=CleartextStorageDatabase,SqlInjection"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 208,
+                  "startColumn": 33,
+                  "endColumn": 37
+                }
+              }
+            }
+          ],
+          "codeFlows": []
+        },
+        {
+          "ruleId": "rust/spector/sink-facts",
+          "message": {
+            "text": "callee=<rusqlite::Connection>::prepare;kinds=CleartextStorageDatabase,SqlInjection"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 225,
+                  "startColumn": 33,
+                  "endColumn": 37
+                }
+              }
+            }
+          ],
+          "codeFlows": []
+        },
+        {
+          "ruleId": "rust/spector/sink-facts",
+          "message": {
             "text": "callee=<tokio::runtime::builder::Builder>::build;kinds=UncontrolledAllocationSize"
           },
           "locations": [
@@ -2274,9 +2989,9 @@
                   "uriBaseId": "%SRCROOT%"
                 },
                 "region": {
-                  "startLine": 185,
+                  "startLine": 186,
                   "startColumn": 5,
-                  "endLine": 187,
+                  "endLine": 188,
                   "endColumn": 27
                 }
               }
@@ -2341,7 +3056,7 @@
                   "uriBaseId": "%SRCROOT%"
                 },
                 "region": {
-                  "startLine": 179,
+                  "startLine": 180,
                   "startColumn": 45,
                   "endColumn": 62
                 }
@@ -2363,7 +3078,7 @@
                   "uriBaseId": "%SRCROOT%"
                 },
                 "region": {
-                  "startLine": 184,
+                  "startLine": 185,
                   "startColumn": 17,
                   "endColumn": 38
                 }
@@ -2385,7 +3100,7 @@
                   "uriBaseId": "%SRCROOT%"
                 },
                 "region": {
-                  "startLine": 187,
+                  "startLine": 188,
                   "startColumn": 26,
                   "endColumn": 27
                 }
@@ -2517,7 +3232,7 @@
                   "uriBaseId": "%SRCROOT%"
                 },
                 "region": {
-                  "startLine": 179,
+                  "startLine": 180,
                   "startColumn": 29,
                   "endColumn": 36
                 }
@@ -2540,6 +3255,28 @@
                 },
                 "region": {
                   "startLine": 110,
+                  "startColumn": 31,
+                  "endColumn": 35
+                }
+              }
+            }
+          ],
+          "codeFlows": []
+        },
+        {
+          "ruleId": "rust/spector/sink-facts",
+          "message": {
+            "text": "callee=<std::process::Command>::new;kinds=CommandInjection"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 240,
                   "startColumn": 31,
                   "endColumn": 35
                 }
@@ -2586,6 +3323,50 @@
                   "startLine": 111,
                   "startColumn": 14,
                   "endColumn": 18
+                }
+              }
+            }
+          ],
+          "codeFlows": []
+        },
+        {
+          "ruleId": "rust/spector/sink-facts",
+          "message": {
+            "text": "callee=<std::process::Command>::arg;kinds=CommandInjection"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 241,
+                  "startColumn": 14,
+                  "endColumn": 18
+                }
+              }
+            }
+          ],
+          "codeFlows": []
+        },
+        {
+          "ruleId": "rust/spector/sink-facts",
+          "message": {
+            "text": "callee=<std::process::Command>::arg;kinds=CommandInjection"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 242,
+                  "startColumn": 14,
+                  "endColumn": 36
                 }
               }
             }

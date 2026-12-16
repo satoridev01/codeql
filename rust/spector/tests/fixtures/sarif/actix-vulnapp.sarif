@@ -554,42 +554,6 @@
                           },
                           "region": {
                             "startLine": 43,
-                            "startColumn": 25,
-                            "endColumn": 36
-                          }
-                        },
-                        "message": {
-                          "text": "params.tool"
-                        }
-                      }
-                    },
-                    {
-                      "location": {
-                        "physicalLocation": {
-                          "artifactLocation": {
-                            "uri": "src/main.rs",
-                            "uriBaseId": "%SRCROOT%"
-                          },
-                          "region": {
-                            "startLine": 43,
-                            "startColumn": 24,
-                            "endColumn": 36
-                          }
-                        },
-                        "message": {
-                          "text": "&... [&ref]"
-                        }
-                      }
-                    },
-                    {
-                      "location": {
-                        "physicalLocation": {
-                          "artifactLocation": {
-                            "uri": "src/main.rs",
-                            "uriBaseId": "%SRCROOT%"
-                          },
-                          "region": {
-                            "startLine": 43,
                             "startColumn": 24,
                             "endColumn": 36
                           }
@@ -663,42 +627,6 @@
                         },
                         "message": {
                           "text": "...: ...::Query::<...>"
-                        }
-                      }
-                    },
-                    {
-                      "location": {
-                        "physicalLocation": {
-                          "artifactLocation": {
-                            "uri": "src/main.rs",
-                            "uriBaseId": "%SRCROOT%"
-                          },
-                          "region": {
-                            "startLine": 53,
-                            "startColumn": 25,
-                            "endColumn": 36
-                          }
-                        },
-                        "message": {
-                          "text": "params.tool"
-                        }
-                      }
-                    },
-                    {
-                      "location": {
-                        "physicalLocation": {
-                          "artifactLocation": {
-                            "uri": "src/main.rs",
-                            "uriBaseId": "%SRCROOT%"
-                          },
-                          "region": {
-                            "startLine": 53,
-                            "startColumn": 24,
-                            "endColumn": 36
-                          }
-                        },
-                        "message": {
-                          "text": "&... [&ref]"
                         }
                       }
                     },
@@ -1007,30 +935,12 @@
                           },
                           "region": {
                             "startLine": 63,
-                            "startColumn": 54,
-                            "endColumn": 63
-                          }
-                        },
-                        "message": {
-                          "text": "form.name"
-                        }
-                      }
-                    },
-                    {
-                      "location": {
-                        "physicalLocation": {
-                          "artifactLocation": {
-                            "uri": "src/main.rs",
-                            "uriBaseId": "%SRCROOT%"
-                          },
-                          "region": {
-                            "startLine": 63,
                             "startColumn": 53,
                             "endColumn": 63
                           }
                         },
                         "message": {
-                          "text": "&... [&ref]"
+                          "text": "&..."
                         }
                       }
                     },
