@@ -154,7 +154,7 @@ fn remove_container(name: &str) {
 fn run_detached(args: &[String], name: &str) -> Result<(), String> {
     let mut ours_may_exist = false;
     let mut failure = String::new();
-    for _ in 0..3 {
+    for attempt in 0..3 {
         let started = docker_owned(args, None, SLOW);
         if started.ok() {
             return Ok(());
@@ -164,9 +164,23 @@ fn run_detached(args: &[String], name: &str) -> Result<(), String> {
             ours_may_exist = true;
         } else if !name_in_use(&failure) {
             break;
+        } else if attempt > 0 {
+            // The name was free when this call began: what holds it now, this call made.
+            ours_may_exist = true;
         }
-        if ours_may_exist && was_started(container_status(name).as_deref()) {
-            return Ok(());
+        if ours_may_exist {
+            let status = container_status(name);
+            if was_started(status.as_deref()) {
+                return Ok(());
+            }
+            // Created by this call but not started yet: starting it finishes the run, where
+            // removing it would leave its name held while the busy daemon removes it.
+            if status.as_deref() == Some("created") {
+                let resumed = docker(&["start", name], None, SLOW);
+                if resumed.ok() || was_started(container_status(name).as_deref()) {
+                    return Ok(());
+                }
+            }
         }
         remove_container(name);
     }
