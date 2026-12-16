@@ -42,13 +42,15 @@ pub struct Options {
 impl Options {
     /// Environment of a container that downloads dependencies.
     pub fn fetch_env(&self) -> Vec<String> {
-        if !self.slow_link {
-            return Vec::new();
-        }
-        ["CARGO_HTTP_MULTIPLEXING=false", "CARGO_NET_RETRY=6", "CARGO_HTTP_TIMEOUT=120"]
-            .iter()
-            .flat_map(|pair| ["-e".to_string(), (*pair).to_string()])
-            .collect()
+        // A download that crawls (a large git dependency from a slow remote) is given up: it
+        // holds cargo's package-cache lock, which every other fetch and build on the host waits
+        // for. Below 2 KB/s for a minute (two on a slow link), the transfer is aborted.
+        let settings: &[&str] = if self.slow_link {
+            &["CARGO_HTTP_MULTIPLEXING=false", "CARGO_NET_RETRY=6", "CARGO_HTTP_TIMEOUT=120", "CARGO_HTTP_LOW_SPEED_LIMIT=1024"]
+        } else {
+            &["CARGO_HTTP_TIMEOUT=60", "CARGO_HTTP_LOW_SPEED_LIMIT=2048"]
+        };
+        settings.iter().flat_map(|pair| ["-e".to_string(), (*pair).to_string()]).collect()
     }
 }
 

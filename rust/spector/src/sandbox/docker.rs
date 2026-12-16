@@ -108,6 +108,8 @@ pub struct DockerSandbox {
 
 /// Seconds a service may take to accept connections.
 const SERVICE_READY: Duration = Duration::from_secs(300);
+/// A build's dependency download, at most.
+const FETCH_LIMIT: Duration = Duration::from_secs(600);
 
 /// An image of `repository` to run: one of the preferred tags when the host has it, else any
 /// tag the host has, else the first preferred tag, downloaded.
@@ -680,11 +682,14 @@ impl Sandbox for DockerSandbox {
         let remaining = |started: Instant| budget.saturating_sub(started.elapsed()).max(Duration::from_secs(30));
         if !self.fetched {
             let locked = if self.target.launch.has_lockfile { " --locked" } else { "" };
-            let mut fetched = self.cargo(&format!("cargo fetch{locked}"), true, true, remaining(started));
-            if !fetched.ok() && !locked.is_empty() && !fetched.timed_out {
+            // Bounded on its own: a fetch holds cargo's package-cache lock, shared by every scan
+            // and build on the host, and a dependency that never arrives must not hold it.
+            let limit = remaining(started).min(FETCH_LIMIT);
+            let mut fetched = self.cargo(&format!("timeout {} cargo fetch{locked}", FETCH_LIMIT.as_secs()), true, true, limit);
+            if !fetched.ok() && !locked.is_empty() && !fetched.timed_out && fetched.code != Some(124) {
                 // A lockfile that is behind the manifest is common in repositories under
                 // development; let cargo update it in the sandbox copy.
-                fetched = self.cargo("cargo fetch", true, true, remaining(started));
+                fetched = self.cargo(&format!("timeout {} cargo fetch", FETCH_LIMIT.as_secs()), true, true, limit);
             }
             if !fetched.ok() {
                 return Err(StageError::Build(format!(

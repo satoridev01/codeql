@@ -26,6 +26,9 @@ pub const PACKS_WORK: &str = "/work/packs";
 /// Manifests whose dependencies are downloaded, shallowest first. A workspace is covered by
 /// its root manifest; the bound is for repositories that are a collection of projects.
 const MAX_MANIFESTS: usize = 24;
+/// One manifest's dependencies are given this long: a fetch that outlasts it holds cargo's
+/// package-cache lock, shared by every scan and build on the host.
+const FETCH_PER_MANIFEST_S: u64 = 300;
 
 pub struct Request<'a> {
     pub source: &'a Path,
@@ -201,7 +204,7 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
          find . -name Cargo.toml -not -path '*/target/*' -not -path '*/node_modules/*' -not -path '*/vendor/*' \
          | awk -F/ '{{ print NF, $0 }}' | sort -n | cut -d' ' -f2- | head -n {MAX_MANIFESTS} > /tmp/manifests; \
          while IFS= read -r manifest; do \
-             cargo fetch --manifest-path \"$manifest\" >/dev/null 2>/tmp/fetch.err \
+             timeout {FETCH_PER_MANIFEST_S} cargo fetch --manifest-path \"$manifest\" >/dev/null 2>/tmp/fetch.err \
                || echo \"$manifest: $(grep -m1 -A2 '^error' /tmp/fetch.err | tr '\\n' ' ' | cut -c1-300)\" >> /tmp/failed; \
          done < /tmp/manifests; \
          echo \"{FETCH_SUMMARY} manifests=$(($(wc -l < /tmp/manifests))) failed=$(($(wc -l < /tmp/failed)))\" >&2; \
