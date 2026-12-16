@@ -198,14 +198,22 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
 
     // Dependencies: downloaded with the extractor's own toolchain, by a container that
     // compiles nothing. A manifest that does not resolve is not fatal: its crate is
-    // extracted without its dependencies.
+    // extracted without its dependencies. The manifests are taken shallowest first, and one a
+    // workspace fetched already is not fetched again: every fetch takes cargo's package-cache
+    // lock, which all the scans and builds on the host share.
     let fetch_script = format!(
         "export RUSTUP_TOOLCHAIN={EXTRACTOR_TOOLCHAIN}; cd /src || exit 1; : > /tmp/failed; \
          find . -name Cargo.toml -not -path '*/target/*' -not -path '*/node_modules/*' -not -path '*/vendor/*' \
          | awk -F/ '{{ print NF, $0 }}' | sort -n | cut -d' ' -f2- | head -n {MAX_MANIFESTS} > /tmp/manifests; \
+         : > /tmp/members; \
          while IFS= read -r manifest; do \
-             timeout {FETCH_PER_MANIFEST_S} cargo fetch --manifest-path \"$manifest\" >/dev/null 2>/tmp/fetch.err \
-               || echo \"$manifest: $(grep -m1 -A2 '^error' /tmp/fetch.err | tr '\\n' ' ' | cut -c1-300)\" >> /tmp/failed; \
+             grep -qxF \"$manifest\" /tmp/members && continue; \
+             if timeout {FETCH_PER_MANIFEST_S} cargo fetch --manifest-path \"$manifest\" >/dev/null 2>/tmp/fetch.err; then \
+                 cargo metadata --no-deps --offline --format-version 1 --manifest-path \"$manifest\" 2>/dev/null \
+                   | grep -o '\"manifest_path\":\"[^\"]*\"' | sed 's/^\"manifest_path\":\"//; s/\"$//; s|^/src/|./|' >> /tmp/members; \
+             else \
+                 echo \"$manifest: $(grep -m1 -A2 '^error' /tmp/fetch.err | tr '\\n' ' ' | cut -c1-300)\" >> /tmp/failed; \
+             fi; \
          done < /tmp/manifests; \
          echo \"{FETCH_SUMMARY} manifests=$(($(wc -l < /tmp/manifests))) failed=$(($(wc -l < /tmp/failed)))\" >&2; \
          head -n 3 /tmp/failed >&2; true"
