@@ -277,7 +277,7 @@ fn prove(session: &mut Session, hit: &Attempt, benign: &Benign, target: &FixTarg
             }
         }
         let (holds, status) = exploit::run_benign(session, benign).map_err(|stop| format!("the legitimate control could not be run: {}", describe(&stop)))?;
-        if status != benign.status {
+        if status != benign.status && benign.same_status() {
             return Err(format!(
                 "the change breaks the route: the legitimate request was answered HTTP {status}, and HTTP {} before the change",
                 benign.status
@@ -289,7 +289,11 @@ fn prove(session: &mut Session, hit: &Attempt, benign: &Benign, target: &FixTarg
         if round == "first" {
             controls.push("the changed file compiles and the program starts".to_string());
             controls.push(format!("the verified request, replayed with fresh values, has no effect ({} more spellings also have none)", variants));
-            controls.push(format!("{} (HTTP {status}, as before the change)", benign.description));
+            controls.push(if benign.same_status() {
+                format!("{} (HTTP {status}, as before the change)", benign.description)
+            } else {
+                format!("{} (HTTP {status}; HTTP {} before the change)", benign.description, benign.status)
+            });
             // Back to the original: the exploit must work again, or something other than
             // the change (state the first run left behind) stopped it.
             session.variant = "original".to_string();
