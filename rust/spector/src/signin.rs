@@ -184,8 +184,17 @@ fn is_login(path: &str) -> bool {
 /// `initialize`, `onboarding`, `bootstrap`, `first-run`), never a second factor's setup.
 fn is_setup(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
-    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
-    ["setup", "install", "initialize", "init", "onboard", "onboarding", "bootstrap", "first-run", "first_run"].contains(&last)
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let Some((last, before)) = segments.split_last() else { return false };
+    // The program's own first start, not the installation of something inside it (a plugin, a
+    // site): every segment before the last is a generic prefix.
+    let generic = |segment: &&str| {
+        segment.is_empty()
+            || ["api", "auth", "account", "accounts", "system", "server", "app", "admin", "user", "users"].contains(segment)
+            || (segment.len() <= 3 && segment.starts_with('v') && segment[1..].bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    ["setup", "install", "initialize", "init", "onboard", "onboarding", "bootstrap", "first-run", "first_run"].contains(last)
+        && before.iter().all(generic)
         && !["totp", "2fa", "mfa", "otp", "passkey", "webauthn"].iter().any(|word| path.contains(word))
 }
 
@@ -533,7 +542,7 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, S
                     match tried(sandbox, &spec) {
                         Tried::Session(session) => return Ok((opened_with(session), Privilege::High)),
                         Tried::Limited => return Err(limited(&answers)),
-                        Tried::Refused(_) => {}
+                        Tried::Refused(..) => {}
                     }
                 }
             }
@@ -557,8 +566,12 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, S
             match tried(sandbox, &spec) {
                 Tried::Session(session) => return Ok((opened_with(session), Privilege::Low)),
                 Tried::Limited => return Err(limited(&answers)),
-                Tried::Refused(status) if !use_email => answers.push(format!("login answered {status}")),
-                Tried::Refused(_) => {}
+                Tried::Refused(status, said) if !use_email && !answers.iter().any(|answer| answer.starts_with("login")) => {
+                    // A login answered 2xx without a session says why in its body.
+                    let why = if status / 100 == 2 && !said.is_empty() { format!(": {said}") } else { String::new() };
+                    answers.push(format!("login answered {status}{why}"))
+                }
+                Tried::Refused(..) => {}
             }
         }
     }
@@ -571,7 +584,7 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, S
         match tried(sandbox, &spec) {
             Tried::Session(session) => return Ok((opened_with(session), Privilege::High)),
             Tried::Limited => return Err(limited(&answers)),
-            Tried::Refused(_) => {}
+            Tried::Refused(..) => {}
         }
     }
     let protection = if csrf.token.is_some() { "; the login page handed out an anti-CSRF token" } else { "" };
@@ -583,7 +596,8 @@ enum Tried {
     Session(Vec<(String, String)>),
     /// Answered 429: the program limits sign-in attempts, and more of them only lock it longer.
     Limited,
-    Refused(u16),
+    /// The status, and the start of the answer when it said why.
+    Refused(u16, String),
 }
 
 fn tried(sandbox: &mut dyn Sandbox, spec: &RequestSpec) -> Tried {
@@ -597,7 +611,8 @@ fn tried(sandbox: &mut dyn Sandbox, spec: &RequestSpec) -> Tried {
             return Tried::Session(session);
         }
     }
-    Tried::Refused(response.status)
+    let said: String = response.body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect();
+    Tried::Refused(response.status, said)
 }
 
 /// The requests a login is tried with for `account`: the step's own, and, for a handler that
@@ -742,6 +757,8 @@ mod tests {
         assert_eq!(plan.setup.as_ref().map(|step| step.path.as_str()), Some("/api/auth/setup"));
         assert!(plan.register.is_none());
         assert!(is_setup("/install") && is_setup("/api/v1/onboarding/") && !is_setup("/api/auth/totp/setup") && !is_setup("/settings"));
+        assert!(is_setup("/api/setup") && is_setup("/setup") && is_setup("/api/v2/admin/setup"));
+        assert!(!is_setup("/api/v1/admin/plugins/install") && !is_setup("/hostings/wp/install"), "something installed inside the program");
     }
 
     #[test]
