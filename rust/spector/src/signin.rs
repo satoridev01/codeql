@@ -86,6 +86,10 @@ const SERVICE_TOKENS: &[&str] = &[
 ];
 const ACCOUNT_STEMS: &[&str] =
     &["ADMIN", "SUPERUSER", "SUPER_USER", "ROOT_USER", "OWNER", "DEFAULT_USER", "INITIAL_USER", "SEED_USER", "DEMO_USER", "FIRST_USER"];
+/// The words of a password setting that is the program's own sign-in, for a program with a
+/// single password and no accounts (`INITIAL_PASSWORD`, `DASHBOARD_PASSWORD`, `UI_PASS`).
+const SIGN_IN_PASSWORD_WORDS: &[&str] =
+    &["INITIAL", "DEFAULT", "LOGIN", "AUTH", "DASHBOARD", "UI", "WEB", "PANEL", "CONSOLE", "SITE", "ACCESS", "MASTER", "APP"];
 
 /// The settings of the program's own first account among the variables it reads, set to the
 /// seed identity and password: a password setting (`ADMIN_PASSWORD`, `APP_SUPERUSER_PASS`)
@@ -97,7 +101,12 @@ pub fn seed_settings(variables: &[String]) -> Vec<(String, String)> {
         !tokens.iter().any(|token| SERVICE_TOKENS.contains(token)) && ACCOUNT_STEMS.iter().any(|stem| name.contains(stem))
     };
     let password = |name: &str| ["PASSWORD", "PASS", "PASSWD", "PWD"].iter().any(|suffix| name.ends_with(&format!("_{suffix}")) || name.ends_with(suffix));
-    let passwords: Vec<&String> = variables.iter().filter(|name| account(name) && password(name)).collect();
+    let sign_in = |name: &str| {
+        let tokens: Vec<&str> = name.split('_').collect();
+        !tokens.iter().any(|token| SERVICE_TOKENS.contains(token) || THIRD_PARTY.contains(token))
+            && tokens.iter().any(|token| SIGN_IN_PASSWORD_WORDS.contains(token))
+    };
+    let passwords: Vec<&String> = variables.iter().filter(|name| (account(name) || sign_in(name)) && password(name)).collect();
     if passwords.is_empty() {
         return Vec::new();
     }
@@ -162,7 +171,16 @@ fn step(project: &Project, route: &Route) -> Option<Step> {
         return None;
     }
     let params = project.params_of(&route.handler);
-    let body = params.iter().find(|param| matches!(param.extractor, Extractor::Json | Extractor::Form) && !param.fields.is_empty())?;
+    let Some(body) = params.iter().find(|param| matches!(param.extractor, Extractor::Json | Extractor::Form) && !param.fields.is_empty()) else {
+        // A body the handler parses itself (`Bytes`, `String`, `Json<Value>`): the fields
+        // sign-in bodies commonly have, as JSON; the handler reads the ones it knows.
+        let untyped = params.iter().any(|param| param.extractor == Extractor::Body || (param.extractor == Extractor::Json && param.fields.is_empty()));
+        if !untyped {
+            return None;
+        }
+        let field = |name: &str| Field { name: name.to_string(), ty: "String".to_string(), optional: false };
+        return Some(Step { method: "POST".to_string(), path: route.path.clone(), json: true, fields: vec![field("username"), field("email"), field("password")] });
+    };
     if !body.fields.iter().any(|field| credential(&field.name) == Some("password")) {
         return None;
     }
@@ -343,6 +361,21 @@ mod tests {
     }
 
     #[test]
+    fn a_login_that_parses_its_body_itself() {
+        let source = r#"
+            use axum::{body::Bytes, routing::post, Router};
+            async fn auth_login(headers: axum::http::HeaderMap, body: Bytes) -> String { String::new() }
+            pub fn app() -> Router { Router::new().route("/api/auth/login", post(auth_login)) }
+        "#;
+        let project = Project::from_sources(vec![("src/main.rs".to_string(), source.to_string())]);
+        let plan = plan(&project).expect("a sign-in plan");
+        let account = Account { username: "u1".into(), email: "u1@example.com".into(), password: "pw".into() };
+        let body = request(&plan.login, &account, false).body.unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((value["username"].as_str(), value["password"].as_str()), (Some("u1"), Some("pw")));
+    }
+
+    #[test]
     fn the_programs_own_first_account_is_seeded() {
         let variables: Vec<String> = ["APP_ADMIN_EMAIL", "APP_ADMIN_PASSWORD", "DATABASE_PASSWORD", "SMTP_PASS", "PORT", "ADMIN_TOKEN"]
             .iter()
@@ -353,6 +386,9 @@ mod tests {
         assert!(seeded.contains(&("APP_ADMIN_EMAIL".to_string(), SEED_EMAIL.to_string())));
         assert!(!seeded.iter().any(|(name, _)| name == "DATABASE_PASSWORD" || name == "SMTP_PASS" || name == "ADMIN_TOKEN"));
         assert!(seed_settings(&["ADMIN_EMAIL".to_string()]).is_empty(), "an identity alone opens no session");
+        // A program with a single password and no accounts.
+        let single: Vec<String> = ["INITIAL_PASSWORD", "REDIS_PASSWORD", "OPENAI_API_KEY"].iter().map(|name| name.to_string()).collect();
+        assert_eq!(seed_settings(&single), vec![("INITIAL_PASSWORD".to_string(), SEED_PASSWORD.to_string())]);
     }
 
     #[test]
