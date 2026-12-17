@@ -117,7 +117,7 @@ mod tests {
             description: String::new(),
             remediation: String::new(),
             entry_alternatives: Vec::new(),
-            input: Some(InputPlan { location: InputLocation::Json, names: vec!["path".into()], position: None, siblings: Vec::new(), encoding: None }),
+            input: Some(InputPlan { location: InputLocation::Json, names: vec!["path".into()], position: None, siblings: Vec::new(), encoding: None, prefix: None }),
             undrivable: None,
             security_severity: None,
         }

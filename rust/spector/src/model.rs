@@ -170,6 +170,10 @@ pub struct InputPlan {
     /// every value the verifier sends is encoded that way first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoding: Option<String>,
+    /// A value of the shape the program's validator asks for (`https://example.com/` where it
+    /// wants a URL), written before every value the verifier sends in the input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

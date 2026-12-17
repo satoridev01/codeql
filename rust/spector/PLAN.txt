@@ -273,6 +273,15 @@ Then the engines, in the order of the losses they remove (measured each hour):
    registered account promoted through the database sidecar the verifier owns; the
    program's mail caught by a sidecar so a confirmation link or a magic link is followed;
    the program's own commands that create its first account run before it starts.
+   Done (2026-12-17): tokens signed with a secret the verifier knows (one it set, one
+   the source hard-codes; `src/jwt.rs`), accepted on open.base; tokens also presented in
+   the program's own header (`x-orqella-admin-token`); the fixed headers a program
+   requires of every request (`x-orqella: 1`). Next: promotion in the database. open.base
+   signs the account in (register, login, and an accepted forged token) and still answers
+   403: roles are rows of `_permissions`, granted by an administrator. With SQLite in the
+   sandbox, the table holding the account's role (a `user_id`/`role` pair, an `is_admin`
+   or `role` column of the users) is written as an operator would; the finding then needs
+   high privileges, and its CVSS says so.
 3. Resource chaining. A route acting on something that must exist first gets it created
    through the program's own route, its identifier read from the answer.
 4. More provable classes. Open redirect, template injection and response header injection

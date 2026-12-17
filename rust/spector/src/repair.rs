@@ -91,6 +91,34 @@ fn type_for(expected: &str) -> Option<&'static str> {
 /// The candidate with its other fields repaired as `answer` asks, for the request whose body
 /// was `sent`; `None` when the answer asks for nothing that can be changed (or for a change
 /// to the input the attack goes through).
+/// A value of the shape a validator's message asks of the attacked input, to write before the
+/// verifier's own: what `must start with "X"` names, or a git URL, a URL or an e-mail address.
+pub fn validator_prefix(answer: &str) -> Option<String> {
+    let lower = answer.to_ascii_lowercase();
+    for phrase in ["must start with", "must begin with", "should start with", "has to start with"] {
+        if let Some(position) = lower.find(phrase) {
+            let rest = answer[position + phrase.len()..].trim_start();
+            let mark = rest.chars().next().filter(|mark| matches!(mark, '"' | '\'' | '`'))?;
+            let literal = rest[1..].split(mark).next()?.to_string();
+            let plain = !literal.is_empty() && literal.len() <= 40 && !literal.chars().any(|c| c.is_control() || c == ' ');
+            return plain.then_some(literal);
+        }
+    }
+    let asks = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    if !asks(&["must be", "is required", "invalid", "expected", "should be", "not a valid", "must contain"]) {
+        return None;
+    }
+    if asks(&["git url", "git repository", "git repo", "repository url"]) {
+        Some("https://github.com/spector/spector.git".to_string())
+    } else if asks(&["url", "uri", "http"]) {
+        Some("https://example.com/".to_string())
+    } else if asks(&["e-mail", "email"]) {
+        Some("spector@example.com".to_string())
+    } else {
+        None
+    }
+}
+
 pub fn repair(candidate: &Candidate, sent: Option<&str>, answer: &str) -> Option<Candidate> {
     let mut shaped = candidate.clone();
     let plan = shaped.input.as_mut()?;
@@ -155,6 +183,15 @@ pub fn repair(candidate: &Candidate, sent: Option<&str>, answer: &str) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_validators_message_says_what_the_value_must_look_like() {
+        assert_eq!(validator_prefix("module source must be a git URL").as_deref(), Some("https://github.com/spector/spector.git"));
+        assert_eq!(validator_prefix("invalid url: relative URL without a base").as_deref(), Some("https://example.com/"));
+        assert_eq!(validator_prefix("the path must start with \"/srv/data\"").as_deref(), Some("/srv/data"));
+        assert_eq!(validator_prefix("unknown theme"), None);
+        assert_eq!(validator_prefix("module not found"), None);
+    }
 
     #[test]
     fn reads_what_serde_said() {

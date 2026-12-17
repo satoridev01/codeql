@@ -502,7 +502,7 @@ fn mcp_input(tool: &crate::routes::McpTool, expr: &str, line: Option<&str>, col:
         .filter(|field| field.name != name && !field.optional)
         .map(|field| Sibling { location: InputLocation::Tool, name: field.name.clone(), ty: field.ty.clone(), value: None })
         .collect();
-    Ok(InputPlan { location: InputLocation::Tool, names: vec![name], position: None, siblings, encoding: None })
+    Ok(InputPlan { location: InputLocation::Tool, names: vec![name], position: None, siblings, encoding: None, prefix: None })
 }
 
 fn entry_of(route: &Route) -> Entry {
@@ -696,7 +696,7 @@ fn plan_input(site: &SourceSite, steps: &[Step], sources: &mut Sources, numbers:
             }
         }
     }
-    Ok(InputPlan { location, names, position, siblings, encoding: None })
+    Ok(InputPlan { location, names, position, siblings, encoding: None, prefix: None })
 }
 
 /// The handler parameter that authenticates the caller, by its type: an extractor that

@@ -182,7 +182,8 @@ pub fn apply(candidate: &Candidate, hint: &Hint) -> Option<Candidate> {
         }
     }
     let encoding = hint.encoding.clone().or(plan.encoding.clone());
-    shaped.input = Some(InputPlan { location, names: name.into_iter().collect(), position, siblings, encoding });
+    let prefix = candidate.input.as_ref().and_then(|plan| plan.prefix.clone());
+    shaped.input = Some(InputPlan { location, names: name.into_iter().collect(), position, siblings, encoding, prefix });
     (shaped.input != candidate.input
         || shaped.entry.route != candidate.entry.route
         || shaped.entry.method != candidate.entry.method

@@ -660,6 +660,8 @@ fn run_group(
         let reencoded: Option<Candidate>;
         // The request with its other fields repaired from the framework's own message.
         let repaired: Option<Candidate>;
+        // The input with a value of the shape the program's validator asks for before the attack.
+        let prefixed: Option<Candidate>;
         let mut session = Session::new(sandbox.as_mut(), candidate, progress, "original");
         // An MCP tool is called within a session the server hands out.
         if let Err(reason) = session.open_mcp() {
@@ -823,6 +825,8 @@ fn run_group(
             // the other fields is repaired, a round at a time.
             let mut shaped = session.candidate.clone();
             let mut rounds = 0;
+            // The answer to a harmless value that no field repair addresses: a validator's.
+            let mut prefix_from: Option<crate::driver::Response> = None;
             for _ in 0..4 {
                 let Some(spec) = exploit::harmless_request(&shaped, &session.auth) else { break };
                 let answer = session.sandbox.send(&spec);
@@ -839,8 +843,39 @@ fn run_group(
                             // What the program said instead: the next repair to learn.
                             let said: String = answer.body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
                             progress.debug(format!("answered {} with nothing to repair: {said}", answer.status));
+                            prefix_from = Some(answer);
                         }
                         break;
+                    }
+                }
+            }
+            // A validator of the attacked input itself (`module source must be a git URL`): a value
+            // of the shape it asks for goes first, when a harmless request with it is no longer
+            // refused the same way.
+            if let Some(refused) = &prefix_from {
+                if let Some(prefix) = crate::repair::validator_prefix(&refused.body) {
+                    let mut shaped = session.candidate.clone();
+                    if let Some(plan) = shaped.input.as_mut() {
+                        plan.prefix = Some(prefix.clone());
+                    }
+                    let passes = exploit::harmless_request(&shaped, &session.auth).is_some_and(|spec| {
+                        let answer = session.sandbox.send(&spec);
+                        !(matches!(answer.status, 400 | 422) && answer.body == refused.body)
+                    });
+                    if passes {
+                        progress.debug(format!("answered {}: the input's validator accepts a value that starts with `{prefix}`; trying again", refused.status));
+                        prefixed = Some(shaped);
+                        let previous = session.candidate;
+                        session.candidate = prefixed.as_ref().unwrap_or(candidate);
+                        let (retried, retried_hit) = exploit::verify(&mut session);
+                        tried_by.push("validator-prefix".to_string());
+                        if retried.is_verified() {
+                            exploitation = retried;
+                            hit = retried_hit;
+                            enabled_by.push("validator-prefix".to_string());
+                        } else {
+                            session.candidate = previous;
+                        }
                     }
                 }
             }
