@@ -70,6 +70,8 @@ pub struct CodeQl {
 }
 
 pub struct ScanOptions {
+    /// The language whose extractor and queries run (detected from the checkout).
+    pub language: crate::language::Language,
     pub threads: usize,
     pub ram_mb: usize,
     pub timeout: Duration,
@@ -92,7 +94,8 @@ pub struct ScanOptions {
 /// What `database analyze` runs, as host paths.
 struct Queries {
     suite: String,
-    facts: PathBuf,
+    /// The adapter's fact queries, for the languages that have them.
+    facts: Option<PathBuf>,
     /// Directories the CLI resolves pack names in.
     search: Vec<PathBuf>,
 }
@@ -112,6 +115,12 @@ fn built_pack(packs: &Path, name: &str) -> Result<PathBuf> {
 impl Queries {
     fn resolve(options: &ScanOptions, own_packs: &Path) -> Result<Queries> {
         let mut search = vec![own_packs.to_path_buf()];
+        if options.language != crate::language::Language::Rust {
+            // Another language: the bundle's own security suite for it, precompiled; the
+            // adapter's Rust facts and models do not apply.
+            let suite = options.suite.clone().unwrap_or_else(|| options.language.suite().to_string());
+            return Ok(Queries { suite, facts: None, search });
+        }
         if let Some(packs) = &options.packs {
             let facts = built_pack(packs, "satori/rust-spector-facts")?;
             for (name, text) in FACTS_PACK.iter().filter(|(name, _)| name.ends_with(".ql")) {
@@ -132,7 +141,7 @@ impl Queries {
                     suite.to_string_lossy().into_owned()
                 }
             };
-            return Ok(Queries { suite, facts, search });
+            return Ok(Queries { suite, facts: Some(facts), search });
         }
         let suite = match (&options.suite, &options.ql_root) {
             (Some(suite), _) => suite.clone(),
@@ -145,7 +154,7 @@ impl Queries {
             }
             search.push(root.clone());
         }
-        Ok(Queries { suite, facts: own_packs.join("facts"), search })
+        Ok(Queries { suite, facts: Some(own_packs.join("facts")), search })
     }
 }
 
@@ -238,17 +247,19 @@ impl CodeQl {
     /// maps a host path to where the CLI sees it.
     fn analyze_arguments(options: &ScanOptions, queries: &Queries, path: &dyn Fn(&Path) -> String) -> Vec<String> {
         let suite = Path::new(&queries.suite);
-        let mut arguments = vec![
-            if suite.is_absolute() { path(suite) } else { queries.suite.clone() },
-            path(&queries.facts),
+        let mut arguments = vec![if suite.is_absolute() { path(suite) } else { queries.suite.clone() }];
+        if let Some(facts) = &queries.facts {
+            arguments.push(path(facts));
+        }
+        arguments.extend([
             "--additional-packs".to_string(),
             queries.search.iter().map(|directory| path(directory)).collect::<Vec<_>>().join(":"),
             "--format=sarif-latest".to_string(),
             "--no-sarif-add-snippets".to_string(),
             format!("--threads={}", options.threads),
             format!("--ram={}", options.ram_mb),
-        ];
-        if !options.no_models {
+        ]);
+        if !options.no_models && options.language == crate::language::Language::Rust {
             arguments.extend(["--model-packs".to_string(), MODELS_PACK_NAME.to_string()]);
         }
         for model in &options.threat_models {
@@ -266,7 +277,8 @@ impl CodeQl {
             self.command()
                 .args(["database", "create"])
                 .arg(&database)
-                .args(["--language=rust", "--overwrite", &threads, "--source-root"])
+                .arg(format!("--language={}", options.language.codeql()))
+                .args(["--overwrite", &threads, "--source-root"])
                 .arg(source_root),
             None,
             options.timeout,
@@ -316,6 +328,7 @@ impl CodeQl {
             }
         };
         let request = scan::Request {
+            language: options.language,
             source: source_root,
             dist,
             packs: own_packs,
@@ -485,6 +498,7 @@ mod tests {
         std::fs::write(queries.join("qlpack.yml"), "name: codeql/rust-queries\n").unwrap();
         std::fs::write(queries.join("codeql-suites/rust-security-extended.qls"), "").unwrap();
         let options = ScanOptions {
+            language: crate::language::Language::Rust,
             threads: 2,
             ram_mb: 2000,
             timeout: Duration::from_secs(60),
@@ -497,7 +511,7 @@ mod tests {
         };
         let resolved = Queries::resolve(&options, &own).unwrap();
         assert!(resolved.suite.ends_with("codeql/rust-queries/0.1.48/codeql-suites/rust-security-extended.qls"));
-        assert_eq!(resolved.facts, facts);
+        assert_eq!(resolved.facts, Some(facts.clone()));
         let arguments = CodeQl::analyze_arguments(&options, &resolved, &|path| {
             path.strip_prefix(&built).map(|inside| format!("/opt/rs-compiled/{}", inside.display())).unwrap_or_else(|_| "/work/packs".to_string())
         });

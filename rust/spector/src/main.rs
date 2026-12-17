@@ -14,6 +14,7 @@ mod exploit;
 mod fix;
 mod hint;
 mod instrument;
+mod language;
 mod jwt;
 mod license;
 mod marker;
@@ -464,7 +465,12 @@ fn scan(args: ScanArgs) -> Result<u8> {
                 notes.push(note);
             }
             let work = util::temp_dir("rustspector-scan").context("creating a work directory")?;
+            let language = crate::language::Language::detect(&root);
+            if language != crate::language::Language::Rust {
+                notes.push(format!("the checkout is analyzed as {} (its manifest is nearest the root)", language.codeql()));
+            }
             let options = codeql::ScanOptions {
+                language,
                 threads: args.threads.max(1),
                 ram_mb: args.ram,
                 timeout: Duration::from_secs(args.scan_timeout),

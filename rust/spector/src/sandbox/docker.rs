@@ -658,6 +658,39 @@ impl DockerSandbox {
 }
 
 /// Builds the base image once per content of its Dockerfile and helper.
+/// The Go image: the latest Go on Debian (glibc, a C compiler for cgo), the same tools as the
+/// base image, and the marker built there. `GOTOOLCHAIN=auto` fetches a newer Go a module asks for
+/// into the module cache, during the fetch, which has the network.
+const GO_DOCKERFILE: &str = r#"FROM BASE AS rust
+FROM golang:1.27-trixie
+RUN apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      gcc libc6-dev pkg-config git curl ca-certificates tzdata sqlite3 nodejs \
+      iputils-ping dnsutils netcat-openbsd iproute2 procps file zip unzip xz-utils jq wget openssl socat \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=rust /usr/local/bin/spector-marker /usr/local/bin/spector-marker
+RUN groupadd -g 10001 spector && useradd -u 10001 -g 10001 -m -d /home/spector spector \
+ && mkdir -p /gomod /gocache /src /app /spector-bin /work \
+ && chown 10001:10001 /gomod /gocache /src /app /spector-bin /work
+ENV GOMODCACHE=/gomod GOCACHE=/gocache GOPATH=/tmp/go GOTELEMETRY=off GOFLAGS=-buildvcs=false GOTOOLCHAIN=auto
+"#;
+
+/// The shared Go module cache: downloads once per module version for every scan and build.
+pub const GOMOD_VOLUME: &str = "rustspector-gomod";
+
+/// The image a language's scans and programs run in.
+pub fn ensure_language_image(language: crate::language::Language) -> Result<String, StageError> {
+    let base = ensure_base_image()?;
+    match language {
+        crate::language::Language::Rust => Ok(base),
+        crate::language::Language::Go => {
+            let dockerfile = GO_DOCKERFILE.replacen("BASE", &base, 1);
+            let digest = util::sha256_hex(dockerfile.as_bytes());
+            ensure_image(&format!("rustspector-go:{}", &digest[..12]), "go", &[("Dockerfile", &dockerfile)])
+        }
+    }
+}
+
 pub fn ensure_base_image() -> Result<String, StageError> {
     let digest = util::sha256_hex(format!("{DOCKERFILE}\0{MARKER_SOURCE}").as_bytes());
     ensure_image(&format!("rustspector-base:{}", &digest[..12]), "base", &[("Dockerfile", DOCKERFILE), ("marker.rs", MARKER_SOURCE)])

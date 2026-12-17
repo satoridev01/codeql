@@ -13,7 +13,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::codeql::EXTRACTOR_TOOLCHAIN;
-use crate::sandbox::docker::{docker, docker_owned, ensure_base_image, CARGO_VOLUME, LABEL, QUICK, USER};
+use crate::sandbox::docker::{docker, docker_owned, ensure_language_image, CARGO_VOLUME, GOMOD_VOLUME, LABEL, QUICK, USER};
 use crate::util;
 
 /// Where the host directories appear in the containers.
@@ -33,6 +33,8 @@ const MAX_MANIFESTS: usize = 24;
 const FETCH_PER_MANIFEST_S: u64 = 1800;
 
 pub struct Request<'a> {
+    /// The language whose extractor runs.
+    pub language: crate::language::Language,
     pub source: &'a Path,
     /// The unpacked CodeQL distribution (the directory that holds the `codeql` launcher).
     pub dist: &'a Path,
@@ -152,7 +154,10 @@ fn bind(host: &Path, mount: &str) -> Result<String, String> {
 /// Builds the database and runs the queries in containers. Returns the SARIF log's text and
 /// notes about what the analysis lacked.
 pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
-    let image = ensure_base_image().map_err(|error| error.message().to_string())?;
+    let go = request.language == crate::language::Language::Go;
+    let image = ensure_language_image(request.language).map_err(|error| error.message().to_string())?;
+    // The dependency cache the language's downloads go to, shared by every scan and build.
+    let cache_volume = if go { GOMOD_VOLUME } else { CARGO_VOLUME };
     let defaults = crate::sandbox::Options::default();
     // A database of a repository under the size limit stays well under 8 GB.
     crate::sandbox::sweep_ram_dirs(Duration::from_secs(6 * 3600), &image);
@@ -169,13 +174,13 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
     let started = Instant::now();
     let remaining = |floor: u64| request.timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(floor));
 
-    let volumes: Vec<String> = [scan.name("-src"), scan.name("-work"), CARGO_VOLUME.to_string()]
+    let volumes: Vec<String> = [scan.name("-src"), scan.name("-work"), cache_volume.to_string()]
         .into_iter()
         .filter(|volume| !(scan.ram_work.is_some() && *volume == scan.name("-work")))
         .collect();
     for volume in volumes {
         let mut create = vec!["volume".to_string(), "create".to_string()];
-        if volume == CARGO_VOLUME {
+        if volume == cache_volume {
             create.extend(["--label".to_string(), format!("{LABEL}.cache=1")]);
         } else {
             create.extend(scan.labels());
@@ -220,7 +225,24 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
     // extracted without its dependencies. The manifests are taken shallowest first, and one a
     // workspace fetched already is not fetched again: every fetch takes cargo's package-cache
     // lock, which all the scans and builds on the host share.
-    let fetch_script = format!(
+    let fetch_script = if go {
+        // Each module, shallowest first: its dependencies (and a newer Go the module asks for,
+        // `GOTOOLCHAIN=auto`) into the shared module cache. A module that does not resolve is
+        // extracted without its dependencies.
+        format!(
+            "cd /src || exit 1; : > /tmp/failed; \
+             find . -name go.mod -not -path '*/vendor/*' -not -path '*/testdata/*' -not -path '*/node_modules/*' \
+             | awk -F/ '{{ print NF, $0 }}' | sort -n | cut -d' ' -f2- | head -n {MAX_MANIFESTS} > /tmp/manifests; \
+             while IFS= read -r manifest; do \
+                 directory=$(dirname \"$manifest\"); \
+                 if ! (cd \"$directory\" && GOFLAGS=-mod=mod timeout {FETCH_PER_MANIFEST_S} go mod download >/dev/null 2>/tmp/fetch.err); then \
+                     echo \"$manifest: $(grep -m2 . /tmp/fetch.err | tr '\\n' ' ' | cut -c1-300)\" >> /tmp/failed; \
+                 fi; \
+             done < /tmp/manifests; \
+             echo \"{FETCH_SUMMARY} manifests=$(($(wc -l < /tmp/manifests))) failed=$(($(wc -l < /tmp/failed)))\" >&2; \
+             head -n 3 /tmp/failed >&2; true"
+        )
+    } else { format!(
         "export RUSTUP_TOOLCHAIN={EXTRACTOR_TOOLCHAIN}; cd /src || exit 1; : > /tmp/failed; \
          find . -name Cargo.toml -not -path '*/target/*' -not -path '*/node_modules/*' -not -path '*/vendor/*' \
          | awk -F/ '{{ print NF, $0 }}' | sort -n | cut -d' ' -f2- | head -n {MAX_MANIFESTS} > /tmp/manifests; \
@@ -238,8 +260,8 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
          done < /tmp/manifests; \
          echo \"{FETCH_SUMMARY} manifests=$(($(wc -l < /tmp/manifests))) failed=$(($(wc -l < /tmp/failed)))\" >&2; \
          head -n 3 /tmp/failed >&2; true"
-    );
-    let cargo_rw = format!("{CARGO_VOLUME}:/cargo-home");
+    ) };
+    let cargo_rw = if go { format!("{GOMOD_VOLUME}:/gomod") } else { format!("{CARGO_VOLUME}:/cargo-home") };
     // At most half of the scan's time: on a slow link the downloads are most of it, and
     // what was not downloaded only costs precision.
     let fetch_limit = remaining(60).min(request.timeout / 2);
@@ -263,10 +285,13 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
 
     // The database: the project's build scripts and procedural macros run here, offline.
     let memory = format!("{}m", (request.ram_mb + 6144).max(8192));
-    let cargo_ro = format!("{CARGO_VOLUME}:/cargo-home:ro");
+    // Go's extractor builds the module: its cache is mounted where Go reads it.
+    let cargo_ro = if go { format!("{GOMOD_VOLUME}:/gomod") } else { format!("{CARGO_VOLUME}:/cargo-home:ro") };
     let extract_script = format!(
-        "export CARGO_NET_OFFLINE=true; exec {DIST_MOUNT}/codeql database create /work/db --language=rust --overwrite \
+        "export CARGO_NET_OFFLINE=true GOPROXY=off GOFLAGS='-mod=mod -buildvcs=false'; \
+         exec {DIST_MOUNT}/codeql database create /work/db --language={language} --overwrite \
          --threads={threads} --ram={ram} --source-root /src",
+        language = request.language.codeql(),
         threads = request.threads,
         ram = request.ram_mb,
     );
