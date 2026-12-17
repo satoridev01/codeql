@@ -402,7 +402,7 @@ pub fn build_failure(output: &str, exit_code: Option<i32>) -> String {
     }
     if blocks.is_empty() {
         if !killed {
-            text.push_str(&format!("cargo ended with status {} and no compiler error\n", exit_code.map_or("unknown".to_string(), |code| code.to_string())));
+            text.push_str(&format!("the build ended with status {} and no compiler error\n", exit_code.map_or("unknown".to_string(), |code| code.to_string())));
         }
         text.push_str(&crate::util::tail(output, 25));
     } else {

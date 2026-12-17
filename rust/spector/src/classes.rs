@@ -332,6 +332,7 @@ const RULE_ALIASES: &[(&str, &str)] = &[
     ("full-ssrf", "ssrf"),
     ("partial-ssrf", "ssrf"),
     ("server-side-request-forgery", "ssrf"),
+    ("ssrf", "ssrf"),
     ("xss", "xss"),
     ("reflected-xss", "xss"),
     ("reflective-xss", "xss"),

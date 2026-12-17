@@ -557,6 +557,10 @@ impl DockerSandbox {
                 "--memory", &self.options.build_memory, "--cpus", &self.options.build_jobs.to_string(),
                 "--tmpfs", "/tmp:rw,exec,nosuid,size=2g,mode=1777",
                 "-e", "HOME=/deps/home", "-e", "CI=1",
+                // The build runs as a user without a passwd entry: a JVM takes `/root` for its
+                // home (Maven's repository, Gradle's caches) unless told otherwise.
+                "-e", "JAVA_TOOL_OPTIONS=-Duser.home=/deps/home", "-e", "GRADLE_USER_HOME=/deps/home/.gradle",
+                "-e", "DOTNET_CLI_HOME=/deps/home", "-e", "NUGET_PACKAGES=/deps/home/.nuget/packages",
                 "-v", &format!("{}:/src", self.name("src")),
                 "-v", &deps,
                 "-v", &format!("{}:/spector-bin", self.name("bin")),
