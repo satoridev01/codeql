@@ -308,7 +308,7 @@ class StageTest(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(str(stage))), [".satori.yml", "report.json", "rustspector-jsspector-compat"])
         replay = stage / "rustspector-jsspector-compat"
         self.assertEqual((stage / ".satori.yml").read_text(encoding="utf-8"),
-                         'settings:\n  name: "RustSpector verified exploit (0.1.0+5a863f0)"\n'
+                         'settings:\n  name: "CodeQL"\n'
                          'test:\n  run:\n    - "%s scan --json ."\n' % replay)
         self.assertEqual(replay.read_text(encoding="utf-8"), "#!/bin/sh\nexec cat -- %s\n" % (stage / "report.json"))
         self.assertEqual(stat.S_IMODE(replay.stat().st_mode), 0o700)
@@ -317,11 +317,11 @@ class StageTest(unittest.TestCase):
                                  cwd=str(stage))
         self.assertEqual(json.loads(printed.stdout), report)
 
-    def test_without_a_build_the_name_has_no_parenthesis_and_no_other_setting_is_written(self):
+    def test_the_name_is_the_tool_and_no_other_setting_is_written(self):
         stage = Path(self.tmp.name)
         satori._stage({"findings": []}, stage)
         playbook = (stage / ".satori.yml").read_text(encoding="utf-8")
-        self.assertIn('\n  name: "RustSpector verified exploit"\n', playbook)
+        self.assertIn('\n  name: "CodeQL"\n', playbook)
         for absent in ("video", "description", "(", "git "):
             self.assertNotIn(absent, playbook)
         self.assertEqual(len([line for line in playbook.splitlines() if line.startswith("    - ")]), 1)
@@ -332,7 +332,8 @@ class StageTest(unittest.TestCase):
         satori._stage({"findings": [], "n": 1}, stage, 'build "x"\nsecond: line')
         playbook = (stage / ".satori.yml").read_text(encoding="utf-8")
         self.assertEqual(len(playbook.splitlines()), 5)                  # nothing in a name or a path adds a line
-        self.assertIn(r'name: "RustSpector verified exploit (build \"x\"\nsecond: line)"', playbook)
+        self.assertIn('name: "CodeQL"', playbook)
+        self.assertNotIn("second: line", playbook, "the build is a tag, not part of the name")
         command = json.loads(playbook.splitlines()[-1].split("- ", 1)[1])
         printed = subprocess.run(shlex.split(command), capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(printed.stdout), {"findings": [], "n": 1})
@@ -369,7 +370,7 @@ class SynchronizeTest(StateCase):
         self.assertTrue(os.path.basename(fake.staged["stage"]).startswith("rustspector-satori-sync-"))
         self.assertFalse(os.path.exists(fake.staged["stage"]))          # the stage is removed afterwards
         self.assertEqual(fake.staged["files"], [".satori.yml", "report.json", "rustspector-jsspector-compat"])
-        self.assertIn('  name: "RustSpector verified exploit"\n', fake.staged["playbook"])
+        self.assertIn('  name: "CodeQL"\n', fake.staged["playbook"])
         self.assertEqual(len(fake.staged["commands"]), 1)
         self.assertTrue(fake.staged["commands"][0].endswith("/rustspector-jsspector-compat scan --json ."))
         report = fake.staged["report"]
@@ -441,7 +442,7 @@ class SynchronizeTest(StateCase):
                                                    ("scanner_build", "0.1.0+5a863f0"),
                                                    ("security_advisories", "enabled"),
                                                    ("run", "20261215T120000Z-abc123")])
-        self.assertIn('  name: "RustSpector verified exploit (0.1.0+5a863f0)"\n', fake.staged["playbook"])
+        self.assertIn('  name: "CodeQL"\n', fake.staged["playbook"])
         for reserved in ("sync_key", "repo", "revision", "tool"):
             refused = self.sync(FakeSatori(), finding("rss1-7"), extra_tags=[(reserved, "x")])
             self.assertFalse(refused.success)

@@ -495,6 +495,8 @@ class SyncResult:
 #: verdict, the reproduction and the proven fix of each finding. The report RustSpector
 #: writes has the shape that parser reads, so the replay carries that word in its name.
 REPLAY_NAME = "rustspector-jsspector-compat"
+#: The name of the playbook of every execution: the tool, as the Satori catalog names it.
+PLAYBOOK_NAME = "CodeQL"
 #: Tags the synchronization sets itself; an extra tag may not replace one (the last
 #: `--tag` of a name wins, and `sync_key` is what makes a resumed pass find its execution).
 RESERVED_TAGS = frozenset({"campaign", "tool", "repo", "revision", "sync_key", "peer_review_policy",
@@ -509,14 +511,16 @@ def playbook_commands(replay: util.PathLike) -> List[str]:
 
 def _stage(report: Mapping[str, Any], stage: Path, build: Optional[str] = None) -> None:
     """Write what `satori-v2 local` runs into `stage`: the report, a replay script that
-    prints it, and a playbook whose only command is that script. The execution's name
-    carries the scanner build that produced the evidence, when one is given."""
+    prints it, and a playbook named after the tool (CodeQL) whose only command is that
+    script. The scanner build that produced the evidence is the execution's `scanner_build`
+    tag, not part of the name."""
     report_path = stage / "report.json"
     report_path.write_text(json.dumps(report, sort_keys=True) + "\n", encoding="utf-8")
     replay = stage / REPLAY_NAME
     replay.write_text("#!/bin/sh\nexec cat -- %s\n" % shlex.quote(str(report_path)), encoding="utf-8")
     replay.chmod(0o700)
-    name = "RustSpector verified exploit%s" % (" (%s)" % build if build else "")
+    del build  # recorded in the `scanner_build` tag
+    name = PLAYBOOK_NAME
     commands = "".join("    - %s\n" % json.dumps(command) for command in playbook_commands(replay))
     # a JSON string is a YAML double-quoted scalar: nothing in a name or a path can end it
     (stage / ".satori.yml").write_text(
