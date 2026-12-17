@@ -344,7 +344,7 @@ def probe_checkout(path: util.PathLike) -> Manifests:
     return _manifests(names, "checkout", workspace)
 
 
-def skip_reason(manifests: Manifests) -> Optional[str]:
+def skip_reason(manifests: Manifests, language: str = "Rust") -> Optional[str]:
     """Why the repository is not analyzed, or `None`.
 
         supported framework found            None (also in a lockfile: it may be direct)
@@ -355,6 +355,9 @@ def skip_reason(manifests: Manifests) -> Optional[str]:
     In a lockfile the last two are conclusive although it lists indirect packages too: what is
     absent from every package of the build is not used.
     """
+    if language.lower() != "rust":
+        # Another language: Cargo files say nothing of it; its scan's candidates decide.
+        return None
     if manifests.supported or manifests.source == "unknown":
         return None
     return "unsupported-framework" if manifests.frameworks else "no-web-framework"

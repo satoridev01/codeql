@@ -410,7 +410,7 @@ class Pipeline:
             self.log("warning", "GitHub's budget is spent (%.0f s); %s is left for a later pass" % (limited.wait, job.name))
             self.emit("repo_skipped", repository=job.name, stage="precheck", reason="rate-limited")
             return False
-        reason = prefilter.skip_reason(job.manifests)
+        reason = prefilter.skip_reason(job.manifests, self.options.language)
         if reason:
             self.skip(job, "precheck", reason, detail=",".join(job.manifests.frameworks) or None)
             return False
@@ -441,7 +441,7 @@ class Pipeline:
             self.skip(job, "clone", "oversized", detail="%d KiB" % cloned.size_kb)
             return False
         job.manifests = prefilter.probe_checkout(destination)
-        reason = prefilter.skip_reason(job.manifests)
+        reason = prefilter.skip_reason(job.manifests, self.options.language)
         if reason:
             self.skip(job, "clone", reason, detail=",".join(job.manifests.frameworks) or None)
             return False
