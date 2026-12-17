@@ -66,6 +66,9 @@ pub enum Family {
     /// A debugger, management endpoints, a directory listing or the project's own files the
     /// program serves to anyone.
     Exposure,
+    /// A merge or an assignment that writes a request's `__proto__` into Object.prototype: a
+    /// gadget of the framework then shows the polluted property.
+    PrototypePollution,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -253,6 +256,17 @@ pub const CATALOG: &[ClassInfo] = &[
         description: "The program serves to anyone what is meant for its developers or operators: an interactive debugger, management endpoints that read its settings and change its behaviour, a listing of its directories, or the project's own files.",
         remediation: "Turn the debugger off outside development, expose management endpoints only on a private port or behind authentication and only those needed, disable directory browsing, and serve a dedicated public directory rather than the project's root.",
         cvss_impact: "VC:H/VI:L/VA:N/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
+        rule: "rust/prototype-pollution",
+        class: "prototype-pollution",
+        cwe: "CWE-1321",
+        severity: Severity::Medium,
+        name: "Prototype pollution",
+        drive: Drive::Driven(Family::PrototypePollution),
+        description: "A request's `__proto__` (or `constructor.prototype`) is merged or assigned into an object, which writes the properties into Object.prototype: every object of the program inherits them, which changes how the framework answers, bypasses checks that read a missing property, and in some programs reaches code execution.",
+        remediation: "Skip `__proto__`, `constructor` and `prototype` keys in merges and dynamic assignments, merge into objects created with `Object.create(null)`, or use a `Map` for keys a request chooses.",
+        cvss_impact: "VC:L/VI:H/VA:L/SC:N/SI:N/SA:N",
     },
     ClassInfo {
         rule: "rust/sql-injection",
@@ -574,6 +588,9 @@ const RULE_ALIASES: &[(&str, &str)] = &[
     ("web/cookie-httponly-not-set", "insecure-cookie"),
     ("sensitive-cookie-not-httponly", "insecure-cookie"),
     ("samesite-none-cookie", "insecure-cookie"),
+    ("prototype-pollution", "prototype-pollution"),
+    ("prototype-pollution-utility", "prototype-pollution"),
+    ("prototype-polluting-assignment", "prototype-pollution"),
     ("flask-debug", "debug-exposure"),
     ("spring-boot-exposed-actuators", "debug-exposure"),
     ("spring-boot-exposed-actuators-config", "debug-exposure"),

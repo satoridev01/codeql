@@ -298,6 +298,15 @@
       "not_when": "the program only ever runs on a developer's machine",
       "change": "Turn the debugger off unless an explicit development setting enables it, expose only the management endpoints needed and behind authentication or on a private port, disable directory browsing, and serve a dedicated public directory.",
       "example": "import os\n\nif __name__ == '__main__':\n    app.run(debug=os.environ.get('FLASK_DEBUG') == '1')\n"
+    },
+    {
+      "id": "merge-skips-prototype-keys",
+      "class": "prototype-pollution",
+      "language": "JavaScript",
+      "when": "a recursive merge, clone or path assignment copies keys a request chooses into an object",
+      "not_when": "the keys are a fixed list checked before the copy",
+      "change": "Skip the keys __proto__, constructor and prototype (or copy only own enumerable keys into an object created with Object.create(null)), and use a Map where a request chooses arbitrary keys.",
+      "example": "function merge(target, source) {\n  for (const key of Object.keys(source)) {\n    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;\n    const value = source[key];\n    target[key] = value && typeof value === 'object' ? merge(target[key] ?? {}, value) : value;\n  }\n  return target;\n}\n"
     }
   ]
 }

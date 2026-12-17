@@ -33,7 +33,7 @@ DRIVEN_CLASSES = frozenset({"path-traversal", "command-injection", "sql-injectio
                             "code-injection", "url-redirection", "header-injection", "stack-trace-exposure",
                             "cors-misconfiguration", "template-injection", "xxe", "xpath-injection", "jwt-unverified",
                             "redos", "regex-injection", "nosql-injection", "resource-exhaustion",
-                            "insecure-cookie", "debug-exposure"})
+                            "insecure-cookie", "debug-exposure", "prototype-pollution"})
 #: Entry kinds the adapter drives: an HTTP route, an MCP tool at its endpoint, the program itself
 #: for a hard-coded key or default password (no route of their own), and a request a model
 #: recovers before the attack, in a language whose routes the adapter does not read itself.
