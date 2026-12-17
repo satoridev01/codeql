@@ -13,6 +13,7 @@ mod codeql;
 mod driver;
 mod exploit;
 mod fix;
+mod go_facts;
 mod hint;
 mod instrument;
 mod language;

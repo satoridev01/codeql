@@ -89,6 +89,8 @@ impl Facts {
 
 pub fn build(root: &Path, log: &Log, project: &Project) -> Built {
     let facts = Facts::read(log);
+    // The Go facts, when the scan ran them: the entry of a Go alert from CodeQL's own models.
+    let go_facts = crate::go_facts::GoFacts::read(log);
     let mut sources = Sources { root, cache: HashMap::new() };
     let mut notes = Vec::new();
     let mut candidates: Vec<Candidate> = Vec::new();
@@ -96,7 +98,7 @@ pub fn build(root: &Path, log: &Log, project: &Project) -> Built {
     let mut unmapped: Vec<String> = Vec::new();
 
     for result in &log.results {
-        if result.rule.starts_with(FACT_RULE_PREFIX) {
+        if result.rule.starts_with(FACT_RULE_PREFIX) || result.rule.starts_with(crate::go_facts::RULE_PREFIX) {
             continue;
         }
         let rule_meta = log.rules.get(&result.rule);
@@ -134,6 +136,26 @@ pub fn build(root: &Path, log: &Log, project: &Project) -> Built {
             Some(found) => found,
             None => (candidate(result, None, &info, log, project, &facts, &mut sources), None),
         };
+        let mut built = built;
+        if built.entry.kind == "request" && result.location.file.ends_with(".go") && !go_facts.is_empty() {
+            // The route, the method and the input from the Go facts, in place of a model's guess.
+            if let Some(found) = go_facts.entry(result) {
+                if let (Some(location), Some(name)) = (found.location, found.name.clone()) {
+                    let entry_of = |(method, path): &(String, String)| Entry {
+                        kind: "http".to_string(),
+                        method: Some(method.clone()),
+                        route: Some(path.clone()),
+                        file: Some(result.location.file.clone()),
+                        line: None,
+                        tool: None,
+                    };
+                    built.entry = entry_of(&found.routes[0]);
+                    built.entry_alternatives = found.routes.iter().skip(1).map(entry_of).collect();
+                    built.input = Some(InputPlan { location, names: vec![name.clone()], position: None, siblings: Vec::new(), encoding: None, prefix: None });
+                    built.source.name = Some(name);
+                }
+            }
+        }
         let key = (result.rule.clone(), result.location.clone(), source_step);
         if seen.contains(&key) {
             continue;

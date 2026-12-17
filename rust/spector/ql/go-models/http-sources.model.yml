@@ -1,0 +1,27 @@
+# Request inputs that codeql/go-all 9.0.1 does not model as remote sources.
+#
+# A row belongs here only with a handler in the test app that is reported with the row and
+# missed without it.
+extensions:
+  - addsTo:
+      pack: codeql/go-all
+      extensible: sourceModel
+    data:
+      # Go 1.22 path wildcards: `mux.HandleFunc("GET /items/{id}", ...)` + `r.PathValue("id")`.
+      - ["net/http", "Request", true, "PathValue", "", "", "ReturnValue", "remote", "manual"]
+      # httprouter has no model at all upstream.
+      - ["github.com/julienschmidt/httprouter", "Params", true, "ByName", "", "", "ReturnValue", "remote", "manual"]
+      - ["github.com/julienschmidt/httprouter", "", false, "ParamsFromContext", "", "", "ReturnValue", "remote", "manual"]
+      # fiber has sink rows upstream but no source rows.
+      - ["github.com/gofiber/fiber", "Ctx", true, "Query", "", "", "ReturnValue", "remote", "manual"]
+      - ["github.com/gofiber/fiber", "Ctx", true, "Params", "", "", "ReturnValue", "remote", "manual"]
+      - ["github.com/gofiber/fiber", "Ctx", true, "FormValue", "", "", "ReturnValue", "remote", "manual"]
+      - ["github.com/gofiber/fiber", "Ctx", true, "Get", "", "", "ReturnValue", "remote", "manual"]
+      - ["github.com/gofiber/fiber", "Ctx", true, "Cookies", "", "", "ReturnValue", "remote", "manual"]
+      - ["github.com/gofiber/fiber", "Ctx", true, "Body", "", "", "ReturnValue", "remote", "manual"]
+      - ["github.com/gofiber/fiber", "Ctx", true, "BodyRaw", "", "", "ReturnValue", "remote", "manual"]
+      - ["github.com/gofiber/fiber", "Ctx", true, "OriginalURL", "", "", "ReturnValue", "remote", "manual"]
+      - ["github.com/gofiber/fiber", "Ctx", true, "BodyParser", "", "", "Argument[0]", "remote", "manual"]
+      - ["github.com/gofiber/fiber", "Ctx", true, "QueryParser", "", "", "Argument[0]", "remote", "manual"]
+      - ["github.com/gofiber/fiber", "Ctx", true, "ParamsParser", "", "", "Argument[0]", "remote", "manual"]
+      - ["github.com/gofiber/fiber", "Ctx", true, "ReqHeaderParser", "", "", "Argument[0]", "remote", "manual"]

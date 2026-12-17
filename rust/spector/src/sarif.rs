@@ -32,6 +32,8 @@ pub struct RawResult {
     pub location: Location,
     /// Every path the analyzer gave from a source to this sink.
     pub flows: Vec<Vec<Step>>,
+    /// The result's related locations (the source of a flow given without a path).
+    pub related: Vec<Location>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -105,11 +107,13 @@ pub fn parse(text: &str) -> Result<Log> {
                 })
                 .filter(|steps| !steps.is_empty())
                 .collect();
+            let related = result["relatedLocations"].as_array().into_iter().flatten().filter_map(location_of).collect();
             log.results.push(RawResult {
                 rule: rule.to_string(),
                 message: result["message"]["text"].as_str().unwrap_or("").to_string(),
                 location,
                 flows,
+                related,
             });
         }
     }

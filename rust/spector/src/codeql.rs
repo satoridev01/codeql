@@ -54,6 +54,23 @@ const MODELS_PACK: &[(&str, &str)] = &[
 
 const MODELS_PACK_NAME: &str = "satori/rust-spector-models";
 
+/// The Go facts (entry points, sources with their input's name, sinks) and the Go model rows for
+/// inputs CodeQL's library does not model (`PathValue`, httprouter, fiber).
+const GO_FACTS_PACK: &[(&str, &str)] = &[
+    ("qlpack.yml", include_str!("../ql/go-facts/qlpack.yml")),
+    ("GoSpector.qll", include_str!("../ql/go-facts/GoSpector.qll")),
+    ("EntryFacts.ql", include_str!("../ql/go-facts/EntryFacts.ql")),
+    ("SourceFacts.ql", include_str!("../ql/go-facts/SourceFacts.ql")),
+    ("SinkFacts.ql", include_str!("../ql/go-facts/SinkFacts.ql")),
+];
+
+const GO_MODELS_PACK: &[(&str, &str)] = &[
+    ("qlpack.yml", include_str!("../ql/go-models/qlpack.yml")),
+    ("http-sources.model.yml", include_str!("../ql/go-models/http-sources.model.yml")),
+];
+
+const GO_MODELS_PACK_NAME: &str = "satori/go-spector-models";
+
 /// Where the database is built and queried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanRuntime {
@@ -116,10 +133,11 @@ impl Queries {
     fn resolve(options: &ScanOptions, own_packs: &Path) -> Result<Queries> {
         let mut search = vec![own_packs.to_path_buf()];
         if options.language != crate::language::Language::Rust {
-            // Another language: the bundle's own security suite for it, precompiled; the
-            // adapter's Rust facts and models do not apply.
+            // Another language: the bundle's own security suite for it, precompiled, with the
+            // adapter's facts where it has them (Go); the Rust facts and models do not apply.
             let suite = options.suite.clone().unwrap_or_else(|| options.language.suite().to_string());
-            return Ok(Queries { suite, facts: None, search });
+            let facts = (options.language == crate::language::Language::Go).then(|| own_packs.join("go-facts"));
+            return Ok(Queries { suite, facts, search });
         }
         if let Some(packs) = &options.packs {
             let facts = built_pack(packs, "satori/rust-spector-facts")?;
@@ -259,8 +277,12 @@ impl CodeQl {
             format!("--threads={}", options.threads),
             format!("--ram={}", options.ram_mb),
         ]);
-        if !options.no_models && options.language == crate::language::Language::Rust {
-            arguments.extend(["--model-packs".to_string(), MODELS_PACK_NAME.to_string()]);
+        if !options.no_models {
+            match options.language {
+                crate::language::Language::Rust => arguments.extend(["--model-packs".to_string(), MODELS_PACK_NAME.to_string()]),
+                crate::language::Language::Go => arguments.extend(["--model-packs".to_string(), GO_MODELS_PACK_NAME.to_string()]),
+                _ => {}
+            }
         }
         for model in &options.threat_models {
             arguments.push(format!("--threat-model={model}"));
@@ -357,7 +379,7 @@ fn which(program: &Path) -> std::io::Result<PathBuf> {
 /// compilation cache.
 fn write_packs() -> Result<PathBuf> {
     let mut digest_input = String::new();
-    for (name, text) in FACTS_PACK.iter().chain(MODELS_PACK) {
+    for (name, text) in FACTS_PACK.iter().chain(MODELS_PACK).chain(GO_FACTS_PACK).chain(GO_MODELS_PACK) {
         digest_input.push_str(name);
         digest_input.push('\0');
         digest_input.push_str(text);
@@ -365,7 +387,7 @@ fn write_packs() -> Result<PathBuf> {
     }
     let digest = util::sha256_hex(digest_input.as_bytes());
     let root = util::cache_dir().join("packs").join(&digest[..16]);
-    for (directory, files) in [("facts", FACTS_PACK), ("models", MODELS_PACK)] {
+    for (directory, files) in [("facts", FACTS_PACK), ("models", MODELS_PACK), ("go-facts", GO_FACTS_PACK), ("go-models", GO_MODELS_PACK)] {
         let target = root.join(directory);
         std::fs::create_dir_all(&target).with_context(|| format!("creating {}", target.display()))?;
         for (name, text) in files {

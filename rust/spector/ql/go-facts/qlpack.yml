@@ -1,0 +1,9 @@
+name: satori/go-spector-facts
+version: 0.1.0
+groups:
+  - go
+  - queries
+extractor: go
+dependencies:
+  codeql/go-all: "*"
+warnOnImplicitThis: true
