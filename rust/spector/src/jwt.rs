@@ -34,6 +34,13 @@ pub fn sign(claims: &serde_json::Value, secret: &[u8]) -> String {
     format!("{signed}.{signature}")
 }
 
+/// An unsigned token (`alg: none`, empty signature): what a verifier that allows the `none`
+/// algorithm, or never checks, accepts.
+pub fn unsigned(claims: &serde_json::Value) -> String {
+    let header = base64url(br#"{"alg":"none","typ":"JWT"}"#);
+    format!("{header}.{}.", base64url(claims.to_string().as_bytes()))
+}
+
 /// Whether a setting's name says it holds a signing secret.
 fn secret_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
