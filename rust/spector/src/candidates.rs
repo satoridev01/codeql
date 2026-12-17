@@ -660,6 +660,8 @@ fn unsourced_input(class: &str) -> Option<(InputLocation, &'static str)> {
         "jwt-unverified" => Some((InputLocation::Header, "Authorization")),
         "cors-misconfiguration" => Some((InputLocation::Header, "Origin")),
         "stack-trace-exposure" => Some((InputLocation::Query, "q")),
+        // A route that sets the cookie: any request to it, the model naming one.
+        "insecure-cookie" => Some((InputLocation::Query, "q")),
         _ => None,
     }
 }

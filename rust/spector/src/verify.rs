@@ -476,7 +476,11 @@ fn run_group_steps(
             // while the match runs elsewhere.
             let keyed = matches!(
                 exploit::family_of(&file.candidates[*index]),
-                Ok(crate::classes::Family::Credential | crate::classes::Family::Cors | crate::classes::Family::Redos | crate::classes::Family::Exhaustion)
+                Ok(crate::classes::Family::Credential
+                    | crate::classes::Family::Cors
+                    | crate::classes::Family::Redos
+                    | crate::classes::Family::Exhaustion
+                    | crate::classes::Family::CookieFlags)
             );
             match instrumented.failed.iter().find(|(id, _)| id == fingerprint).filter(|_| !keyed) {
                 Some((_, reason)) => {

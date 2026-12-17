@@ -60,6 +60,9 @@ pub enum Family {
     /// A count, a size or a nesting depth from the request drives work the program does:
     /// a large one keeps it busy or ends it.
     Exhaustion,
+    /// A cookie the response sets without an attribute that protects it (`Secure`,
+    /// `HttpOnly`), or with `SameSite=None`.
+    CookieFlags,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -419,11 +422,12 @@ pub const CATALOG: &[ClassInfo] = &[
         class: "insecure-cookie",
         cwe: "CWE-614",
         severity: Severity::Medium,
-        name: "Cookie without the Secure attribute",
-        drive: Drive::StaticOnly("a missing cookie attribute is a property of the response; it is reported, not exploited"),
-        description: "A cookie is set without the `Secure` attribute, so it is also sent over plain HTTP.",
-        remediation: "Set `secure(true)` on the cookie.",
-        cvss_impact: NO_IMPACT,
+        name: "Cookie without a protecting attribute",
+        // The response itself shows it: the `Set-Cookie` the route answers with.
+        drive: Drive::Driven(Family::CookieFlags),
+        description: "A cookie that carries a session or a credential is set without an attribute that protects it: without `Secure` it is also sent over plain HTTP, without `HttpOnly` any script on the page can read it, and with `SameSite=None` other sites' requests carry it.",
+        remediation: "Set the cookie with `Secure`, `HttpOnly` and `SameSite=Lax` (or `Strict`), unless a script must read it, which a session cookie never needs.",
+        cvss_impact: "VC:L/VI:N/VA:N/SC:N/SI:N/SA:N",
     },
     ClassInfo {
         rule: "rust/hard-coded-cryptographic-value",
@@ -549,6 +553,13 @@ const RULE_ALIASES: &[(&str, &str)] = &[
     ("weak-sensitive-data-hashing", "weak-hashing"),
     ("insecure-cookie", "insecure-cookie"),
     ("cookie-secure-not-set", "insecure-cookie"),
+    ("web/cookie-secure-not-set", "insecure-cookie"),
+    ("clear-text-cookie", "insecure-cookie"),
+    ("client-exposed-cookie", "insecure-cookie"),
+    ("cookie-httponly-not-set", "insecure-cookie"),
+    ("web/cookie-httponly-not-set", "insecure-cookie"),
+    ("sensitive-cookie-not-httponly", "insecure-cookie"),
+    ("samesite-none-cookie", "insecure-cookie"),
 ];
 
 pub fn by_class(class: &str) -> Option<&'static ClassInfo> {

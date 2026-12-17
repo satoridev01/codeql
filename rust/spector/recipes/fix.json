@@ -280,6 +280,15 @@
       "not_when": "the value is already bounded before it is used",
       "change": "Check the count or size against a fixed maximum before it drives the work, limit body size and nesting depth when parsing, and parse XML with entity expansion disabled.",
       "example": "const MAX_ITEMS = 1000;\n\nfunction count(value) {\n  const n = Number.parseInt(value, 10);\n  if (!Number.isInteger(n) || n < 0 || n > MAX_ITEMS) throw new Error('count out of range');\n  return n;\n}\n"
+    },
+    {
+      "id": "cookie-protecting-attributes",
+      "class": "insecure-cookie",
+      "language": "Python",
+      "when": "a session or credential cookie is set without Secure or HttpOnly, or with SameSite=None",
+      "not_when": "a script of the page must read the cookie by design and it carries no credential",
+      "change": "Set the cookie with Secure, HttpOnly and SameSite=Lax (or Strict) where it is set, or in the framework's session settings.",
+      "example": "response.set_cookie('sessionid', value, secure=True, httponly=True, samesite='Lax')\n"
     }
   ]
 }
