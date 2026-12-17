@@ -32,6 +32,8 @@ pub struct Plan {
     pub login: Step,
     /// The program creates an account from settings the verifier seeded (`seed_settings`).
     pub seeded: bool,
+    /// Accounts the program's own source gives a default password (`source_credentials`).
+    pub defaults: Vec<(String, String)>,
 }
 
 /// The account a program seeds from its own settings, as the PySpector fork sets them: a
@@ -259,9 +261,14 @@ fn last_segments(path: &str) -> String {
 
 fn is_login(path: &str) -> bool {
     let path = last_segments(path);
+    // A session or a token is a login only as the route's own last segment (`POST /api/sessions`,
+    // `/oauth/token`), not as a resource under another (`/fleet/sessions/meta`): every failed
+    // try counts against a lockout.
+    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
     !path.contains("logout")
         && !path.contains("sign-out")
-        && ["login", "signin", "sign-in", "sign_in", "/token", "/session", "authenticate"].iter().any(|word| path.contains(word))
+        && (["login", "signin", "sign-in", "sign_in", "authenticate"].iter().any(|word| path.contains(word))
+            || ["session", "sessions", "token", "tokens"].contains(&last))
 }
 
 /// A first-run setup route: the last segment names a first start (`setup`, `install`,
@@ -329,7 +336,7 @@ pub fn plan(project: &Project) -> Option<Plan> {
         .iter()
         .filter(|route| is_setup(&route.path) && route.path != login.path)
         .find_map(|route| step(project, route));
-    Some(Plan { register, setup, login, seeded: false })
+    Some(Plan { register, setup, login, seeded: false, defaults: Vec::new() })
 }
 
 struct Account {
@@ -650,7 +657,32 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, S
             }
         }
     }
+    // The accounts the program's own source gives a default password (`admin` / `admin1234`):
+    // what an operator who kept the defaults runs with. Before an account of the verifier's
+    // own, whose failed login would count against a lockout.
+    for (username, password) in plan.defaults.iter().take(MAX_SOURCE_DEFAULTS) {
+        let account = Account { username: username.clone(), email: if username.contains('@') { username.clone() } else { format!("{username}@example.com") }, password: password.clone() };
+        for spec in login_requests(&plan.login, &account, username.contains('@'), &csrf, false) {
+            match tried(sandbox, &spec) {
+                Tried::Session(session) => return Ok((opened_with(session), Privilege::High)),
+                Tried::Limited => return Err(limited(&answers)),
+                Tried::Refused(..) => {}
+            }
+        }
+    }
     let mut opened = Vec::new();
+    if plan.register.is_none() && !set_up && !plan.defaults.is_empty() {
+        // No account of the verifier's own can exist: a login with one only counts a failure.
+        for spec in default_attempts(plan, &csrf) {
+            match tried(sandbox, &spec) {
+                Tried::Session(session) => return Ok((opened_with(session), Privilege::High)),
+                Tried::Limited => return Err(limited(&answers)),
+                Tried::Refused(..) => {}
+            }
+        }
+        let protection = if csrf.token.is_some() { "; the login page handed out an anti-CSRF token" } else { "" };
+        return Err(format!("signing in through {} opened no session ({}{protection})", plan.describe(), answers.join(", ")));
+    }
     if let Some(register) = &plan.register {
         // The registration form is often served on a page of its own (`/users/sign_up`), not on
         // the path it posts to: the login page's token, valid for the session, stands in.
@@ -770,6 +802,116 @@ fn login_requests(step: &Step, account: &Account, use_email: bool, csrf: &Csrf, 
 /// First-run passwords programs ship and expect their operator to change, the empty one for a
 /// first start that accepts any password.
 const DEFAULT_PASSWORDS: &[&str] = &["admin", "123456", "password", "changeme", "admin123", ""];
+/// The most default accounts from the source tried, a login that counts failures in mind.
+const MAX_SOURCE_DEFAULTS: usize = 4;
+
+/// Accounts the program's source gives a default password, outside test code, as (username,
+/// password): a function named for a default or admin password returning a literal
+/// (`default_admin_password() -> "admin1234"`), a password constant, the default of a
+/// password setting (`env::var("ADMIN_PASSWORD").unwrap_or("changeme")`), a literal handed to
+/// a password hash, or an account literal's `password` field. The usernames found the same way,
+/// or `admin`, go with each.
+pub fn source_credentials(sources: &[(String, String)]) -> Vec<(String, String)> {
+    let mut passwords: Vec<String> = Vec::new();
+    let mut usernames: Vec<String> = Vec::new();
+    let literal = |text: &str| -> Option<String> {
+        let start = text.find('"')?;
+        let rest = &text[start + 1..];
+        let value = &rest[..rest.find('"')?];
+        (value.len() >= 4 && value.len() <= 64 && !value.chars().any(|c| c.is_control() || c == '{' || c == '\\')).then(|| value.to_string())
+    };
+    let push = |list: &mut Vec<String>, value: Option<String>| {
+        if let Some(value) = value {
+            if !list.contains(&value) {
+                list.push(value);
+            }
+        }
+    };
+    for (file, text) in sources {
+        let lower_file = file.to_ascii_lowercase();
+        if ["test", "bench", "example", "fixture", "mock"].iter().any(|word| lower_file.contains(word)) {
+            continue;
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        for (index, line) in lines.iter().enumerate() {
+            let lower = line.to_ascii_lowercase();
+            if !(lower.contains("pass") || lower.contains("user") || lower.contains("admin") || lower.contains("login") || lower.contains("email")) {
+                continue;
+            }
+            if crate::util::in_test_item(text, index + 1) {
+                continue;
+            }
+            let password_name = |name: &str| {
+                let name = name.to_ascii_lowercase();
+                (name.contains("password") || name.contains("passwd") || name.ends_with("_pass") || name == "pass") && !name.contains("hash") && !name.contains("salt")
+            };
+            let user_name = |name: &str| {
+                let name = name.to_ascii_lowercase();
+                (name.contains("username") || name.ends_with("_user") || name.contains("admin_email") || name.contains("admin_login") || name == "user") && !name.contains("password")
+            };
+            let trimmed = line.trim();
+            // fn default_admin_password() -> String { "admin1234".into() }
+            if let Some(rest) = trimmed.strip_prefix("pub fn ").or_else(|| trimmed.strip_prefix("fn ")).or_else(|| trimmed.strip_prefix("pub(crate) fn ")) {
+                let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                let body = lines[index..(index + 6).min(lines.len())].join(" ");
+                let after = body.split_once('{').map(|(_, after)| after).unwrap_or_default();
+                if password_name(&name) && (name.contains("default") || name.contains("admin") || name.contains("initial")) {
+                    push(&mut passwords, literal(after));
+                } else if user_name(&name) && (name.contains("default") || name.contains("admin") || name.contains("initial")) {
+                    push(&mut usernames, literal(after));
+                }
+                continue;
+            }
+            // const ADMIN_PASSWORD: &str = "changeme";
+            if let Some(rest) = trimmed.strip_prefix("pub ").unwrap_or(trimmed).strip_prefix("const ").or_else(|| trimmed.strip_prefix("pub ").unwrap_or(trimmed).strip_prefix("static ")) {
+                let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                let value = rest.split_once('=').and_then(|(_, value)| literal(value));
+                if password_name(&name) {
+                    push(&mut passwords, value);
+                } else if user_name(&name) {
+                    push(&mut usernames, value);
+                }
+                continue;
+            }
+            // env::var("ADMIN_PASSWORD").unwrap_or("changeme") / .unwrap_or_else(|_| "changeme".into())
+            if let Some(position) = line.find("var(\"") {
+                let rest = &line[position + 5..];
+                let name = rest.split('"').next().unwrap_or_default();
+                let statement = [rest, lines.get(index + 1).copied().unwrap_or_default()].join(" ");
+                if let Some(default) = ["unwrap_or(", "unwrap_or_else("].iter().find_map(|call| statement.find(call).map(|at| &statement[at..])) {
+                    if password_name(name) {
+                        push(&mut passwords, literal(default));
+                    } else if user_name(name) {
+                        push(&mut usernames, literal(default));
+                    }
+                }
+                continue;
+            }
+            // hash_password("admin123") / password: "admin123".to_string()
+            for marker in ["hash_password(\"", "hash(\"", "password: \"", "password: String::from(\"", "username: \""] {
+                if let Some(position) = line.find(marker) {
+                    let value = literal(&line[position + marker.len() - 1..]);
+                    if marker.starts_with("username") {
+                        push(&mut usernames, value);
+                    } else {
+                        push(&mut passwords, value);
+                    }
+                }
+            }
+        }
+    }
+    if usernames.is_empty() {
+        usernames.push("admin".to_string());
+    }
+    let mut pairs = Vec::new();
+    for password in passwords.iter().take(MAX_SOURCE_DEFAULTS) {
+        for username in usernames.iter().take(2) {
+            pairs.push((username.clone(), password.clone()));
+        }
+    }
+    pairs.truncate(MAX_SOURCE_DEFAULTS);
+    pairs
+}
 
 /// The login requests that try the first-run defaults: the `admin` account with each default
 /// password, by name and, when the login reads a name, by email as well.
@@ -790,6 +932,17 @@ fn default_attempts(plan: &Plan, csrf: &Csrf) -> Vec<RequestSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_programs_default_accounts_are_read_from_its_source() {
+        let sources = vec![
+            ("backend/src/config/mod.rs".to_string(), "fn default_admin_password() -> String {\n    \"admin1234\".to_string()\n}\nfn default_admin_username() -> String { \"admin\".into() }\n".to_string()),
+            ("crates/daemon/src/main.rs".to_string(), "let password = std::env::var(\"REPOSYNC_ADMIN_PASSWORD\").unwrap_or_else(|_| \"changeme\".to_string());\n#[cfg(test)]\nmod tests {\n    const TEST_PASSWORD: &str = \"hunter2\";\n}\n".to_string()),
+            ("tests/login.rs".to_string(), "const PASSWORD: &str = \"testonly\";".to_string()),
+        ];
+        let found = source_credentials(&sources);
+        assert_eq!(found, vec![("admin".to_string(), "admin1234".to_string()), ("admin".to_string(), "changeme".to_string())]);
+    }
 
     #[test]
     fn the_fixed_headers_a_program_requires_are_found() {
@@ -875,7 +1028,7 @@ mod tests {
     fn the_first_run_defaults_are_tried_last_and_few() {
         let field = |name: &str| Field { name: name.to_string(), ty: "String".to_string(), optional: false };
         let login = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("login"), field("password")], untyped: false };
-        let attempts = default_attempts(&Plan { register: None, setup: None, login, seeded: false }, &Csrf::default());
+        let attempts = default_attempts(&Plan { register: None, setup: None, login, seeded: false, defaults: Vec::new() }, &Csrf::default());
         assert!(attempts.len() <= 12, "{}", attempts.len());
         let bodies: Vec<serde_json::Value> = attempts.iter().map(|spec| serde_json::from_str(spec.body.as_deref().unwrap()).unwrap()).collect();
         assert_eq!((bodies[0]["login"].as_str(), bodies[0]["password"].as_str()), (Some("admin"), Some("admin")));
@@ -883,7 +1036,7 @@ mod tests {
         assert!(bodies.iter().any(|body| body["password"] == ""));
         // A `username` field takes no email: one request per password.
         let named = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("username"), field("password")], untyped: false };
-        assert_eq!(default_attempts(&Plan { register: None, setup: None, login: named, seeded: false }, &Csrf::default()).len(), DEFAULT_PASSWORDS.len());
+        assert_eq!(default_attempts(&Plan { register: None, setup: None, login: named, seeded: false, defaults: Vec::new() }, &Csrf::default()).len(), DEFAULT_PASSWORDS.len());
     }
 
     #[test]

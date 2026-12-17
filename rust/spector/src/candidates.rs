@@ -381,7 +381,7 @@ fn candidate(
         let in_tests = |sources: &mut Sources, file: &str, line: usize| -> bool {
             let lower = file.to_ascii_lowercase();
             ["test", "bench", "example", "fixture", "mock", "seed"].iter().any(|word| lower.contains(word))
-                || sources.text(file).is_some_and(|text| in_test_item(text, line))
+                || sources.text(file).is_some_and(|text| util::in_test_item(text, line))
         };
         let test_code = in_tests(sources, &sink_location.file, sink_location.line)
             || trace.last().is_some_and(|step| in_tests(sources, &step.file, step.line))
@@ -564,46 +564,6 @@ fn mcp_input(tool: &crate::routes::McpTool, expr: &str, line: Option<&str>, col:
         .map(|field| Sibling { location: InputLocation::Tool, name: field.name.clone(), ty: field.ty.clone(), value: None })
         .collect();
     Ok(InputPlan { location: InputLocation::Tool, names: vec![name], position: None, siblings, encoding: None, prefix: None })
-}
-
-/// Whether a 1-based line of a Rust source lies inside test code: a `#[cfg(test)]` item or a
-/// function marked as a test (`#[test]`, `#[tokio::test]` …), found by matching braces.
-fn in_test_item(text: &str, line: usize) -> bool {
-    let lines: Vec<&str> = text.lines().collect();
-    let target = line.saturating_sub(1);
-    for (index, current) in lines.iter().enumerate().take(target + 1) {
-        let trimmed = current.trim();
-        let marks_test = trimmed.starts_with("#[cfg(test)]")
-            || ["#[test]", "#[tokio::test", "#[sqlx::test", "#[rstest", "#[actix_web::test", "#[actix_rt::test"].iter().any(|mark| trimmed.starts_with(mark));
-        if !marks_test {
-            continue;
-        }
-        // The item after the attribute: its braces, from its first opening one.
-        let mut depth = 0i32;
-        let mut opened = false;
-        for (offset, following) in lines.iter().enumerate().skip(index + 1) {
-            for character in following.chars() {
-                match character {
-                    '{' => {
-                        depth += 1;
-                        opened = true;
-                    }
-                    '}' => depth -= 1,
-                    _ => {}
-                }
-            }
-            if opened && depth <= 0 {
-                if offset >= target && index < target {
-                    return true;
-                }
-                break;
-            }
-            if !opened && following.trim_end().ends_with(';') {
-                break;
-            }
-        }
-    }
-    false
 }
 
 fn entry_of(route: &Route) -> Entry {
@@ -1166,9 +1126,9 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         assert_eq!(key.undrivable, None, "{:?}", key.undrivable);
         assert_eq!(key.entry.kind, "credential");
         let text = "fn main() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        let key = [7u8; 32];\n    }\n}\nfn after() {}\n";
-        assert!(in_test_item(text, 6));
-        assert!(!in_test_item(text, 1));
-        assert!(!in_test_item(text, 9));
+        assert!(util::in_test_item(text, 6));
+        assert!(!util::in_test_item(text, 1));
+        assert!(!util::in_test_item(text, 9));
     }
 
     #[test]

@@ -458,6 +458,7 @@ fn run_group(
     let learned_book = crate::learned::book();
     let signin_plan = crate::signin::plan(&crate::routes::Project::load(root)).map(|mut plan| {
         plan.seeded = !accounts.is_empty();
+        plan.defaults = crate::signin::source_credentials(&crate::util::rust_sources(root, 3000));
         plan
     });
     if let Some(plan) = &signin_plan {

@@ -275,6 +275,46 @@ pub fn tail(text: &str, lines: usize) -> String {
 /// Creates a fresh private directory under the system temporary directory.
 /// The repository's Rust sources, relative path and text: at most `limit` files and 30 MB,
 /// outside build output, vendored code and hidden directories.
+/// Whether a 1-based line of a Rust source lies inside test code: a `#[cfg(test)]` item or a
+/// function marked as a test (`#[test]`, `#[tokio::test]` …), found by matching braces.
+pub fn in_test_item(text: &str, line: usize) -> bool {
+    let lines: Vec<&str> = text.lines().collect();
+    let target = line.saturating_sub(1);
+    for (index, current) in lines.iter().enumerate().take(target + 1) {
+        let trimmed = current.trim();
+        let marks_test = trimmed.starts_with("#[cfg(test)]")
+            || ["#[test]", "#[tokio::test", "#[sqlx::test", "#[rstest", "#[actix_web::test", "#[actix_rt::test"].iter().any(|mark| trimmed.starts_with(mark));
+        if !marks_test {
+            continue;
+        }
+        // The item after the attribute: its braces, from its first opening one.
+        let mut depth = 0i32;
+        let mut opened = false;
+        for (offset, following) in lines.iter().enumerate().skip(index + 1) {
+            for character in following.chars() {
+                match character {
+                    '{' => {
+                        depth += 1;
+                        opened = true;
+                    }
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if opened && depth <= 0 {
+                if offset >= target && index < target {
+                    return true;
+                }
+                break;
+            }
+            if !opened && following.trim_end().ends_with(';') {
+                break;
+            }
+        }
+    }
+    false
+}
+
 pub fn rust_sources(root: &Path, limit: usize) -> Vec<(String, String)> {
     let mut sources = Vec::new();
     let mut pending = vec![root.to_path_buf()];
