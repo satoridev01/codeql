@@ -104,6 +104,22 @@
       "not_when": "the value is written into HTML element content or an attribute: use xss-escape-html",
       "change": "Encode the value as a JavaScript string literal: `serde_json::to_string(&value)` when serde_json is a dependency, then replace `<` with `\\u003c` so `</script>` cannot close the element; otherwise escape `\\\\`, quotes, line breaks and `<` by hand.",
       "example": "let literal = serde_json::to_string(&value).unwrap_or_default().replace('<', \"\\\\u003c\");"
+    },
+    {
+      "id": "key-from-configuration",
+      "class": "hardcoded-cryptographic-value",
+      "when": "a key that signs or verifies the program's tokens or sessions is written in the source",
+      "not_when": "the value is test data, a public identifier, or already read from configuration",
+      "change": "Read the key from configuration once at start (an environment variable named for it, such as `JWT_SECRET`), and refuse to start when it is missing or shorter than 32 bytes: no default in the code. Use the same key wherever tokens are signed and verified, so the program keeps working once it is configured.",
+      "example": "let secret = std::env::var(\"JWT_SECRET\").expect(\"JWT_SECRET must be set\");\nassert!(secret.len() >= 32, \"JWT_SECRET must be at least 32 bytes\");\nlet key = DecodingKey::from_secret(secret.as_bytes());"
+    },
+    {
+      "id": "key-generated-at-start",
+      "class": "hardcoded-cryptographic-value",
+      "when": "the program has no configuration for the key and its tokens need not outlive a restart",
+      "not_when": "tokens must stay valid across restarts or between several instances of the program",
+      "change": "Generate the key at start from the operating system's random source (32 bytes or more) and keep it in the program's state; tokens issued before a restart then stop being valid, which is acceptable only when the program can sign its users in again.",
+      "example": "let mut key = [0u8; 32];\ngetrandom::getrandom(&mut key).expect(\"random key\");\nlet decoding = DecodingKey::from_secret(&key);"
     }
   ]
 }

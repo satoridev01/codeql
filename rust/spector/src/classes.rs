@@ -27,6 +27,8 @@ pub enum Family {
     LogInjection,
     Xss,
     Allocation,
+    /// A hard-coded key that signs the program's tokens: a token minted with it is accepted.
+    Credential,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -263,10 +265,10 @@ pub const CATALOG: &[ClassInfo] = &[
         cwe: "CWE-798",
         severity: Severity::High,
         name: "Hard-coded cryptographic value",
-        drive: Drive::StaticOnly("a hard-coded key, nonce or salt is a property of the code; no request to the application demonstrates it"),
-        description: "A key, initialization vector, nonce or salt is hard-coded.",
-        remediation: "Load keys from a secret store and generate nonces, IVs and salts randomly.",
-        cvss_impact: NO_IMPACT,
+        drive: Drive::Driven(Family::Credential),
+        description: "A key, initialization vector, nonce or salt is hard-coded. When the key signs the program's tokens, anyone who reads the source can mint a token the program accepts, without an account.",
+        remediation: "Read the key from configuration (an environment variable or a secret store) and refuse to start without it; never ship a default key. Generate nonces, IVs and salts randomly.",
+        cvss_impact: "VC:H/VI:H/VA:N/SC:N/SI:N/SA:N",
     },
     ClassInfo {
         rule: "rust/ctor-initialization",

@@ -246,6 +246,31 @@ pub fn token_sources(root: &std::path::Path) -> Vec<(String, String)> {
     if handles_tokens { sources } else { Vec::new() }
 }
 
+/// The key bytes a source expression writes literally: a string or byte-string literal
+/// (`"dev-secret"`, `b"dev-secret"`, with `.as_bytes()` or `.as_ref()` after it), or an array of
+/// one repeated byte (`[0u8; 32]`, `[7; 16]`). `None` for anything computed.
+pub fn literal_key(expression: &str) -> Option<Vec<u8>> {
+    let text = expression.trim();
+    if let Some(value) = literal(text) {
+        let before = &text[..text.find('"').unwrap_or(0)];
+        if ["", "b", "&", "&b"].contains(&before.trim()) {
+            return Some(value.into_bytes());
+        }
+    }
+    let inner = text.strip_prefix('[')?.split(']').next()?;
+    let (byte, count) = inner.split_once(';')?;
+    let byte: u8 = byte.trim().trim_end_matches("u8").trim().parse().ok()?;
+    let count: usize = count.trim().trim_end_matches("usize").trim().parse().ok()?;
+    (1..=4096).contains(&count).then(|| vec![byte; count])
+}
+
+/// A token of the program's own claims shape (the type it decodes into), signed with `secret`.
+pub fn forge(sources: &[(String, String)], secret: &[u8], now: u64) -> String {
+    let expected = expectation(sources);
+    let fields = expected.claims.as_deref().map(|name| fields_of(sources, name)).unwrap_or_default();
+    sign(&claims(&fields, &expected, now), secret)
+}
+
 /// Tokens signed with each secret the verifier knows, with claims of the program's own shape.
 pub fn tokens(root: &std::path::Path, settings: &[(String, String)], now: u64) -> Vec<String> {
     let sources = token_sources(root);
@@ -280,6 +305,15 @@ mod tests {
         let settings = vec![("JWT_SECRET".to_string(), "rustspector-placeholder-0123456789abcdef".to_string()), ("PORT".to_string(), "8080".to_string())];
         let found = secrets(&sources, &settings);
         assert_eq!(found, vec!["hunter2-jwt", "inline-secret", "rustspector-placeholder-0123456789abcdef", "dev-secret"]);
+    }
+
+    #[test]
+    fn a_literal_key_is_read_from_its_expression() {
+        assert_eq!(literal_key("b\"dev-secret\"").unwrap(), b"dev-secret".to_vec());
+        assert_eq!(literal_key("\"dev-secret\".as_bytes()").unwrap(), b"dev-secret".to_vec());
+        assert_eq!(literal_key("[0u8; 32]").unwrap(), vec![0u8; 32]);
+        assert_eq!(literal_key("std::env::var(\"JWT_SECRET\")"), None, "a value read at run time is not a literal key");
+        assert_eq!(literal_key("secret.as_bytes()"), None);
     }
 
     #[test]

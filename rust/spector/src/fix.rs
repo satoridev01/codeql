@@ -291,7 +291,19 @@ fn prove(session: &mut Session, hit: &Attempt, benign: &Benign, target: &FixTarg
 
     for round in ["first", "second"] {
         session.variant = "patched".to_string();
-        session.start("patched").map_err(stage)?;
+        let mut started = session.start("patched");
+        // A fix that takes a setting the original did not need (a key read from configuration,
+        // with no default) asks for it at start: it gets one, as the original's start would.
+        let mut remedies = 0;
+        while let Err(StageError::Start(message)) = &started {
+            let provided = session.sandbox.services();
+            let Some((key, value)) = crate::verify::start_remedy(&util::strip_ansi(message), remedies, &provided) else { break };
+            remedies += 1;
+            session.progress.debug(format!("the change needs {key} to start; it is given one"));
+            session.sandbox.set_env(&key, &value);
+            started = session.start("patched");
+        }
+        started.map_err(stage)?;
         // The exact request, with fresh values. An unanswered request proves nothing.
         let replay = exploit::attempt(session, &hit.shape).map_err(|stop| format!("the exploit could not be replayed against the change: {}", describe(&stop)))?;
         if !replay.response.answered() {

@@ -663,6 +663,9 @@ fn run_group(
         // The input with a value of the shape the program's validator asks for before the attack.
         let prefixed: Option<Candidate>;
         let mut session = Session::new(sandbox.as_mut(), candidate, progress, "original");
+        session.root = Some(root.to_path_buf());
+        // A hard-coded signing key is attacked without credentials: no remedy signs in for it.
+        let keyless = exploit::family_of(candidate) == Ok(crate::classes::Family::Credential);
         // An MCP tool is called within a session the server hands out.
         if let Err(reason) = session.open_mcp() {
             progress.debug(format!("no MCP session: {reason}"));
@@ -683,7 +686,7 @@ fn run_group(
         // A handler that authenticates its caller refuses the attack without a session: the
         // program's own registration and login open one first; so does one of a structure that
         // needed a session elsewhere.
-        if candidate.auth.starts_with("extractor:") || (lessons.wants("sign-in") && signin_plan.is_some()) {
+        if !keyless && (candidate.auth.starts_with("extractor:") || (lessons.wants("sign-in") && signin_plan.is_some())) {
             if let Some(plan) = &signin_plan {
                 match session.sign_in(plan) {
                     Ok(()) => {
@@ -699,7 +702,7 @@ fn run_group(
         // What the answers said, before anything costlier: a refusal for want of a session
         // (the route is guarded by middleware rather than an extractor), or a body encoding
         // the route does not accept.
-        if exploitation.outcome == "not-reproduced" && session.auth.is_empty() && session.answered_with(&[401, 403]) {
+        if exploitation.outcome == "not-reproduced" && !keyless && session.auth.is_empty() && session.answered_with(&[401, 403]) {
             let mut signed = false;
             let mut via = "sign-in";
             if let Some(plan) = &signin_plan {
@@ -758,7 +761,7 @@ fn run_group(
                 }
             }
         }
-        if exploitation.outcome == "not-reproduced" && session.answered_with(&[401, 403]) {
+        if exploitation.outcome == "not-reproduced" && !keyless && session.answered_with(&[401, 403]) {
             // A program that checks signed tokens (JWT) with a secret the verifier knows: one
             // it gave a setting, or one the source hard-codes. A token of the program's own
             // claims shape, signed with it, is a session like one sign-in opens; it is used only
@@ -785,7 +788,7 @@ fn run_group(
                 break;
             }
         }
-        if exploitation.outcome == "not-reproduced" && !session.auth.is_empty() && session.answered_with(&[403]) {
+        if exploitation.outcome == "not-reproduced" && !keyless && !session.auth.is_empty() && session.answered_with(&[403]) {
             // Signed in and still refused: roles are rows an administrator writes. The account is
             // given an administrator's role in the program's own database, as an operator would;
             // what is verified then needs high privileges, and its CVSS says so.
@@ -1042,7 +1045,7 @@ fn run_group(
 
 /// A value for a setting the program said it lacks, read from its startup output. Only a
 /// missing environment variable is remedied; anything else is reported as it is.
-fn start_remedy(message: &str, used: usize, provided: &[services::Service]) -> Option<(String, String)> {
+pub(crate) fn start_remedy(message: &str, used: usize, provided: &[services::Service]) -> Option<(String, String)> {
     if used >= MAX_START_REMEDIES {
         return None;
     }

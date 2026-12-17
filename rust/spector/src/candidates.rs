@@ -342,6 +342,34 @@ fn candidate(
         })
         .collect();
 
+    if class == "hardcoded-cryptographic-value" {
+        // A hard-coded key is attacked through the tokens it signs: driven only when it is a
+        // literal handed to a token signer or verifier outside test code; any other hard-coded
+        // value (a nonce, a salt, test data) stays a property of the code.
+        let mut text: String = trace.iter().map(|step| step.step.as_str()).collect::<Vec<_>>().join(" ");
+        text.push(' ');
+        text.push_str(&api);
+        text.push(' ');
+        text.push_str(sink_arg.as_deref().unwrap_or_default());
+        let signs_tokens = ["from_secret", "EncodingKey", "DecodingKey", "jsonwebtoken", "jwt"].iter().any(|word| text.contains(word));
+        let file = sink_location.file.to_ascii_lowercase();
+        let test_code = ["test", "bench", "example", "fixture", "seed", "mock"].iter().any(|word| file.contains(word))
+            || function.as_deref().is_some_and(|name| name.starts_with("test") || name.contains("_test"));
+        let literal = crate::jwt::literal_key(&source.expr).is_some() || trace.iter().any(|step| crate::jwt::literal_key(&step.step).is_some());
+        entry = Entry { kind: "credential".to_string(), ..Entry::default() };
+        undrivable = if !sink_location.in_source_root {
+            undrivable
+        } else if test_code {
+            Some("a hard-coded value in test, example or seed code is not a key the program runs with".to_string())
+        } else if !signs_tokens {
+            Some("a hard-coded value that signs none of the program's tokens is a property of the code; no request to the application demonstrates it".to_string())
+        } else if !literal {
+            Some("the hard-coded key is not written as a literal the verifier can read".to_string())
+        } else {
+            None
+        };
+    }
+
     let entry_label = entry.label();
     let place = entry_label.clone().or_else(|| function.clone().map(|name| format!("`{name}`")));
     let source_label = source.name.clone().unwrap_or_else(|| util::clip(&source.expr, 60));
