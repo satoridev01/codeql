@@ -31,6 +31,9 @@ pub enum Family {
     Credential,
     /// A document whose aliases expand beyond any memory: the program dies parsing it.
     Deserialization,
+    /// A value evaluated as code in the program's own language (`eval`, `exec`, `Function`,
+    /// `instance_eval`, a SpEL expression): code that writes a computed value runs.
+    CodeInjection,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -72,6 +75,19 @@ pub const CATALOG: &[ClassInfo] = &[
         drive: Drive::Driven(Family::CommandInjection),
         description: "A value an attacker controls reaches a process invocation. Interpolated into a shell command line, or used as the program itself, it lets the attacker run commands with the service's privileges.",
         remediation: "Run a fixed program with `Command::new` and pass the value as a separate argument, never through `sh -c`. Validate it against an allow-list when it selects a program or an option.",
+        cvss_impact: "VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
+        // No Rust query reports it; the other languages' (`py/code-injection`, `js/code-injection`,
+        // `rb/code-injection`, `cs/code-injection`, `java/spel-expression-injection`) map here.
+        rule: "rust/code-injection",
+        class: "code-injection",
+        cwe: "CWE-94",
+        severity: Severity::Critical,
+        name: "Code injection",
+        drive: Drive::Driven(Family::CodeInjection),
+        description: "A value an attacker controls is evaluated as code in the program's own language (`eval`, `exec`, `new Function`, `instance_eval`, an expression language), so the attacker runs code with the service's privileges.",
+        remediation: "Never evaluate a request value as code: parse it as data (JSON, a literal-only parser such as `ast.literal_eval`), map it to an allow-listed operation, or pass it to fixed code as a parameter instead of building the code from it.",
         cvss_impact: "VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
     },
     ClassInfo {
@@ -325,6 +341,8 @@ const RULE_ALIASES: &[(&str, &str)] = &[
     ("uncontrolled-allocation-size", "uncontrolled-allocation"),
     ("allocation-size-overflow", "uncontrolled-allocation"),
     ("unsafe-deserialization", "deserialization"),
+    ("code-injection", "code-injection"),
+    ("spel-expression-injection", "code-injection"),
     ("hardcoded-credentials", "hardcoded-cryptographic-value"),
     ("hard-coded-cryptographic-value", "hardcoded-cryptographic-value"),
     ("disabled-certificate-check", "disabled-certificate-check"),

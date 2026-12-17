@@ -136,6 +136,24 @@
       "not_when": "the document's shape is open by design (an editor, a passthrough)",
       "change": "Declare a struct with exactly the fields the code reads and deserialize into it; serde then never follows aliases under fields the struct does not have, and the rest of the code uses the typed fields.",
       "example": "#[derive(serde::Deserialize)]\nstruct Compose { services: std::collections::BTreeMap<String, Service> }\nlet compose: Compose = serde_yaml::from_str(&text)?;"
+    },
+    {
+      "id": "code-parse-as-data",
+      "class": "code-injection",
+      "language": "Python",
+      "when": "the value is evaluated only to turn text into a number, a list, a mapping or another plain value",
+      "not_when": "the route exists to run code its caller writes (a sandboxed notebook or REPL), where the fix is to remove the route from untrusted reach",
+      "change": "Replace the evaluation with a parser that accepts data only: a JSON parser, a literal-only parser, or a number conversion, and reject the value when it does not parse. The value never reaches eval, exec, Function or an expression engine.",
+      "example": "import ast\n\ndef parse_filter(text: str):\n    # Literals only (numbers, strings, lists, dicts): names and calls are refused.\n    return ast.literal_eval(text)\n"
+    },
+    {
+      "id": "code-allow-listed-operation",
+      "class": "code-injection",
+      "language": "Python",
+      "when": "the value selects an operation, a field or a formula among a known set, and the code built from it performs that choice",
+      "not_when": "the set of operations cannot be listed",
+      "change": "Map the value to an operation through a fixed table of allowed names, and call the operation with the other values as arguments. Refuse a name outside the table instead of evaluating it.",
+      "example": "import operator\n\nOPERATIONS = {\"add\": operator.add, \"sub\": operator.sub, \"mul\": operator.mul}\n\ndef apply(name: str, left: float, right: float) -> float:\n    if name not in OPERATIONS:\n        raise ValueError(\"unknown operation\")\n    return OPERATIONS[name](left, right)\n"
     }
   ]
 }
