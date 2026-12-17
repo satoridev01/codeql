@@ -1,0 +1,20 @@
+// Models for the `jsonwebtoken` and `jwt-simple` crates: the keys that sign and verify tokens.
+{
+  "extensions": [
+    {
+      "addsTo": {
+        "pack": "codeql/rust-all",
+        "extensible": "sinkModel"
+      },
+      "data": [
+        ["<jsonwebtoken::encoding::EncodingKey>::from_secret", "Argument[0].Reference", "credentials-key", "manual"],
+        ["<jsonwebtoken::encoding::EncodingKey>::from_base64_secret", "Argument[0].Reference", "credentials-key", "manual"],
+        ["<jsonwebtoken::decoding::DecodingKey>::from_secret", "Argument[0].Reference", "credentials-key", "manual"],
+        ["<jsonwebtoken::decoding::DecodingKey>::from_base64_secret", "Argument[0].Reference", "credentials-key", "manual"],
+        ["<jwt_simple::algorithms::hmac::HS256Key>::from_bytes", "Argument[0].Reference", "credentials-key", "manual"],
+        ["<jwt_simple::algorithms::hmac::HS384Key>::from_bytes", "Argument[0].Reference", "credentials-key", "manual"],
+        ["<jwt_simple::algorithms::hmac::HS512Key>::from_bytes", "Argument[0].Reference", "credentials-key", "manual"]
+      ]
+    }
+  ]
+}
