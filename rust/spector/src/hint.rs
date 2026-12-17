@@ -232,6 +232,32 @@ fn mount_context(root: &Path, candidate: &Candidate) -> String {
             }
         }
     }
+    // A framework's central route table: Rails' `config/routes.rb`, Django's `urls.py` files.
+    if let Ok(text) = std::fs::read_to_string(root.join("config/routes.rb")) {
+        lines.push(format!("config/routes.rb:\n{}", crate::util::clip(&text, 4000)));
+    }
+    if candidate.source.file.ends_with(".py") {
+        let mut urls: Vec<std::path::PathBuf> = Vec::new();
+        let mut pending = vec![(root.to_path_buf(), 0usize)];
+        while let Some((directory, depth)) = pending.pop() {
+            for entry in std::fs::read_dir(&directory).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    if depth < 3 && !name.starts_with('.') && !crate::util::is_skipped_dir(&name) && name != "tests" {
+                        pending.push((entry.path(), depth + 1));
+                    }
+                } else if name == "urls.py" && urls.len() < 4 {
+                    urls.push(entry.path());
+                }
+            }
+        }
+        for path in urls {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let relative = path.strip_prefix(root).map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
+                lines.push(format!("{relative}:\n{}", crate::util::clip(&text, 2000)));
+            }
+        }
+    }
     if let Ok(text) = std::fs::read_to_string(root.join(&candidate.source.file)) {
         let before: Vec<&str> = text.lines().take(candidate.source.line.saturating_sub(1)).collect();
         if let Some(mapping) = before.iter().rev().find(|line| {
@@ -242,7 +268,7 @@ fn mount_context(root: &Path, candidate: &Candidate) -> String {
             lines.push(format!("{}: {}", candidate.source.file, mapping.trim()));
         }
     }
-    lines.truncate(12);
+    lines.truncate(16);
     lines.join("\n")
 }
 

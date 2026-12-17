@@ -407,7 +407,7 @@ fn restrict(_path: &Path) {}
 /// Directory names never copied into a sandbox or parsed: build output, version control and
 /// dependency trees.
 pub fn is_skipped_dir(name: &str) -> bool {
-    matches!(name, "target" | ".git" | "node_modules" | ".hg" | ".svn")
+    matches!(name, "target" | ".git" | "node_modules" | ".hg" | ".svn" | ".venv" | "__pycache__" | ".gradle" | ".tox")
 }
 
 /// Copies a source tree, leaving out the directories `is_skipped_dir` names and anything
@@ -422,6 +422,11 @@ pub fn copy_tree(from: &Path, to: &Path) -> std::io::Result<u64> {
         let target = to.join(&name);
         if kind.is_dir() {
             if is_skipped_dir(&name.to_string_lossy()) {
+                continue;
+            }
+            // Installed dependencies (Ruby's `vendor/bundle` and `vendor/cache`) are the build's to
+            // make, not the source's.
+            if from.file_name().is_some_and(|parent| parent == "vendor") && matches!(name.to_string_lossy().as_ref(), "bundle" | "cache") {
                 continue;
             }
             copied += copy_tree(&entry.path(), &target)?;

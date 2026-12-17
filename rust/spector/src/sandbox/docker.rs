@@ -551,6 +551,11 @@ impl DockerSandbox {
             args.extend(["--network".to_string(), "none".to_string()]);
         }
         let deps = format!("rustspector-deps-{stack}:/deps");
+        // The plan's own settings, for its fetch and build commands too.
+        for (key, value) in self.target.launch.plan.iter().flat_map(|plan| plan.env.iter()) {
+            args.extend(["-e".to_string(), format!("{key}={value}")]);
+        }
+        let script = format!("mkdir -p \"$HOME\" 2>/dev/null; {script}");
         args.extend(
             [
                 "--user", USER, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "4096",
@@ -566,7 +571,7 @@ impl DockerSandbox {
                 "-v", &deps,
                 "-v", &format!("{}:/spector-bin", self.name("bin")),
                 "-w", "/src",
-                &self.image, "sh", "-c", script,
+                &self.image, "sh", "-c", &script,
             ]
             .iter()
             .map(|arg| (*arg).to_string()),
@@ -828,7 +833,10 @@ const STACK_DOCKERFILE: &str = r#"FROM BASE AS rust
 FROM STACK
 USER root
 RUN (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-      curl ca-certificates procps iproute2 socat openssl && rm -rf /var/lib/apt/lists/*) || true
+      curl ca-certificates procps iproute2 socat openssl nodejs && rm -rf /var/lib/apt/lists/*) || true
+# Bundler's settings live in the repository (the Ruby image keeps them outside it, where the next
+# container does not find them), and the gems with them: only the repository moves to the start.
+ENV BUNDLE_APP_CONFIG=.bundle BUNDLE_PATH=vendor/bundle
 COPY --from=rust /usr/local/bin/spector-marker /usr/local/bin/spector-marker
 RUN (getent group 10001 >/dev/null || groupadd -g 10001 spector) \
  && (getent passwd 10001 >/dev/null || useradd -u 10001 -g 10001 -m -d /home/spector spector) \

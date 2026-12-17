@@ -91,6 +91,8 @@ pub fn detect(root: &Path) -> Finding {
         .filter(|name| {
             let upper = name.to_ascii_uppercase();
             upper.starts_with("LICENSE") || upper.starts_with("LICENCE") || upper.starts_with("COPYING") || upper.starts_with("UNLICENSE")
+                // `MIT-LICENSE`, `APACHE-LICENSE.txt`
+                || upper.ends_with("-LICENSE") || upper.contains("-LICENSE.") || upper.ends_with("-LICENCE")
         })
         .collect();
     names.sort();
