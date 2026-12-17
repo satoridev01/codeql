@@ -819,6 +819,42 @@ fn run_group(
                 Err(reason) => progress.debug(format!("answered 403 to a signed-in account; no promotion: {reason}")),
             }
         }
+        // The program's own password and token settings were seeded so its first account could
+        // sign in; for a program that runs without them by default, they also switch on an
+        // authentication its default deployment does not have (and its refusals count against
+        // the login's limit). Still refused: the program as it runs by default, without them.
+        let mut unseeded = false;
+        if exploitation.outcome == "not-reproduced" && !keyless && !seeds.is_empty() && session.answered_with(&[401, 403, 429]) {
+            for (name, _) in &seeds {
+                session.sandbox.remove_env(name);
+            }
+            let saved_auth = std::mem::take(&mut session.auth);
+            let saved_signin = session.signin.take();
+            let saved_privileges = session.privileges.take();
+            let variant = session.variant.clone();
+            if session.start(&variant).is_ok() {
+                progress.debug("answered 401/403 with the program's own settings seeded: trying again as it runs by default, without them");
+                let (retried, retried_hit) = exploit::verify(&mut session);
+                tried_by.push("unseeded".to_string());
+                if retried.is_verified() {
+                    enabled_by.push("unseeded".to_string());
+                    exploitation = retried;
+                    exploitation.how = exploitation.how.take().map(|how| {
+                        format!("{how}; the program ran as it does by default, without the password or token settings that switch its authentication on")
+                    });
+                    hit = retried_hit;
+                    unseeded = true;
+                }
+            }
+            if !unseeded {
+                for (name, value) in &seeds {
+                    session.sandbox.set_env(name, value);
+                }
+                session.auth = saved_auth;
+                session.signin = saved_signin;
+                session.privileges = saved_privileges;
+            }
+        }
         if exploitation.outcome == "not-reproduced" && session.answered_with(&[415]) {
             let other = match candidate.input.as_ref().map(|plan| plan.location) {
                 Some(crate::model::InputLocation::Json) => Some("form"),
@@ -1025,6 +1061,12 @@ fn run_group(
             if let Some((pristine, instrumented)) = texts.get(&candidate.sink.file) {
                 let target = FixTarget { file: &candidate.sink.file, pristine, instrumented };
                 fixed = Some(fix::fix(&mut session, hit, poc, &target, fix_options));
+            }
+        }
+        if unseeded {
+            // The fix was proven without them too; the next candidate starts seeded again.
+            for (name, value) in &seeds {
+                session.sandbox.set_env(name, value);
             }
         }
         if switched {
