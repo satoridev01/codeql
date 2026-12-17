@@ -356,7 +356,10 @@ fn run_group(
         let instrumented = instrument::instrument(&pristine, &sites);
         for index in indexes {
             let fingerprint = &file.candidates[*index].fingerprint;
-            match instrumented.failed.iter().find(|(id, _)| id == fingerprint) {
+            // A hard-coded key's attack is bound by the key itself (only the flagged literal makes
+            // the difference), not by a marker: a key written at top level cannot have one.
+            let keyed = exploit::family_of(&file.candidates[*index]) == Ok(crate::classes::Family::Credential);
+            match instrumented.failed.iter().find(|(id, _)| id == fingerprint).filter(|_| !keyed) {
                 Some((_, reason)) => {
                     verdicts.insert(
                         *index,
