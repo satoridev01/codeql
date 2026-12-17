@@ -173,6 +173,16 @@ checkout: `--ql-root`, or packs built with `scripts/build-packs.sh`):
   step. It also made the earlier model row for `Path::join(&value)` redundant,
   so the row was removed.
 
+Closed by a framework model (`rust/ql/lib/codeql/rust/frameworks/Rmcp.qll`, imported by
+`Frameworks.qll`):
+
+- rmcp, the Model Context Protocol SDK, had no model: no flow from a tool call's
+  arguments was reported, and one repository in nine of the online pass is an rmcp
+  server. The uses of the variables a `#[tool]` handler's `Parameters(..)` pattern binds
+  are remote sources (a source on the pattern itself does not reach the body of an
+  `async fn`); the three flows of the MCP fixture are reported with the model and none
+  without it.
+
 Open:
 
 - Rocket has no source model.

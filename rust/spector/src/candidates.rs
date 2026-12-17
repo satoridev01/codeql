@@ -975,6 +975,19 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
     }
 
     #[test]
+    fn mcp_fixture_tool_arguments_are_reported() {
+        // The rmcp model (`rust/ql/lib/codeql/rust/frameworks/Rmcp.qll`): without it, CodeQL
+        // reports none of these three flows from a tool call's arguments.
+        let candidates = fixture("mcp-vulnapp");
+        let mut classes: Vec<&str> = candidates.iter().map(|candidate| candidate.class.as_str()).collect();
+        classes.sort_unstable();
+        assert_eq!(classes, vec!["command-injection", "path-traversal", "ssrf"]);
+        let read = candidates.iter().find(|candidate| candidate.class == "path-traversal").unwrap();
+        assert_eq!(read.sink.api, "std::fs::read_to_string");
+        assert_eq!(read.function.as_deref(), Some("read_note"));
+    }
+
+    #[test]
     fn actix_fixture_candidates_cover_attribute_routes_scopes_and_forms() {
         let candidates = fixture("actix-vulnapp");
         assert_eq!(candidates.len(), 5);

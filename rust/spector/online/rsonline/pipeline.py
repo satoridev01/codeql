@@ -819,6 +819,15 @@ class Pipeline:
         if not options.satori_sync or self.satori_client is None:
             return "verified"
         result = send(record, self.satori_client, self.sync_state, cancelled=self.hard_stop)
+        # Every proven finding is raised: a timeout or a dropped connection is tried again,
+        # twice, a minute then three minutes later, before the repository is left for `resync`.
+        for pause in SYNC_RETRY_PAUSES_S:
+            if result.success or result.account_refused or not transient_sync_error(result.error) or self.hard_stop():
+                break
+            self.log("warning", "the synchronization of %s failed (%s); trying again in %d s"
+                     % (job.name, util.clip(result.error or "", 160), pause))
+            time.sleep(pause)
+            result = send(record, self.satori_client, self.sync_state, cancelled=self.hard_stop)
         self.emit("stage_finished", repository=job.name, stage="sync", ok=result.success,
                   seconds=round(time.monotonic() - started, 1), success=result.success, issues=result.issues,
                   execution_id=result.execution_id, duplicate=result.duplicate or None,
@@ -831,6 +840,17 @@ class Pipeline:
         if result.account_refused:
             self.request_stop("Satori refused the account (%s); fix it and run again" % result.error)
         return "sync-failed"
+
+
+SYNC_RETRY_PAUSES_S = (60, 180)
+
+
+def transient_sync_error(error: Optional[str]) -> bool:
+    """Whether a failed synchronization is worth trying again: Satori or the network did not
+    answer in time, not a refusal of what was sent."""
+    text = (error or "").lower()
+    return any(word in text for word in ("timed out", "timeout", "connection", "temporarily", " 502", " 503", " 504",
+                                         "bad gateway", "service unavailable"))
 
 
 def send(record: Mapping[str, Any], client: "satori.SatoriClient", sync_state: "satori.SyncState", *,
