@@ -16,6 +16,7 @@ mod fix;
 mod go_facts;
 mod hint;
 mod instrument;
+mod instrument_lines;
 mod language;
 mod jwt;
 mod license;

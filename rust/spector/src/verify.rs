@@ -428,8 +428,24 @@ fn run_group_steps(
             instrument::instrument_go(&pristine, &sites)
         } else if path.ends_with(".rs") {
             instrument::instrument(&pristine, &sites)
+        } else if let Some(lang) = crate::instrument_lines::Lang::of_path(path) {
+            // Rules place what they can find for sure; a model, the rest, on the marked text.
+            let mut marked = crate::instrument_lines::instrument(&pristine, &sites, lang);
+            let refused: Vec<SinkSite> = sites.iter().filter(|site| marked.failed.iter().any(|(id, _)| id == &site.id)).cloned().collect();
+            if let (false, Some(model)) = (refused.is_empty(), options.fix.as_ref().filter(|fix| fix.llm)) {
+                for index in indexes.iter().filter(|index| refused.iter().any(|site| site.id == file.candidates[**index].fingerprint)) {
+                    steps.entry(*index).or_default().push("model-marker");
+                }
+                let by_model = instrument::instrument_with_model(&marked.text, &refused, path, model);
+                if !by_model.placed.is_empty() {
+                    marked.text = by_model.text;
+                    marked.failed.retain(|(id, _)| !by_model.placed.contains(id));
+                    marked.placed.extend(by_model.placed);
+                }
+            }
+            marked
         } else {
-            // A language without a deterministic instrumenter: a model inserts the markers.
+            // A language without rules of its own: a model inserts the markers.
             match options.fix.as_ref().filter(|fix| fix.llm) {
                 Some(model) => {
                     for index in indexes {

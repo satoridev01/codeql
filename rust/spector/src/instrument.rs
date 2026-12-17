@@ -136,6 +136,13 @@ fn allowed_addition(line: &str, ids: &[&str]) -> bool {
         || trimmed.contains(SINK_LOG_ENV)
         || ids.iter().any(|id| trimmed.contains(id))
         || ["import ", "require", "using ", "#include", "use ", "from "].iter().any(|word| trimmed.starts_with(word) || trimmed.contains(&format!("= {word}")))
+        // The lines of a block that ignores errors around the marker (`try:` … `except
+        // Exception:` / `pass`, `begin` … `rescue` / `end`, `} catch (e) {`).
+        || {
+            let words = trimmed.trim_start_matches('}').trim();
+            ["try", "try:", "try {", "pass", "begin", "end", "finally:", "finally {"].contains(&words)
+                || ["except", "catch", "rescue"].iter().any(|word| words.starts_with(word) && words.len() <= 60 && !words.contains('='))
+        }
 }
 
 /// Instruments a file of a language without a deterministic instrumenter: a model inserts the
@@ -299,6 +306,10 @@ mod tests {
         assert!(allowed_addition("const fs = require('fs');", &ids));
         assert!(allowed_addition("  }", &ids));
         assert!(!allowed_addition("    return render(user)", &ids), "a change of the program's own code");
+        for line in ["    try:", "    except Exception:", "        pass", "begin", "rescue StandardError", "end", "} catch (e) {"] {
+            assert!(allowed_addition(line, &ids), "{line}: the lines of a block that ignores errors");
+        }
+        assert!(!allowed_addition("    except Exception: user = None", &ids), "a handler that assigns is code of its own");
     }
 
     #[test]
