@@ -761,6 +761,42 @@ fn written_callee(text: &str, location: &Location) -> Option<String> {
 }
 
 /// The value a sibling input gets so the extractor accepts the request.
+/// A harmless value for a field the handler reads beside the attacked input, chosen by its name
+/// when the name says what is valid (a handler that checks it refuses the request before the
+/// sink: an existing directory for `cwd`, an e-mail address, a URL), else by its type.
+pub fn benign_field_value(name: &str, ty: &str) -> serde_json::Value {
+    let plain = ty.trim().trim_start_matches("Option<").trim_end_matches('>');
+    if !matches!(plain, "String" | "&str" | "str" | "PathBuf" | "Cow<str>" | "Box<str>" | "Url") {
+        return benign_value(ty);
+    }
+    let lower = name.to_ascii_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    let has = |candidates: &[&str]| words.iter().any(|word| candidates.contains(word)) || candidates.iter().any(|word| lower.ends_with(word));
+    let value = if has(&["cwd", "dir", "directory", "workdir", "folder", "workspace", "root"]) {
+        // An existing absolute directory in every sandbox.
+        "/tmp"
+    } else if has(&["email", "mail"]) {
+        "spector@example.com"
+    } else if has(&["url", "uri", "href", "link", "endpoint", "homepage", "website"]) {
+        "https://example.com/"
+    } else if has(&["uuid", "guid"]) {
+        "00000000-0000-4000-8000-000000000000"
+    } else if has(&["date", "day"]) {
+        "2026-01-01"
+    } else if has(&["time", "timestamp", "datetime"]) || words.contains(&"at") || name.ends_with("At") {
+        "2026-01-01T00:00:00Z"
+    } else if has(&["lang", "locale", "language"]) {
+        "en"
+    } else if has(&["color", "colour"]) {
+        "#000000"
+    } else if has(&["phone"]) {
+        "+15555550100"
+    } else {
+        return benign_value(ty);
+    };
+    serde_json::Value::String(value.to_string())
+}
+
 pub fn benign_value(ty: &str) -> serde_json::Value {
     let ty = ty.trim().trim_start_matches("Option<").trim_end_matches('>');
     match ty {
@@ -1038,6 +1074,17 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         assert_eq!(benign_value("Option<bool>"), serde_json::json!(true));
         assert_eq!(benign_value("String"), serde_json::json!("spector"));
         assert_eq!(benign_value("Vec<String>"), serde_json::json!([]));
+        // A field whose name says what is valid gets a valid value.
+        assert_eq!(benign_field_value("cwd", "String"), serde_json::json!("/tmp"));
+        assert_eq!(benign_field_value("working_dir", "PathBuf"), serde_json::json!("/tmp"));
+        assert_eq!(benign_field_value("contactEmail", "String"), serde_json::json!("spector@example.com"));
+        assert_eq!(benign_field_value("callback_url", "Option<String>"), serde_json::json!("https://example.com/"));
+        assert_eq!(benign_field_value("created_at", "String"), serde_json::json!("2026-01-01T00:00:00Z"));
+        assert_eq!(benign_field_value("title", "String"), serde_json::json!("spector"));
+        assert_eq!(benign_field_value("updatedAt", "String"), serde_json::json!("2026-01-01T00:00:00Z"));
+        assert_eq!(benign_field_value("chat", "String"), serde_json::json!("spector"));
+        assert_eq!(benign_field_value("format", "String"), serde_json::json!("spector"));
+        assert_eq!(benign_field_value("cwd", "u32"), serde_json::json!(1));
     }
 
     #[test]

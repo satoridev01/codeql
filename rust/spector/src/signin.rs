@@ -396,7 +396,7 @@ fn request_with(step: &Step, account: &Account, use_email: bool, csrf: &Csrf) ->
             Some(_) if use_email && !field.name.to_ascii_lowercase().contains("name") => serde_json::Value::String(account.email.clone()),
             Some(_) => serde_json::Value::String(account.username.clone()),
             None if field.optional => continue,
-            None => crate::candidates::benign_value(&field.ty),
+            None => crate::candidates::benign_field_value(&field.name, &field.ty),
         };
         object.insert(field.name.clone(), value);
     }
