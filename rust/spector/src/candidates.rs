@@ -231,7 +231,7 @@ fn candidate(
     let mut entry = Entry::unknown();
     let mut alternatives = Vec::new();
     let mut input = None;
-    let source = match &param_step {
+    let mut source = match &param_step {
         Some((step, site)) => {
             let routes = routes_for(project, site, registration);
             match routes.first() {
@@ -342,6 +342,29 @@ fn candidate(
         })
         .collect();
 
+    if class == "invalid-pointer-access" || class == "use-after-lifetime" {
+        // The source of these flows is a pointer becoming invalid (`null_mut()`, a dropped
+        // value), never a request value: a parameter on the way does not make it one. Why one
+        // cannot be driven is said precisely, so the counts show what they are.
+        source.kind = "pointer".to_string();
+        let file = sink_location.file.to_ascii_lowercase();
+        let first = trace.first().map(|step| step.step.trim().to_string()).unwrap_or_default();
+        let text = sources.text(&sink_location.file).unwrap_or_default().to_string();
+        let platform = ["windows", "win32", "macos", "darwin", "/ios/", "android"].iter().any(|word| file.contains(word))
+            || text.contains("cfg(windows)") || text.contains("target_os = \"macos\"") || text.contains("target_os = \"windows\"");
+        undrivable = Some(
+            if ["napi", "wasm_bindgen", "pyfunction", "pymethods", "derive"].iter().any(|name| first == *name || first.starts_with(&format!("#[{name}"))) {
+                "the flow runs through code a macro expands (an attribute's glue), not the repository's own statements"
+            } else if ["vendor/", "third_party/", "third-party/", "upstream/"].iter().any(|word| file.contains(word)) {
+                "the sink is in vendored code, not the repository's own"
+            } else if platform {
+                "the code runs only on another platform than the sandbox's (Windows, Apple, Android)"
+            } else {
+                "the source is a pointer becoming invalid, never a request value; a finding needs a request that takes that path and a located check abort or sanitizer report at the sink"
+            }
+            .to_string(),
+        );
+    }
     if class == "hardcoded-cryptographic-value" {
         // A hard-coded key is attacked through the tokens it signs: driven only when it is a
         // literal handed to a token signer or verifier outside test code; any other hard-coded

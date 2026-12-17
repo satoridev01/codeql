@@ -24,7 +24,7 @@ use crate::util;
 
 /// A source tree larger than this is not copied into a sandbox.
 const MAX_COPY_BYTES: u64 = 200 * 1024 * 1024;
-const MAX_START_REMEDIES: usize = 3;
+const MAX_START_REMEDIES: usize = 6;
 /// The most starts a model suggests for one program.
 const MAX_START_HINTS: usize = 2;
 
@@ -501,9 +501,11 @@ fn run_group(
                 // A program that serves through a subcommand prints its usage and exits.
                 if let Some(subcommand) = serving_subcommand(message) {
                     serving = true;
-                    progress.debug(format!("start remedy: running the `{subcommand}` subcommand"));
+                    let options = usage_options(message);
+                    progress.debug(format!("start remedy: running the `{subcommand}` subcommand {options:?}"));
                     notes.push(format!("`{}` was started with its `{subcommand}` subcommand", launch.bin));
                     program_args = vec![subcommand];
+                    program_args.extend(options);
                     sandbox.set_args(program_args.clone());
                     started = sandbox.start("original");
                     continue;
@@ -1052,7 +1054,7 @@ pub(crate) fn start_remedy(message: &str, used: usize, provided: &[services::Ser
     let lower = message.to_ascii_lowercase();
     let complains = [
         "environment variable", "env var", "must be set", "notpresent", "not set", "missing", "is required", "must be",
-        "invalid", "expected", "not configured", "not provided",
+        "invalid", "expected", "not configured", "not provided", "please set", "set the", "provide ", "give ",
     ]
     .iter()
     .any(|phrase| lower.contains(phrase));
@@ -1554,10 +1556,49 @@ fn serving_subcommand(output: &str) -> Option<String> {
                 listed.push(name.trim_end_matches(',').to_string());
             }
         }
+        // A usage line of the program's own (`usage:  mros up [--port N]`, `Usage: app <serve|migrate>`):
+        // the words after the program's name, alternatives split.
+        if let Some(rest) = usage_line(trimmed) {
+            for word in rest.split_whitespace().skip(1) {
+                if word.starts_with('-') || word.starts_with('[') {
+                    continue;
+                }
+                let inner = word.trim_matches(|character| matches!(character, '<' | '>' | '(' | ')' | '{' | '}'));
+                listed.extend(inner.split(['|', ',']).map(str::to_string));
+            }
+        }
     }
     let usable = |name: &&String| !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
     let listed: Vec<&String> = listed.iter().filter(usable).collect();
     SERVING_SUBCOMMANDS.iter().find_map(|wanted| listed.iter().find(|name| name.as_str() == *wanted).map(|name| (*name).clone()))
+}
+
+/// What follows `usage:` on a line that starts with it, in any case.
+fn usage_line(line: &str) -> Option<&str> {
+    let lower = line.to_ascii_lowercase();
+    lower.starts_with("usage:").then(|| line["usage:".len()..].trim())
+}
+
+/// The options a usage line offers for running headless on the sandbox's port: `--no-browser`
+/// (and its kin) as they are, `--port 8080`, `--host 0.0.0.0`. Only what the line names.
+fn usage_options(output: &str) -> Vec<String> {
+    let mut options = Vec::new();
+    for line in output.lines().filter_map(|line| usage_line(line.trim())) {
+        for word in line.split_whitespace() {
+            let option = word.trim_matches(|character| matches!(character, '[' | ']' | '(' | ')' | '|' | ','));
+            let option = option.split('=').next().unwrap_or(option);
+            let add: &[&str] = match option {
+                "--no-browser" | "--headless" | "--no-open" | "--no-gui" => &[option],
+                "--port" => &["--port", "8080"],
+                "--host" => &["--host", "0.0.0.0"],
+                _ => &[],
+            };
+            if !add.is_empty() && !options.iter().any(|known: &String| known == add[0]) {
+                options.extend(add.iter().map(|word| word.to_string()));
+            }
+        }
+    }
+    options
 }
 
 struct RemoveOnDrop(PathBuf);
@@ -1662,6 +1703,11 @@ mod tests {
         assert_eq!(serving_subcommand("Commands:\n  migrate  Apply migrations\n  export   Write a dump\n"), None);
         assert_eq!(serving_subcommand("thread 'main' panicked: could not connect to the database"), None);
         assert_eq!(serving_subcommand("Commands:\n  serve;rm  x\n"), None, "only a plain name is ever passed");
+        let usage = "mros 0.4\nusage:  mros up [--port N] [--no-browser]\n        mros status\n";
+        assert_eq!(serving_subcommand(usage).as_deref(), Some("up"));
+        assert_eq!(usage_options(usage), vec!["--port", "8080", "--no-browser"]);
+        assert_eq!(serving_subcommand("Usage: app <migrate|serve> [OPTIONS]").as_deref(), Some("serve"));
+        assert_eq!(serving_subcommand("usage: kit-probe <kit executable> <workspace folder>"), None);
     }
 
     #[test]

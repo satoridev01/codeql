@@ -29,7 +29,7 @@ use crate::util::{self, Output};
 const DOCKERFILE: &str = r#"FROM rust:1-slim
 RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-      build-essential pkg-config cmake clang libclang-dev protobuf-compiler git curl ca-certificates perl sqlite3 \
+      build-essential pkg-config cmake clang libclang-dev protobuf-compiler git curl ca-certificates perl sqlite3 nodejs \
       libssl-dev libpq-dev libsqlite3-dev default-libmysqlclient-dev zlib1g-dev libzstd-dev liblzma-dev \
       libbz2-dev libsasl2-dev \
  && rm -rf /var/lib/apt/lists/*
