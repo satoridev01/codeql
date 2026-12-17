@@ -464,6 +464,8 @@ fn run_group(
         progress.debug(format!("sign-in for routes behind authentication: {}", plan.describe()));
     }
     let mut stopped_after_first = false;
+    // Signed tokens for a program that checks them with a secret the verifier knows.
+    let forged_tokens: std::cell::OnceCell<Vec<String>> = std::cell::OnceCell::new();
     // The group whose vulnerability a candidate already verified, and that candidate.
     let mut verified_groups: BTreeMap<usize, usize> = BTreeMap::new();
     for index in &active {
@@ -745,6 +747,32 @@ fn run_group(
                     exploitation = retried;
                     hit = retried_hit;
                 }
+            }
+        }
+        if exploitation.outcome == "not-reproduced" && session.answered_with(&[401, 403]) {
+            // A program that checks signed tokens (JWT) with a secret the verifier knows: one
+            // it gave a setting, or one the source hard-codes. A token of the program's own
+            // claims shape, signed with it, is a session like one sign-in opens; it is used only
+            // when the program accepts it, and the attack behind it is decided as any other.
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or(0);
+            let settings = session.sandbox.settings();
+            let forged = forged_tokens.get_or_init(|| crate::jwt::tokens(root, &settings, now)).clone();
+            for token in forged {
+                let earlier = std::mem::replace(&mut session.auth, crate::jwt::headers(&token));
+                let accepted = exploit::answer_to_harmless(&mut session).is_some_and(|answer| answer.answered() && !matches!(answer.status, 401 | 403));
+                if !accepted {
+                    session.auth = earlier;
+                    continue;
+                }
+                progress.debug("answered 401/403: a token signed with a secret the verifier knows was accepted; trying again with it");
+                session.privileges = Some(crate::signin::Privilege::Low);
+                let (retried, retried_hit) = exploit::verify(&mut session);
+                if retried.is_verified() {
+                    enabled_by.push("forged-token".to_string());
+                }
+                exploitation = retried;
+                hit = retried_hit;
+                break;
             }
         }
         if exploitation.outcome == "not-reproduced" && session.answered_with(&[415]) {

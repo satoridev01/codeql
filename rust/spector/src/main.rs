@@ -14,6 +14,7 @@ mod exploit;
 mod fix;
 mod hint;
 mod instrument;
+mod jwt;
 mod license;
 mod marker;
 mod mcp;

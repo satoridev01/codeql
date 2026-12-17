@@ -146,6 +146,11 @@ pub trait Sandbox {
     /// Adds or replaces an environment variable for the next start.
     fn set_env(&mut self, key: &str, value: &str);
 
+    /// The environment variables the verifier set for the program (`set_env` and the target's).
+    fn settings(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
     /// Removes an environment variable set with `set_env`, from the next start on.
     fn remove_env(&mut self, key: &str);
 

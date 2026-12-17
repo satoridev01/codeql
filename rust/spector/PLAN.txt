@@ -182,6 +182,11 @@ Closed by a framework model (`rust/ql/lib/codeql/rust/frameworks/Rmcp.qll`, impo
   are remote sources (a source on the pattern itself does not reach the body of an
   `async fn`); the three flows of the MCP fixture are reported with the model and none
   without it.
+- The adapter drives them (`src/mcp.rs`): a source inside a `#[tool]` function is an MCP
+  entry (endpoint from the `StreamableHttpService` mount, tool name, argument by name), the
+  attack a `tools/call` within an `initialize` session. On the fixture, with the canary:
+  command injection, SSRF and path traversal verified, and their three fixes proven at the
+  first attempt through a fresh session. Open: MCP over standard input (stdio transport).
 
 Open:
 

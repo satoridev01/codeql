@@ -801,6 +801,10 @@ impl Sandbox for DockerSandbox {
         }
     }
 
+    fn settings(&self) -> Vec<(String, String)> {
+        self.target.env.clone()
+    }
+
     fn set_env(&mut self, key: &str, value: &str) {
         self.target.env.retain(|(known, _)| known != key);
         self.target.env.push((key.to_string(), value.to_string()));
