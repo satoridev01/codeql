@@ -366,19 +366,29 @@ fn candidate(
         );
     }
     if class == "hardcoded-cryptographic-value" {
-        // A hard-coded key is attacked through the tokens it signs: driven only when it is a
-        // literal handed to a token signer or verifier outside test code; any other hard-coded
-        // value (a nonce, a salt, test data) stays a property of the code.
-        let mut text: String = trace.iter().map(|step| step.step.as_str()).collect::<Vec<_>>().join(" ");
-        text.push(' ');
-        text.push_str(&api);
-        text.push(' ');
-        text.push_str(sink_arg.as_deref().unwrap_or_default());
-        let signs_tokens = ["from_secret", "EncodingKey", "DecodingKey", "jsonwebtoken", "jwt"].iter().any(|word| text.contains(word));
-        let file = sink_location.file.to_ascii_lowercase();
-        let test_code = ["test", "bench", "example", "fixture", "seed", "mock"].iter().any(|word| file.contains(word))
-            || function.as_deref().is_some_and(|name| name.starts_with("test") || name.contains("_test"));
-        let literal = crate::jwt::literal_key(&source.expr).is_some() || trace.iter().any(|step| crate::jwt::literal_key(&step.step).is_some());
+        // The analyzer's alert is on the literal: here the "sink" is where the literal is
+        // written, and the call it reaches (the key constructor) is the trace's last step.
+        // Driven only when that call is a token signer or verifier, the literal is a real key
+        // (not a zero-filled buffer, not empty, at least 8 bytes) and none of it is test code.
+        let line_of = |sources: &mut Sources, file: &str, line: usize| -> String {
+            sources.text(file).and_then(|text| text.lines().nth(line.saturating_sub(1)).map(str::to_string)).unwrap_or_default()
+        };
+        let key_call = trace.last().map(|step| line_of(sources, &step.file, step.line)).unwrap_or_default();
+        let literal_line = line_of(sources, &sink_location.file, sink_location.line);
+        let signs_tokens = ["from_secret", "from_base64_secret", "EncodingKey", "DecodingKey", "HS256Key", "HS384Key", "HS512Key"]
+            .iter()
+            .any(|word| key_call.contains(word));
+        let in_tests = |sources: &mut Sources, file: &str, line: usize| -> bool {
+            let lower = file.to_ascii_lowercase();
+            ["test", "bench", "example", "fixture", "mock", "seed"].iter().any(|word| lower.contains(word))
+                || sources.text(file).is_some_and(|text| in_test_item(text, line))
+        };
+        let test_code = in_tests(sources, &sink_location.file, sink_location.line)
+            || trace.last().is_some_and(|step| in_tests(sources, &step.file, step.line))
+            || function.as_deref().is_some_and(|name| name.starts_with("test") || name.contains("_test") || name.contains("for_tests"));
+        let key = crate::jwt::literal_key(sink_arg.as_deref().unwrap_or_default())
+            .or_else(|| literal_line.split_once('=').and_then(|(_, value)| crate::jwt::literal_key(value.trim().trim_end_matches(';'))));
+        let usable = key.as_ref().is_some_and(|key| key.len() >= 8 && key.iter().any(|byte| *byte != key[0]));
         entry = Entry { kind: "credential".to_string(), ..Entry::default() };
         undrivable = if !sink_location.in_source_root {
             undrivable
@@ -386,8 +396,8 @@ fn candidate(
             Some("a hard-coded value in test, example or seed code is not a key the program runs with".to_string())
         } else if !signs_tokens {
             Some("a hard-coded value that signs none of the program's tokens is a property of the code; no request to the application demonstrates it".to_string())
-        } else if !literal {
-            Some("the hard-coded key is not written as a literal the verifier can read".to_string())
+        } else if !usable {
+            Some("the hard-coded value is not a key literal the verifier can read (a buffer filled later, an empty or short value)".to_string())
         } else {
             None
         };
@@ -554,6 +564,46 @@ fn mcp_input(tool: &crate::routes::McpTool, expr: &str, line: Option<&str>, col:
         .map(|field| Sibling { location: InputLocation::Tool, name: field.name.clone(), ty: field.ty.clone(), value: None })
         .collect();
     Ok(InputPlan { location: InputLocation::Tool, names: vec![name], position: None, siblings, encoding: None, prefix: None })
+}
+
+/// Whether a 1-based line of a Rust source lies inside test code: a `#[cfg(test)]` item or a
+/// function marked as a test (`#[test]`, `#[tokio::test]` …), found by matching braces.
+fn in_test_item(text: &str, line: usize) -> bool {
+    let lines: Vec<&str> = text.lines().collect();
+    let target = line.saturating_sub(1);
+    for (index, current) in lines.iter().enumerate().take(target + 1) {
+        let trimmed = current.trim();
+        let marks_test = trimmed.starts_with("#[cfg(test)]")
+            || ["#[test]", "#[tokio::test", "#[sqlx::test", "#[rstest", "#[actix_web::test", "#[actix_rt::test"].iter().any(|mark| trimmed.starts_with(mark));
+        if !marks_test {
+            continue;
+        }
+        // The item after the attribute: its braces, from its first opening one.
+        let mut depth = 0i32;
+        let mut opened = false;
+        for (offset, following) in lines.iter().enumerate().skip(index + 1) {
+            for character in following.chars() {
+                match character {
+                    '{' => {
+                        depth += 1;
+                        opened = true;
+                    }
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if opened && depth <= 0 {
+                if offset >= target && index < target {
+                    return true;
+                }
+                break;
+            }
+            if !opened && following.trim_end().ends_with(';') {
+                break;
+            }
+        }
+    }
+    false
 }
 
 fn entry_of(route: &Route) -> Entry {
@@ -1105,6 +1155,20 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         fingerprints.dedup();
         assert_eq!(fingerprints.len(), 11, "every finding has its own fingerprint");
         assert!(candidates.iter().all(|candidate| !candidate.trace.is_empty() && candidate.title.contains(" reaches ")));
+    }
+
+    #[test]
+    fn a_hard_coded_jwt_key_is_driven_and_a_test_buffer_is_not() {
+        // The jsonwebtoken model (`rust/ql/lib/codeql/rust/frameworks/jsonwebtoken.model.json`):
+        // the fixture's `const JWT_SECRET` handed to `from_secret`.
+        let candidates = fixture("jwt-vulnapp");
+        let key = candidates.iter().find(|candidate| candidate.class == "hardcoded-cryptographic-value").unwrap();
+        assert_eq!(key.undrivable, None, "{:?}", key.undrivable);
+        assert_eq!(key.entry.kind, "credential");
+        let text = "fn main() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        let key = [7u8; 32];\n    }\n}\nfn after() {}\n";
+        assert!(in_test_item(text, 6));
+        assert!(!in_test_item(text, 1));
+        assert!(!in_test_item(text, 9));
     }
 
     #[test]

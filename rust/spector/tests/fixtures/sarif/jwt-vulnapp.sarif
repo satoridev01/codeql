@@ -1,0 +1,737 @@
+{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "CodeQL",
+          "semanticVersion": "2.27.7",
+          "rules": [
+            {
+              "id": "rust/access-invalid-pointer",
+              "properties": {
+                "name": "Access of invalid pointer",
+                "tags": [
+                  "reliability",
+                  "security",
+                  "external/cwe/cwe-476",
+                  "external/cwe/cwe-825"
+                ],
+                "precision": "high",
+                "security-severity": "7.5"
+              }
+            },
+            {
+              "id": "rust/insecure-cookie",
+              "properties": {
+                "name": "'Secure' attribute is not set to true",
+                "tags": [
+                  "security",
+                  "external/cwe/cwe-319",
+                  "external/cwe/cwe-614"
+                ],
+                "precision": "high",
+                "security-severity": "7.5"
+              }
+            },
+            {
+              "id": "rust/disabled-certificate-check",
+              "properties": {
+                "name": "Disabled TLS certificate check",
+                "tags": [
+                  "security",
+                  "external/cwe/cwe-295"
+                ],
+                "precision": "high",
+                "security-severity": "7.5"
+              }
+            },
+            {
+              "id": "rust/cleartext-storage-database",
+              "properties": {
+                "name": "Cleartext storage of sensitive information in a database",
+                "tags": [
+                  "security",
+                  "external/cwe/cwe-312"
+                ],
+                "precision": "high",
+                "security-severity": "7.5"
+              }
+            },
+            {
+              "id": "rust/cleartext-logging",
+              "properties": {
+                "name": "Cleartext logging of sensitive information",
+                "tags": [
+                  "security",
+                  "external/cwe/cwe-312",
+                  "external/cwe/cwe-359",
+                  "external/cwe/cwe-532"
+                ],
+                "precision": "high",
+                "security-severity": "7.5"
+              }
+            },
+            {
+              "id": "rust/regex-injection",
+              "properties": {
+                "name": "Regular expression injection",
+                "tags": [
+                  "security",
+                  "external/cwe/cwe-020",
+                  "external/cwe/cwe-074"
+                ],
+                "precision": "high",
+                "security-severity": "7.8"
+              }
+            },
+            {
+              "id": "rust/xss",
+              "properties": {
+                "name": "Cross-site scripting",
+                "tags": [
+                  "security",
+                  "external/cwe/cwe-079",
+                  "external/cwe/cwe-116"
+                ],
+                "precision": "high",
+                "security-severity": "7.8"
+              }
+            },
+            {
+              "id": "rust/uncontrolled-allocation-size",
+              "properties": {
+                "name": "Uncontrolled allocation size",
+                "tags": [
+                  "reliability",
+                  "security",
+                  "external/cwe/cwe-770",
+                  "external/cwe/cwe-789"
+                ],
+                "precision": "high",
+                "security-severity": "7.5"
+              }
+            },
+            {
+              "id": "rust/unsafe-deserialization",
+              "properties": {
+                "name": "Deserialization of user-controlled data",
+                "tags": [
+                  "security",
+                  "external/cwe/cwe-502"
+                ],
+                "precision": "high",
+                "security-severity": "9.8"
+              }
+            },
+            {
+              "id": "rust/cleartext-transmission",
+              "properties": {
+                "name": "Cleartext transmission of sensitive information",
+                "tags": [
+                  "security",
+                  "external/cwe/cwe-319"
+                ],
+                "precision": "high",
+                "security-severity": "7.5"
+              }
+            },
+            {
+              "id": "rust/command-line-injection",
+              "properties": {
+                "name": "Uncontrolled command line",
+                "tags": [
+                  "security",
+                  "external/cwe/cwe-078",
+                  "external/cwe/cwe-088"
+                ],
+                "precision": "high",
+                "security-severity": "9.8"
+              }
+            },
+            {
+              "id": "rust/path-injection",
+              "properties": {
+                "name": "Uncontrolled data used in path expression",
+                "tags": [
+                  "security",
+                  "external/cwe/cwe-022",
+                  "external/cwe/cwe-023",
+                  "external/cwe/cwe-036",
+                  "external/cwe/cwe-073",
+                  "external/cwe/cwe-099"
+                ],
+                "precision": "high",
+                "security-severity": "7.5"
+              }
+            },
+            {
+              "id": "rust/hard-coded-cryptographic-value",
+              "properties": {
+                "name": "Hard-coded cryptographic value",
+                "tags": [
+                  "security",
+                  "external/cwe/cwe-259",
+                  "external/cwe/cwe-321",
+                  "external/cwe/cwe-798",
+                  "external/cwe/cwe-1204"
+                ],
+                "precision": "high",
+                "security-severity": "9.8"
+              }
+            },
+            {
+              "id": "rust/weak-sensitive-data-hashing",
+              "properties": {
+                "name": "Use of a broken or weak cryptographic hashing algorithm on sensitive data",
+                "tags": [
+                  "security",
+                  "external/cwe/cwe-327",
+                  "external/cwe/cwe-328",
+                  "external/cwe/cwe-916"
+                ],
+                "precision": "high",
+                "security-severity": "7.5"
+              }
+            },
+            {
+              "id": "rust/weak-cryptographic-algorithm",
+              "properties": {
+                "name": "Use of a broken or weak cryptographic algorithm",
+                "tags": [
+                  "security",
+                  "external/cwe/cwe-327"
+                ],
+                "precision": "high",
+                "security-severity": "7.5"
+              }
+            },
+            {
+              "id": "rust/non-https-url",
+              "properties": {
+                "name": "Failure to use HTTPS URLs",
+                "tags": [
+                  "security",
+                  "external/cwe/cwe-319",
+                  "external/cwe/cwe-345"
+                ],
+                "precision": "high",
+                "security-severity": "8.1"
+              }
+            },
+            {
+              "id": "rust/sql-injection",
+              "properties": {
+                "name": "Database query built from user-controlled sources",
+                "tags": [
+                  "security",
+                  "external/cwe/cwe-089"
+                ],
+                "precision": "high",
+                "security-severity": "8.8"
+              }
+            },
+            {
+              "id": "rust/request-forgery",
+              "properties": {
+                "name": "Server-side request forgery",
+                "tags": [
+                  "security",
+                  "external/cwe/cwe-918"
+                ],
+                "precision": "high",
+                "security-severity": "9.1"
+              }
+            },
+            {
+              "id": "rust/access-after-lifetime-ended",
+              "properties": {
+                "name": "Access of a pointer after its lifetime has ended",
+                "tags": [
+                  "reliability",
+                  "security",
+                  "external/cwe/cwe-825"
+                ],
+                "precision": "medium",
+                "security-severity": "9.8"
+              }
+            },
+            {
+              "id": "rust/log-injection",
+              "properties": {
+                "name": "Log injection",
+                "tags": [
+                  "security",
+                  "external/cwe/cwe-117"
+                ],
+                "precision": "medium",
+                "security-severity": "6.1"
+              }
+            },
+            {
+              "id": "rust/telemetry/extraction-information",
+              "properties": {
+                "name": "Rust extraction information",
+                "tags": [
+                  "summary",
+                  "telemetry"
+                ],
+                "precision": null,
+                "security-severity": null
+              }
+            },
+            {
+              "id": "rust/summary/number-of-successfully-extracted-files",
+              "properties": {
+                "name": "Total number of Rust files that were extracted without error",
+                "tags": [
+                  "summary"
+                ],
+                "precision": null,
+                "security-severity": null
+              }
+            },
+            {
+              "id": "rust/summary/nodes-at-type-path-length-limit",
+              "properties": {
+                "name": "Nodes With Type At Length Limit",
+                "tags": [
+                  "summary",
+                  "telemetry"
+                ],
+                "precision": null,
+                "security-severity": null
+              }
+            },
+            {
+              "id": "rust/summary/lines-of-code",
+              "properties": {
+                "name": "Total lines of Rust code in the database",
+                "tags": [
+                  "summary",
+                  "lines-of-code",
+                  "telemetry"
+                ],
+                "precision": null,
+                "security-severity": null
+              }
+            },
+            {
+              "id": "rust/summary/reduced-summary-statistics",
+              "properties": {
+                "name": "Summary Statistics Reduced",
+                "tags": [
+                  "summary",
+                  "telemetry"
+                ],
+                "precision": null,
+                "security-severity": null
+              }
+            },
+            {
+              "id": "rust/summary/number-of-files-extracted-with-errors",
+              "properties": {
+                "name": "Total number of Rust files that were extracted with errors",
+                "tags": [
+                  "summary"
+                ],
+                "precision": null,
+                "security-severity": null
+              }
+            },
+            {
+              "id": "rust/summary/summary-statistics",
+              "properties": {
+                "name": "Summary Statistics",
+                "tags": [
+                  "summary",
+                  "telemetry"
+                ],
+                "precision": null,
+                "security-severity": null
+              }
+            },
+            {
+              "id": "rust/summary/query-sink-counts",
+              "properties": {
+                "name": "Query Sink Counts",
+                "tags": [
+                  "summary",
+                  "telemetry"
+                ],
+                "precision": null,
+                "security-severity": null
+              }
+            },
+            {
+              "id": "rust/summary/lines-of-user-code",
+              "properties": {
+                "name": "Total lines of user written Rust code in the database",
+                "tags": [
+                  "summary",
+                  "lines-of-code",
+                  "debug"
+                ],
+                "precision": null,
+                "security-severity": null
+              }
+            },
+            {
+              "id": "rust/spector/source-facts",
+              "properties": {
+                "name": "Spector source facts",
+                "tags": [
+                  "spector"
+                ],
+                "precision": null,
+                "security-severity": null
+              }
+            },
+            {
+              "id": "rust/spector/sink-facts",
+              "properties": {
+                "name": "Spector sink facts",
+                "tags": [
+                  "spector"
+                ],
+                "precision": null,
+                "security-severity": null
+              }
+            }
+          ]
+        }
+      },
+      "properties": {
+        "metricResults": [
+          {
+            "value": 0,
+            "message": {
+              "text": "Extraction errors"
+            }
+          },
+          {
+            "value": 0,
+            "message": {
+              "text": "Files extracted - with errors"
+            }
+          },
+          {
+            "value": 0,
+            "message": {
+              "text": "Extraction errors"
+            }
+          },
+          {
+            "value": 0,
+            "message": {
+              "text": "Files extracted - with errors"
+            }
+          }
+        ]
+      },
+      "results": [
+        {
+          "ruleId": "rust/hard-coded-cryptographic-value",
+          "message": {
+            "text": "This hard-coded value is used as [a key](1).\nThis hard-coded value is used as [a key](2)."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 14,
+                  "startColumn": 26,
+                  "endColumn": 54
+                }
+              }
+            }
+          ],
+          "codeFlows": [
+            {
+              "threadFlows": [
+                {
+                  "locations": [
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 14,
+                            "startColumn": 26,
+                            "endColumn": 54
+                          }
+                        },
+                        "message": {
+                          "text": "\"notes-dev-secret-change-me\""
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 29,
+                            "startColumn": 79,
+                            "endColumn": 89
+                          }
+                        },
+                        "message": {
+                          "text": "JWT_SECRET"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 29,
+                            "startColumn": 79,
+                            "endColumn": 100
+                          }
+                        },
+                        "message": {
+                          "text": "JWT_SECRET.as_bytes() [&ref]"
+                        }
+                      }
+                    },
+                    {
+                      "location": {
+                        "physicalLocation": {
+                          "artifactLocation": {
+                            "uri": "src/main.rs",
+                            "uriBaseId": "%SRCROOT%"
+                          },
+                          "region": {
+                            "startLine": 29,
+                            "startColumn": 79,
+                            "endColumn": 100
+                          }
+                        },
+                        "message": {
+                          "text": "JWT_SECRET.as_bytes()"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "ruleId": "rust/spector/source-facts",
+          "message": {
+            "text": "model=remote;type=RemoteSource;active=true"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 56,
+                  "startColumn": 59,
+                  "endColumn": 64
+                }
+              }
+            }
+          ],
+          "codeFlows": []
+        },
+        {
+          "ruleId": "rust/spector/source-facts",
+          "message": {
+            "text": "model=remote;type=RemoteSource;active=true"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 57,
+                  "startColumn": 50,
+                  "endColumn": 56
+                }
+              }
+            }
+          ],
+          "codeFlows": []
+        },
+        {
+          "ruleId": "rust/spector/source-facts",
+          "message": {
+            "text": "model=remote;type=RemoteSource;active=true"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 57,
+                  "startColumn": 84,
+                  "endColumn": 89
+                }
+              }
+            }
+          ],
+          "codeFlows": []
+        },
+        {
+          "ruleId": "rust/spector/source-facts",
+          "message": {
+            "text": "model=environment;type=EnvironmentSource;active=false"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 58,
+                  "startColumn": 16,
+                  "endColumn": 37
+                }
+              }
+            }
+          ],
+          "codeFlows": []
+        },
+        {
+          "ruleId": "rust/spector/sink-facts",
+          "message": {
+            "text": "callee=<jsonwebtoken::encoding::EncodingKey>::from_secret;kinds=HardcodedCryptographicValue"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 29,
+                  "startColumn": 79,
+                  "endColumn": 100
+                }
+              }
+            }
+          ],
+          "codeFlows": []
+        },
+        {
+          "ruleId": "rust/spector/sink-facts",
+          "message": {
+            "text": "callee=<jsonwebtoken::decoding::DecodingKey>::from_secret;kinds=HardcodedCryptographicValue"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 40,
+                  "startColumn": 61,
+                  "endColumn": 82
+                }
+              }
+            }
+          ],
+          "codeFlows": []
+        },
+        {
+          "ruleId": "rust/spector/sink-facts",
+          "message": {
+            "text": "callee=<tokio::runtime::builder::Builder>::build;kinds=UncontrolledAllocationSize"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 60,
+                  "startColumn": 5,
+                  "endColumn": 47
+                }
+              }
+            }
+          ],
+          "codeFlows": []
+        },
+        {
+          "ruleId": "rust/spector/sink-facts",
+          "message": {
+            "text": "callee=<core::result::Result>::expect;kinds=CleartextLogging,LogInjection"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 60,
+                  "startColumn": 46,
+                  "endColumn": 47
+                }
+              }
+            }
+          ],
+          "codeFlows": []
+        },
+        {
+          "ruleId": "rust/spector/sink-facts",
+          "message": {
+            "text": "callee=<core::result::Result>::unwrap_or_else;kinds=CleartextLogging,LogInjection"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main.rs",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 58,
+                  "startColumn": 53,
+                  "endColumn": 75
+                }
+              }
+            }
+          ],
+          "codeFlows": []
+        }
+      ]
+    }
+  ]
+}
