@@ -1,0 +1,7 @@
+name: satori/java-spector-models
+version: 0.1.0
+library: true
+extensionTargets:
+  codeql/java-all: "*"
+dataExtensions:
+  - "*.model.yml"

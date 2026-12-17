@@ -71,6 +71,14 @@ const GO_MODELS_PACK: &[(&str, &str)] = &[
 
 const GO_MODELS_PACK_NAME: &str = "satori/go-spector-models";
 
+/// Java model rows the library lacks: Spring Boot 3's jakarta.servlet header sinks.
+const JAVA_MODELS_PACK: &[(&str, &str)] = &[
+    ("qlpack.yml", include_str!("../ql/java-models/qlpack.yml")),
+    ("servlet-jakarta.model.yml", include_str!("../ql/java-models/servlet-jakarta.model.yml")),
+];
+
+const JAVA_MODELS_PACK_NAME: &str = "satori/java-spector-models";
+
 /// Where the database is built and queried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanRuntime {
@@ -111,6 +119,8 @@ pub struct ScanOptions {
 /// What `database analyze` runs, as host paths.
 struct Queries {
     suite: String,
+    /// Queries run beside the suite (`Language::extra_queries`).
+    extra: Vec<String>,
     /// The adapter's fact queries, for the languages that have them.
     facts: Option<PathBuf>,
     /// Directories the CLI resolves pack names in.
@@ -137,7 +147,8 @@ impl Queries {
             // adapter's facts where it has them (Go); the Rust facts and models do not apply.
             let suite = options.suite.clone().unwrap_or_else(|| options.language.suite().to_string());
             let facts = (options.language == crate::language::Language::Go).then(|| own_packs.join("go-facts"));
-            return Ok(Queries { suite, facts, search });
+            let extra = if options.suite.is_none() { options.language.extra_queries().iter().map(|query| query.to_string()).collect() } else { Vec::new() };
+            return Ok(Queries { suite, extra, facts, search });
         }
         if let Some(packs) = &options.packs {
             let facts = built_pack(packs, "satori/rust-spector-facts")?;
@@ -159,7 +170,7 @@ impl Queries {
                     suite.to_string_lossy().into_owned()
                 }
             };
-            return Ok(Queries { suite, facts: Some(facts), search });
+            return Ok(Queries { suite, extra: Vec::new(), facts: Some(facts), search });
         }
         let suite = match (&options.suite, &options.ql_root) {
             (Some(suite), _) => suite.clone(),
@@ -172,7 +183,7 @@ impl Queries {
             }
             search.push(root.clone());
         }
-        Ok(Queries { suite, facts: Some(own_packs.join("facts")), search })
+        Ok(Queries { suite, extra: Vec::new(), facts: Some(own_packs.join("facts")), search })
     }
 }
 
@@ -266,6 +277,7 @@ impl CodeQl {
     fn analyze_arguments(options: &ScanOptions, queries: &Queries, path: &dyn Fn(&Path) -> String) -> Vec<String> {
         let suite = Path::new(&queries.suite);
         let mut arguments = vec![if suite.is_absolute() { path(suite) } else { queries.suite.clone() }];
+        arguments.extend(queries.extra.iter().cloned());
         if let Some(facts) = &queries.facts {
             arguments.push(path(facts));
         }
@@ -281,6 +293,7 @@ impl CodeQl {
             match options.language {
                 crate::language::Language::Rust => arguments.extend(["--model-packs".to_string(), MODELS_PACK_NAME.to_string()]),
                 crate::language::Language::Go => arguments.extend(["--model-packs".to_string(), GO_MODELS_PACK_NAME.to_string()]),
+                crate::language::Language::Java => arguments.extend(["--model-packs".to_string(), JAVA_MODELS_PACK_NAME.to_string()]),
                 _ => {}
             }
         }
@@ -379,7 +392,7 @@ fn which(program: &Path) -> std::io::Result<PathBuf> {
 /// compilation cache.
 fn write_packs() -> Result<PathBuf> {
     let mut digest_input = String::new();
-    for (name, text) in FACTS_PACK.iter().chain(MODELS_PACK).chain(GO_FACTS_PACK).chain(GO_MODELS_PACK) {
+    for (name, text) in FACTS_PACK.iter().chain(MODELS_PACK).chain(GO_FACTS_PACK).chain(GO_MODELS_PACK).chain(JAVA_MODELS_PACK) {
         digest_input.push_str(name);
         digest_input.push('\0');
         digest_input.push_str(text);
@@ -387,7 +400,7 @@ fn write_packs() -> Result<PathBuf> {
     }
     let digest = util::sha256_hex(digest_input.as_bytes());
     let root = util::cache_dir().join("packs").join(&digest[..16]);
-    for (directory, files) in [("facts", FACTS_PACK), ("models", MODELS_PACK), ("go-facts", GO_FACTS_PACK), ("go-models", GO_MODELS_PACK)] {
+    for (directory, files) in [("facts", FACTS_PACK), ("models", MODELS_PACK), ("go-facts", GO_FACTS_PACK), ("go-models", GO_MODELS_PACK), ("java-models", JAVA_MODELS_PACK)] {
         let target = root.join(directory);
         std::fs::create_dir_all(&target).with_context(|| format!("creating {}", target.display()))?;
         for (name, text) in files {

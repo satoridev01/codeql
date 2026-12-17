@@ -50,6 +50,20 @@ impl Language {
         }
     }
 
+    /// Queries outside the security-extended suite whose results have an oracle: classes the
+    /// language's suite only has in its experimental folder (C#'s request forgery, Ruby's
+    /// template and XPath injection).
+    pub fn extra_queries(self) -> &'static [&'static str] {
+        match self {
+            Language::CSharp => &["codeql/csharp-queries:experimental/CWE-918/RequestForgery.ql"],
+            Language::Ruby => &[
+                "codeql/ruby-queries:experimental/template-injection/TemplateInjection.ql",
+                "codeql/ruby-queries:experimental/xpath-injection/XpathInjection.ql",
+            ],
+            _ => &[],
+        }
+    }
+
     /// The manifests that mark one of the language's projects (a name starting with a dot is a
     /// file extension).
     pub fn manifests(self) -> &'static [&'static str] {

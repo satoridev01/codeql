@@ -1,0 +1,10 @@
+extensions:
+  # Spring Boot 3 runs on jakarta.servlet: its response's header methods are the same sinks the
+  # library models for javax.servlet, which CodeQL 2.27.7 leaves unmodeled for jakarta.
+  - addsTo:
+      pack: codeql/java-all
+      extensible: sinkModel
+    data:
+      - ["jakarta.servlet.http", "HttpServletResponse", true, "addCookie", "", "", "Argument[0]", "response-splitting", "manual"]
+      - ["jakarta.servlet.http", "HttpServletResponse", true, "addHeader", "", "", "Argument[0..1]", "response-splitting", "manual"]
+      - ["jakarta.servlet.http", "HttpServletResponse", true, "setHeader", "", "", "Argument[0..1]", "response-splitting", "manual"]
