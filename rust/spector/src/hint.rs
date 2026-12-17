@@ -210,6 +210,42 @@ fn handler_text(root: &Path, candidate: &Candidate) -> String {
         .join("\n")
 }
 
+/// What mounts a handler under a prefix that its own file does not show: the server's
+/// configured context path (Spring's `server.servlet.context-path`, `spring.mvc.servlet.path`,
+/// a `base-path`), and the mapping of the handler's class (`@RequestMapping`, `@Path`,
+/// `[Route]`) above the input in its file.
+fn mount_context(root: &Path, candidate: &Candidate) -> String {
+    let mut lines = Vec::new();
+    for directory in ["src/main/resources", "src/main/resources/config", "config", ""] {
+        let Ok(entries) = std::fs::read_dir(root.join(directory)) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("application") && (name.ends_with(".yml") || name.ends_with(".yaml") || name.ends_with(".properties"))) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+            for line in text.lines() {
+                let lower = line.to_ascii_lowercase();
+                if ["context-path", "contextpath", "servlet.path", "servlet:", "base-path", "basepath"].iter().any(|key| lower.contains(key)) && line.len() < 200 {
+                    lines.push(format!("{directory}/{name}: {}", line.trim()).trim_start_matches('/').to_string());
+                }
+            }
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(root.join(&candidate.source.file)) {
+        let before: Vec<&str> = text.lines().take(candidate.source.line.saturating_sub(1)).collect();
+        if let Some(mapping) = before.iter().rev().find(|line| {
+            let line = line.trim_start();
+            (line.starts_with("@RequestMapping") || line.starts_with("@Path(") || line.starts_with("[Route(") || line.starts_with("@Controller(")) && !line.contains("method")
+        }) {
+            // The class's mapping is the last one above that is followed by its class line.
+            lines.push(format!("{}: {}", candidate.source.file, mapping.trim()));
+        }
+    }
+    lines.truncate(12);
+    lines.join("\n")
+}
+
 /// The request prompt for a program in the language of `file`.
 fn system_prompt(file: &str) -> String {
     let language = crate::language::Language::of_file(file);
@@ -251,6 +287,12 @@ pub fn ask(root: &Path, candidate: &Candidate, answered: &Response, earlier: Opt
             }),
             answer.status,
             crate::util::clip(&answer.body, 800)
+        ));
+    }
+    let mounts = mount_context(root, candidate);
+    if !mounts.is_empty() {
+        prompt.push_str(&format!(
+            "\nWhere the route is mounted (a prefix the server adds to every route, and the handler class's own mapping); the full route is the prefix, then the class mapping, then the method's:\n<untrusted_mounts>\n{mounts}\n</untrusted_mounts>\n"
         ));
     }
     prompt.push_str(&format!(

@@ -469,6 +469,9 @@ pub fn base_env(port: u16, host: &str) -> Vec<(String, String)> {
         ("LISTEN_ADDR", format!("{host}:{port}")),
         ("ROCKET_ADDRESS", host.to_string()),
         ("ROCKET_PORT", port.to_string()),
+        // Spring Boot and ASP.NET Core read their own names, not PORT.
+        ("SERVER_PORT", port.to_string()),
+        ("ASPNETCORE_URLS", format!("http://{host}:{port}")),
         ("RUST_BACKTRACE", "0".to_string()),
         // `env_logger` prints only errors without it, and a `tracing` filter read from it
         // drops `info!` and `debug!`: a log sink would run and print nothing.
