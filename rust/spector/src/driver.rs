@@ -89,12 +89,36 @@ pub fn curl_args(spec: &RequestSpec, base: &str) -> Vec<String> {
         args.push("-H".to_string());
         args.push(format!("Origin: {origin}"));
     }
+    for (key, value) in fixed_headers(spec) {
+        args.push("-H".to_string());
+        args.push(format!("{key}: {value}"));
+    }
     if spec.body.is_some() {
         args.push("--data-binary".to_string());
         args.push("@-".to_string());
     }
     args.push(format!("{base}{}", spec.path));
     args
+}
+
+/// Headers the program requires with a fixed value on every request (`signin::fixed_headers`),
+/// learned once per run from its source.
+static FIXED_HEADERS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+
+pub fn learn_fixed_headers(headers: Vec<(String, String)>) {
+    FIXED_HEADERS.get_or_init(|| headers);
+}
+
+/// The learned fixed headers `spec` does not set itself.
+fn fixed_headers(spec: &RequestSpec) -> Vec<(String, String)> {
+    FIXED_HEADERS
+        .get()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|(name, _)| !spec.headers.iter().any(|(key, _)| key.eq_ignore_ascii_case(name)))
+        .cloned()
+        .collect()
 }
 
 /// The `Origin` a browser sends with a state-changing request made from the site itself, for one
@@ -114,6 +138,9 @@ pub fn poc_command(spec: &RequestSpec) -> String {
     }
     if let Some(origin) = same_origin(spec, "http://TARGET_HOST") {
         command.push_str(&format!(" -H {}", util::shell_quote(&format!("Origin: {origin}"))));
+    }
+    for (key, value) in fixed_headers(spec) {
+        command.push_str(&format!(" -H {}", util::shell_quote(&format!("{key}: {value}"))));
     }
     if let Some(body) = &spec.body {
         command.push_str(&format!(" --data-binary {}", util::shell_quote(body)));

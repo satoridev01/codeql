@@ -103,9 +103,51 @@ pub fn headers_for_token(token: &str) -> Vec<(String, String)> {
 /// The program's own token headers, for every session of this run.
 static TOKEN_HEADERS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
-/// Learns, once per run, the headers of its own the program reads a token from.
+/// Learns, once per run, the headers of its own the program reads a token from, and the fixed
+/// headers it requires of every request (`crate::driver::learn_fixed_headers`).
 pub fn learn_token_headers(root: &std::path::Path) {
-    TOKEN_HEADERS.get_or_init(|| token_header_names(&crate::util::rust_sources(root, 3000)));
+    let sources = crate::util::rust_sources(root, 3000);
+    TOKEN_HEADERS.get_or_init(|| token_header_names(&sources));
+    crate::driver::learn_fixed_headers(fixed_headers(&sources));
+}
+
+/// Headers of its own a program requires with a fixed value, as a defence against cross-site
+/// requests its own client passes (`headers.get("x-orqella") … != Some("1")` answers 403):
+/// `x-…` names compared to a short literal where the source reads them. Not a credential's.
+pub fn fixed_headers(sources: &[(String, String)]) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = Vec::new();
+    for (_, text) in sources {
+        for (index, _) in text.match_indices(".get(\"") {
+            let rest = &text[index + 6..];
+            let Some(name) = rest.split('"').next() else { continue };
+            let lower = name.to_ascii_lowercase();
+            let shaped = lower.starts_with("x-")
+                && lower.len() <= 40
+                && lower.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+            let credential = ["token", "key", "secret", "auth", "password", "session"].iter().any(|word| lower.contains(word));
+            let forwarding = ["forwarded", "real-ip", "request-id", "correlation", "trace"].iter().any(|word| lower.contains(word));
+            if !shaped || credential || forwarding || found.iter().any(|(known, _)| *known == lower) {
+                continue;
+            }
+            // The comparison on the same expression: up to its block or statement.
+            let after = &rest[name.len() + 1..];
+            let end = after.find(['{', ';']).unwrap_or(after.len()).min(240);
+            let expression = &after[..end];
+            let value = ["Some(\"", "== \"", "!= \""].iter().find_map(|marker| {
+                let position = expression.find(marker)?;
+                let literal = expression[position + marker.len()..].split('"').next()?;
+                let plain = !literal.is_empty()
+                    && literal.len() <= 40
+                    && literal.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+                plain.then(|| literal.to_string())
+            });
+            if let Some(value) = value {
+                found.push((lower, value));
+            }
+        }
+    }
+    found.truncate(3);
+    found
 }
 
 /// Header names of the program's own that carry a credential: `x-…` literals whose name says
@@ -739,6 +781,15 @@ fn default_attempts(plan: &Plan, csrf: &Csrf) -> Vec<RequestSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fixed_headers_a_program_requires_are_found() {
+        let sources = vec![(
+            "src/http.rs".to_string(),
+            "if method == Method::POST && request\n    .headers()\n    .get(\"x-orqella\")\n    .and_then(|v| v.to_str().ok())\n    != Some(\"1\")\n{ return forbidden(); }\nlet admin = headers.get(\"x-orqella-admin-token\").and_then(|v| v.to_str().ok()) == Some(\"x\");\nlet ip = headers.get(\"x-forwarded-for\") == Some(\"1.2.3.4\");\nlet mode = headers.get(\"x-app-mode\");".to_string(),
+        )];
+        assert_eq!(fixed_headers(&sources), vec![("x-orqella".to_string(), "1".to_string())]);
+    }
 
     #[test]
     fn the_programs_own_token_headers_are_found() {
