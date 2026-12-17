@@ -29,7 +29,11 @@ from .discover import RepoCandidate
 
 #: Classes the adapter has an oracle for; a candidate of another class is reported, not driven.
 DRIVEN_CLASSES = frozenset({"path-traversal", "command-injection", "sql-injection", "ssrf", "log-injection", "xss",
-                            "uncontrolled-allocation"})
+                            "uncontrolled-allocation", "deserialization", "hardcoded-cryptographic-value"})
+#: Entry kinds the adapter drives: an HTTP route, an MCP tool at its endpoint, and the program
+#: itself for a hard-coded key or default password (no route of their own).
+ROUTED_ENTRIES = frozenset({"http", "mcp"})
+UNROUTED_ENTRIES = frozenset({"credential", "default-password"})
 SEVERITIES = ("low", "medium", "high", "critical")
 PROGRESS_MARKER = "@@SPECTOR_PROGRESS@@"
 #: How long a review waits for a model that reports a usage limit, and how often it asks again.
@@ -162,7 +166,9 @@ def is_drivable(candidate: Mapping[str, Any], minimum: str) -> Optional[str]:
         # dependency, a source that is not a handler parameter).
         return "undrivable:%s:%s" % (family, reason_tag(candidate["undrivable"]))
     entry = candidate.get("entry")
-    if not isinstance(entry, Mapping) or entry.get("kind") != "http" or not entry.get("route"):
+    if isinstance(entry, Mapping) and entry.get("kind") in UNROUTED_ENTRIES:
+        return None
+    if not isinstance(entry, Mapping) or entry.get("kind") not in ROUTED_ENTRIES or not entry.get("route"):
         source = candidate.get("source") if isinstance(candidate.get("source"), Mapping) else {}
         return "no-entry-point:%s:%s" % (family, source.get("kind") or "unknown")
     return None
