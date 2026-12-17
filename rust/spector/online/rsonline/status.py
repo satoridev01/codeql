@@ -112,6 +112,8 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
     logs: List[Dict[str, Any]] = []
     #: What changed the outcome of the verified findings: operator -> findings.
     enablers: Counter = Counter()
+    #: operator -> [findings it was tried for, of those it enabled a verification]
+    ledger: Dict[str, List[int]] = defaultdict(lambda: [0, 0])
     #: What the engine learned: [outcome, class, recipe, repository, why].
     learning: List[List[str]] = []
     windows = {"count": 0, "total": 0, "kept": 0}
@@ -205,7 +207,8 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
             key = (repository, str(event.get("fingerprint")))
             entry = findings.setdefault(key, {"repository": repository})
             entry.update({name: event[name] for name in ("class", "severity", "outcome", "entry", "fix", "decision",
-                                                         "reason", "oracle", "recipes", "auth", "enabled_by", "spelling")
+                                                         "reason", "oracle", "recipes", "auth", "enabled_by", "tried_by",
+                                                         "spelling")
                           if event.get(name) is not None})
         elif kind == "repo_finished":
             outcomes[str(event.get("outcome"))] += 1
@@ -231,6 +234,10 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
             reasons[(family, re.sub(r"rss1-[0-9a-f]+", "another finding", str(entry.get("reason"))))] += 1
         elif entry.get("outcome") == "not-reproduced":
             reasons[(family, "not reproduced (behind authentication)" if entry.get("auth") else "not reproduced")] += 1
+        for operator in set(entry.get("tried_by") or []):
+            ledger[str(operator)][0] += 1
+            if entry.get("outcome") == "verified" and operator in (entry.get("enabled_by") or []):
+                ledger[str(operator)][1] += 1
         if entry.get("outcome") == "verified":
             verified.append(entry)
             for operator in entry.get("enabled_by") or ["built-in request"]:
@@ -270,6 +277,8 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
         "recipes": {name: {"shown": counts[0], "proven": counts[1]} for name, counts in sorted(recipes.items())},
         "learning": learning,
         "enablers": dict(enablers.most_common()),
+        "ledger": {name: {"tried": counts[0], "enabled": counts[1]}
+                   for name, counts in sorted(ledger.items(), key=lambda item: -item[1][0])},
         "reasons": [[family, reason, count] for (family, reason), count in reasons.most_common(25)],
         "builds": dict(builds.most_common()),
         "build_errors": [[error, count] for error, count in build_errors.most_common(15)],
@@ -365,6 +374,10 @@ def render(summary: Dict[str, Any]) -> str:
     if summary.get("enablers"):
         lines.append("")
         lines.append("WHAT ENABLED THE VERIFIED FINDINGS (operator: findings): %s" % summary["enablers"])
+    if summary.get("ledger"):
+        lines.append("")
+        lines.append("OPERATOR LEDGER (operator, findings it was tried for, verifications it enabled)")
+        lines += _table([[name, table["tried"], table["enabled"]] for name, table in summary["ledger"].items()])
     if summary.get("learning"):
         lines.append("")
         lines.append("WHAT THE ENGINE LEARNED (recipe proposals of proven, reviewed fixes: outcome, class, recipe, from, why)")

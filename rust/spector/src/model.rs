@@ -340,6 +340,10 @@ pub struct Exploitation {
     /// Structure only: what the engine learns its exploit recipes from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enabled_by: Vec<String>,
+    /// Every remedy and model suggestion that was tried for it, whatever came of it (with
+    /// `enabled_by`, the ledger of which operators pay off).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tried_by: Vec<String>,
     /// The spelling of the attack that verified it (`dot-dot`, `absolute`, `semicolon` ...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spelling: Option<String>,
@@ -360,6 +364,7 @@ impl Exploitation {
             poc: None,
             privileges: None,
             enabled_by: Vec::new(),
+            tried_by: Vec::new(),
             spelling: None,
         }
     }

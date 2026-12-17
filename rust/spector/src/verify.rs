@@ -667,6 +667,8 @@ fn run_group(
         }
         // What changed the outcome, for the exploit recipes the engine learns.
         let mut enabled_by: Vec<String> = Vec::new();
+        // Every remedy and model suggestion tried, whatever came of it: the operator ledger.
+        let mut tried_by: Vec<String> = Vec::new();
         // What verified findings of the same structure in other repositories teaches.
         let lessons = crate::learned::lessons(learned_book.as_deref(), candidate);
         if !lessons.is_empty() {
@@ -685,6 +687,7 @@ fn run_group(
                     Ok(()) => {
                         progress.debug(format!("signed in through {}", plan.describe()));
                         enabled_by.push("sign-in".to_string());
+                        tried_by.push("sign-in".to_string());
                     }
                     Err(error) => progress.debug(error),
                 }
@@ -729,6 +732,7 @@ fn run_group(
             }
             if signed {
                 let (retried, retried_hit) = exploit::verify(&mut session);
+                tried_by.push(via.to_string());
                 if retried.is_verified() {
                     enabled_by.push(via.to_string());
                 }
@@ -743,6 +747,7 @@ fn run_group(
                     session.auth = crate::signin::headers_for_token(&token);
                     session.written_token = true;
                     let (retried, retried_hit) = exploit::verify(&mut session);
+                    tried_by.push("written-token".to_string());
                     if retried.is_verified() {
                         enabled_by.push("written-token".to_string());
                     }
@@ -769,6 +774,7 @@ fn run_group(
                 progress.debug("answered 401/403: a token signed with a secret the verifier knows was accepted; trying again with it");
                 session.privileges = Some(crate::signin::Privilege::Low);
                 let (retried, retried_hit) = exploit::verify(&mut session);
+                tried_by.push("forged-token".to_string());
                 if retried.is_verified() {
                     enabled_by.push("forged-token".to_string());
                 }
@@ -798,6 +804,7 @@ fn run_group(
                     reencoded = Some(shaped);
                     session.candidate = reencoded.as_ref().unwrap_or(candidate);
                     let (retried, retried_hit) = exploit::verify(&mut session);
+                    tried_by.push("re-encode".to_string());
                     if retried.is_verified() {
                         exploitation = retried;
                         hit = retried_hit;
@@ -843,6 +850,7 @@ fn run_group(
                 let previous = session.candidate;
                 session.candidate = repaired.as_ref().unwrap_or(candidate);
                 let (retried, retried_hit) = exploit::verify(&mut session);
+                tried_by.push("repair-fields".to_string());
                 if retried.is_verified() {
                     exploitation = retried;
                     hit = retried_hit;
@@ -877,6 +885,7 @@ fn run_group(
             }
             if restarted.is_ok() {
                 let (retried, retried_hit) = exploit::verify(&mut session);
+                tried_by.push("configuration-switch".to_string());
                 if retried.is_verified() {
                     exploitation = retried;
                     hit = retried_hit;
@@ -924,6 +933,7 @@ fn run_group(
                     let _ = slot.set(shaped);
                     session.candidate = slot.get().unwrap_or(candidate);
                     let (retried, retried_hit) = exploit::verify(&mut session);
+                    tried_by.push("model-hint".to_string());
                     if retried.is_verified() {
                         exploitation = retried;
                         hit = retried_hit;
@@ -957,6 +967,7 @@ fn run_group(
         if exploitation.is_verified() {
             exploitation.enabled_by = enabled_by;
         }
+        exploitation.tried_by = tried_by;
         progress.event("candidate_finished", Some(&candidate.fingerprint), Some(&exploitation.outcome), Some(candidate_started.elapsed()));
         stopped_after_first = options.until_first && exploitation.is_verified();
         if exploitation.is_verified() {

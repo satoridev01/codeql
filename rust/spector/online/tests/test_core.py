@@ -337,6 +337,10 @@ class StatusTests(unittest.TestCase):
             store.emit("stage_finished", repository="c/d", stage="verify", ok=True, seconds=400.0, verified=1, build="ok")
             store.emit("finding", repository="c/d", fingerprint="rss1-1", **{"class": "path-traversal"}, severity="high",
                        outcome="verified", entry="GET /f", fix="proven", decision="publish_fixed")
+            store.emit("finding", repository="c/d", fingerprint="rss1-2", **{"class": "ssrf"}, severity="high",
+                       outcome="not-reproduced", entry="GET /g", tried_by=["model-hint", "sign-in"])
+            store.emit("finding", repository="c/d", fingerprint="rss1-3", **{"class": "ssrf"}, severity="high",
+                       outcome="verified", entry="GET /h", fix="proven", tried_by=["sign-in"], enabled_by=["sign-in"])
             store.emit("stage_finished", repository="c/d", stage="sync", ok=True, seconds=20.0, success=True, issues=1)
             store.emit("repo_finished", repository="c/d", outcome="synced", seconds=700.0, verified=1, synced=1)
             store.emit("run_finished", status="finished", summary={})
@@ -345,17 +349,19 @@ class StatusTests(unittest.TestCase):
             self.assertEqual(summary["funnel"]["seen"], 2)
             self.assertEqual(summary["funnel"]["scanned"], 1)
             self.assertEqual(summary["static"]["undrivable"], {"no-oracle:xss": 2})
-            self.assertEqual(len(summary["verified"]), 1, "a finding reviewed later is one finding")
+            self.assertEqual(len(summary["verified"]), 2, "a finding reviewed later is one finding")
+            self.assertEqual(summary["ledger"], {"sign-in": {"tried": 2, "enabled": 1}, "model-hint": {"tried": 1, "enabled": 0}})
             self.assertEqual(summary["decisions"], {"publish_fixed": 1})
             self.assertEqual(summary["sync"]["issues"], 1)
             self.assertEqual(summary["score"]["6"]["verified"], 1)
             self.assertEqual(summary["builds_by_database"], {"sqlx": {"ok": 1}})
             text = status.render(summary)
             self.assertIn("publish_fixed", text)
+            self.assertIn("OPERATOR LEDGER", text)
             self.assertIn("no-web-framework", text)
             self.assertNotIn("old/one", json.dumps(summary))
             self.assertEqual(status.collect(directory, "all")["funnel"]["seen"], 3)
-            self.assertEqual(status.headline(summary)["verified"], 1)
+            self.assertEqual(status.headline(summary)["verified"], 2)
 
     def test_rows_of_different_lengths_are_one_table(self):
         self.assertEqual(status._table([["a", "x=1"], ["bbb", "x=1", "y=2"]]), ["  a    x=1", "  bbb  x=1  y=2"])

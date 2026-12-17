@@ -665,6 +665,7 @@ class Pipeline:
                       recipes=list((fix or {}).get("recipes") or []) or None if outcome == "verified" else None,
                       oracle=exploitation.get("oracle"), tried=exploitation.get("tried"),
                       enabled_by=list(exploitation.get("enabled_by") or []) or None if outcome == "verified" else None,
+                      tried_by=list(exploitation.get("tried_by") or []) or None,
                       spelling=exploitation.get("spelling") if outcome == "verified" else None,
                       auth=item.get("auth") if str(item.get("auth") or "").startswith("extractor:") else None)
         job.verified = [item for item in driven
