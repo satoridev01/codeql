@@ -43,7 +43,7 @@ ENV CARGO_HOME=/cargo-home
 RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
       iputils-ping dnsutils netcat-openbsd traceroute whois iproute2 procps file zip unzip xz-utils jq \
-      wget openssl sqlite3 \
+      wget openssl sqlite3 socat \
       libdbus-1-dev libasound2-dev libudev-dev libheif-dev \
       protobuf-compiler libprotobuf-dev cmake clang libclang-dev libglib2.0-dev libpq-dev libsqlite3-dev libzstd-dev \
  && rm -rf /var/lib/apt/lists/*
@@ -432,8 +432,15 @@ impl DockerSandbox {
             [
                 "--network", &self.name("net"), "--network-alias", MARKER_ALIAS, "--read-only", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "--pids-limit", "64", "--memory", "128m", "--cpus", "0.5",
-                "--user", USER, "--sysctl", "net.ipv4.ip_unprivileged_port_start=0", &self.image, "spector-marker",
-                "0.0.0.0:80",
+                "--tmpfs", "/tmp:rw,nosuid,size=8m,mode=1777",
+                "--user", USER, "--sysctl", "net.ipv4.ip_unprivileged_port_start=0", &self.image, "sh", "-c",
+                // HTTP on 80; HTTPS on 443 with a certificate made now and signed by nobody, which a
+                // client that verifies certificates refuses: a request that arrives through it
+                // came from a client that does not.
+                "openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=spector-marker -keyout /tmp/key.pem -out /tmp/cert.pem >/dev/null 2>&1; \
+                 cat /tmp/cert.pem /tmp/key.pem > /tmp/marker.pem; \
+                 spector-marker 0.0.0.0:80 & \
+                 exec socat OPENSSL-LISTEN:443,fork,reuseaddr,cert=/tmp/marker.pem,verify=0 TCP:127.0.0.1:80",
             ]
             .iter()
             .map(|arg| (*arg).to_string()),
