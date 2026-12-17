@@ -128,6 +128,14 @@ pub fn repair(candidate: &Candidate, sent: Option<&str>, answer: &str) -> Option
             Problem::Type { expected, column } => {
                 let Some(field) = column.and_then(|column| sent.and_then(|body| field_at(body, column))) else { continue };
                 if field == input {
+                    // The attacked input itself is a list: the value goes in one. Any other
+                    // change to the attacked input is not the verifier's to make.
+                    let list = expected.contains("sequence") || expected.contains("array");
+                    if list && location == InputLocation::Json && plan.encoding.as_deref() != Some(crate::exploit::JSON_ARRAY) {
+                        plan.encoding = Some(crate::exploit::JSON_ARRAY.to_string());
+                        changed = true;
+                        continue;
+                    }
                     return None;
                 }
                 let (Some(ty), Some(target)) = (type_for(&expected), plan.siblings.iter_mut().find(|sibling| sibling.name == field)) else {
@@ -159,6 +167,16 @@ mod tests {
         );
         let typed = "invalid type: string \"spector\", expected u32 at line 1 column 26";
         assert_eq!(problems(typed), vec![Problem::Type { expected: "u32".to_string(), column: Some(26) }]);
+    }
+
+    #[test]
+    fn an_input_that_is_a_list_gets_the_value_in_one() {
+        let mut candidate = crate::learned::tests_candidate();
+        candidate.input.as_mut().unwrap().names = vec!["hosts".to_string()];
+        let answer = "Failed to deserialize the JSON body into the target type: hosts: invalid type: string \"2\", expected a sequence at line 1 column 12";
+        let shaped = repair(&candidate, Some(r#"{"hosts":"2"}"#), answer).expect("a repair");
+        let spec = crate::exploit::place(&shaped, 0, "../etc/passwd", false).unwrap();
+        assert_eq!(spec.body.as_deref(), Some(r#"{"hosts":["../etc/passwd"]}"#));
     }
 
     #[test]

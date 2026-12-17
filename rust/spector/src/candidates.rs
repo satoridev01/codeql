@@ -772,7 +772,12 @@ pub fn benign_field_value(name: &str, ty: &str) -> serde_json::Value {
     let lower = name.to_ascii_lowercase();
     let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| !word.is_empty()).collect();
     let has = |candidates: &[&str]| words.iter().any(|word| candidates.contains(word)) || candidates.iter().any(|word| lower.ends_with(word));
-    let value = if has(&["cwd", "dir", "directory", "workdir", "folder", "workspace", "root"]) {
+    let value = if has(&["sha256", "sha", "hash", "digest", "checksum"]) {
+        // The digest of nothing, in the 64 lowercase hex characters a digest field checks.
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    } else if has(&["md5"]) {
+        "d41d8cd98f00b204e9800998ecf8427e"
+    } else if has(&["cwd", "dir", "directory", "workdir", "folder", "workspace", "root"]) {
         // An existing absolute directory in every sandbox.
         "/tmp"
     } else if has(&["email", "mail"]) {
@@ -805,6 +810,11 @@ pub fn benign_value(ty: &str) -> serde_json::Value {
             serde_json::Value::from(1)
         }
         "f32" | "f64" => serde_json::Value::from(1.0),
+        _ if ty.ends_with("Uuid") => serde_json::Value::String("00000000-0000-4000-8000-000000000000".to_string()),
+        _ if ty.contains("DateTime") || ty.ends_with("OffsetDateTime") || ty.ends_with("Timestamp") => {
+            serde_json::Value::String("2026-01-01T00:00:00Z".to_string())
+        }
+        _ if ty.ends_with("NaiveDate") || ty.ends_with("Date") => serde_json::Value::String("2026-01-01".to_string()),
         _ if ty.starts_with("Vec<") || ty.starts_with("HashSet<") || ty.starts_with('[') => serde_json::Value::Array(Vec::new()),
         _ if ty.contains("Map<") => serde_json::Value::Object(serde_json::Map::new()),
         _ => serde_json::Value::String("spector".to_string()),
@@ -1085,6 +1095,9 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         assert_eq!(benign_field_value("chat", "String"), serde_json::json!("spector"));
         assert_eq!(benign_field_value("format", "String"), serde_json::json!("spector"));
         assert_eq!(benign_field_value("cwd", "u32"), serde_json::json!(1));
+        assert_eq!(benign_field_value("sha256", "String"), serde_json::json!("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+        assert_eq!(benign_value("uuid::Uuid"), serde_json::json!("00000000-0000-4000-8000-000000000000"));
+        assert_eq!(benign_value("DateTime<Utc>"), serde_json::json!("2026-01-01T00:00:00Z"));
     }
 
     #[test]
