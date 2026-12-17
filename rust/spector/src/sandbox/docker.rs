@@ -81,6 +81,8 @@ pub struct DockerSandbox {
     target: Target,
     options: Options,
     port: Option<u16>,
+    /// The build's target directory in RAM, when there was room for it.
+    ram_target: Option<String>,
     /// The program answers HTTPS on its port (a self-signed certificate is accepted).
     tls: bool,
     networks_ready: bool,
@@ -231,6 +233,7 @@ impl DockerSandbox {
             target,
             options,
             port: None,
+            ram_target: None,
             tls: false,
             networks_ready: false,
             source_loaded: false,
@@ -324,6 +327,9 @@ impl DockerSandbox {
     }
 
     fn target_volume(&self) -> String {
+        if let Some(dir) = &self.ram_target {
+            return dir.clone();
+        }
         if self.options.cache {
             format!("rustspector-target-{}", &self.target.launch.dependency_digest[..16])
         } else {
@@ -390,7 +396,16 @@ impl DockerSandbox {
                 break;
             }
         }
-        for volume in [self.name("src"), self.name("bin"), self.target_volume(), CARGO_VOLUME.to_string()] {
+        // The build's target directory in RAM, when there is room: builds write more than
+        // anything else the verifier runs, on a disk the scans saturate.
+        if !self.options.cache && self.ram_target.is_none() {
+            self.ram_target = crate::sandbox::ram_dir(&format!("target-{}", self.id), 10);
+        }
+        let mut volumes = vec![self.name("src"), self.name("bin"), CARGO_VOLUME.to_string()];
+        if self.ram_target.is_none() {
+            volumes.push(self.target_volume());
+        }
+        for volume in volumes {
             let mut args = vec!["volume".to_string(), "create".to_string()];
             // The two caches outlive the run; they carry no run label.
             if volume.ends_with(&self.id) {
@@ -1132,6 +1147,9 @@ impl Sandbox for DockerSandbox {
         }
         for volume in volumes {
             let _ = docker(&["volume", "rm", "-f", &volume], None, QUICK);
+        }
+        if let Some(dir) = self.ram_target.take() {
+            crate::sandbox::remove_ram_dir(&dir, &self.image);
         }
         self.networks_ready = false;
         self.source_loaded = false;

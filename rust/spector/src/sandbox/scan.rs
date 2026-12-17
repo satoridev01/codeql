@@ -65,6 +65,8 @@ struct Scan {
     run_label: Option<String>,
     cpu_shares: Option<u32>,
     fetch_env: Vec<String>,
+    /// The CodeQL work directory (database, results) in RAM, when there is room for it.
+    ram_work: Option<String>,
 }
 
 impl Scan {
@@ -126,6 +128,9 @@ impl Scan {
         for volume in [self.name("-src"), self.name("-work")] {
             let _ = docker(&["volume", "rm", "-f", &volume], None, QUICK);
         }
+        if let Some(dir) = &self.ram_work {
+            crate::sandbox::remove_ram_dir(dir, &self.image);
+        }
     }
 }
 
@@ -149,17 +154,26 @@ fn bind(host: &Path, mount: &str) -> Result<String, String> {
 pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
     let image = ensure_base_image().map_err(|error| error.message().to_string())?;
     let defaults = crate::sandbox::Options::default();
+    // A database of a repository under the size limit stays well under 8 GB.
+    crate::sandbox::sweep_ram_dirs(Duration::from_secs(6 * 3600), &image);
+    let id = util::hex(&util::random_bytes(6));
+    let ram_work = crate::sandbox::ram_dir(&format!("scan-work-{id}"), 8);
     let scan = Scan {
-        id: util::hex(&util::random_bytes(6)),
+        id,
         image,
         fetch_env: defaults.fetch_env(),
         run_label: defaults.run_label,
         cpu_shares: defaults.cpu_shares,
+        ram_work,
     };
     let started = Instant::now();
     let remaining = |floor: u64| request.timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(floor));
 
-    for volume in [scan.name("-src"), scan.name("-work"), CARGO_VOLUME.to_string()] {
+    let volumes: Vec<String> = [scan.name("-src"), scan.name("-work"), CARGO_VOLUME.to_string()]
+        .into_iter()
+        .filter(|volume| !(scan.ram_work.is_some() && *volume == scan.name("-work")))
+        .collect();
+    for volume in volumes {
         let mut create = vec!["volume".to_string(), "create".to_string()];
         if volume == CARGO_VOLUME {
             create.extend(["--label".to_string(), format!("{LABEL}.cache=1")]);
@@ -173,7 +187,10 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
         }
     }
     let src = format!("{}:/src", scan.name("-src"));
-    let work = format!("{}:/work", scan.name("-work"));
+    let work = match &scan.ram_work {
+        Some(dir) => format!("{dir}:/work"),
+        None => format!("{}:/work", scan.name("-work")),
+    };
     let dist = bind(request.dist, DIST_MOUNT)?;
 
     // The source goes in as an archive on standard input; nothing of the host is mounted
@@ -353,6 +370,7 @@ mod tests {
             run_label: Some("pass_1".to_string()),
             cpu_shares: None,
             fetch_env: Vec::new(),
+            ram_work: None,
         };
         assert_eq!(scan.name("-src"), "rustspector-scan-src-abc123");
         assert!(scan.labels().contains(&"ci.satori.spector.verify-run=pass_1".to_string()));

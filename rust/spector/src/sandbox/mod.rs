@@ -448,6 +448,62 @@ pub fn base_env(port: u16, host: &str) -> Vec<(String, String)> {
     .collect()
 }
 
+/// RAM-backed scratch directories under `/dev/shm/rustspector` (or `SPECTOR_RAM_DIR`; `off`
+/// disables them). The online host is bound by its disk while most of its memory is idle: a
+/// CodeQL database and a build's target directory written to RAM leave the disk to the rest.
+const RAM_RESERVE_GB: u64 = 16;
+
+fn ram_base() -> Option<std::path::PathBuf> {
+    match std::env::var("SPECTOR_RAM_DIR") {
+        Ok(value) if value == "off" => None,
+        Ok(value) if !value.is_empty() => Some(std::path::PathBuf::from(value)),
+        _ => Some(std::path::PathBuf::from("/dev/shm/rustspector")),
+    }
+}
+
+/// Kilobytes available to unprivileged writers on the file system of `path`.
+fn available_kb(path: &std::path::Path) -> Option<u64> {
+    let output = std::process::Command::new("df").arg("-Pk").arg(path).output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines().nth(1)?.split_whitespace().nth(3)?.parse().ok()
+}
+
+/// A fresh directory in RAM named `name`, writable by the sandbox's user, when the RAM file
+/// system has `need_gb` free beyond a reserve; `None` (use the disk) otherwise.
+pub fn ram_dir(name: &str, need_gb: u64) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let base = ram_base()?;
+    std::fs::create_dir_all(&base).ok()?;
+    if available_kb(&base)? / (1024 * 1024) < need_gb + RAM_RESERVE_GB {
+        return None;
+    }
+    let dir = base.join(name);
+    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).ok()?;
+    Some(dir.display().to_string())
+}
+
+/// Removes a RAM directory: its files belong to the sandbox's user, so a container of that user
+/// empties it, then the empty directory goes.
+pub fn remove_ram_dir(dir: &str, image: &str) {
+    let _ = std::process::Command::new("docker")
+        .args(["run", "--rm", "--network", "none", "--user", "10001:10001", "-v", &format!("{dir}:/w"), image, "sh", "-c", "rm -rf /w/* /w/.[!.]* 2>/dev/null; true"])
+        .output();
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// Removes RAM directories older than `max_age`: a run that died left them behind.
+pub fn sweep_ram_dirs(max_age: std::time::Duration, image: &str) {
+    let Some(base) = ram_base() else { return };
+    let Ok(entries) = std::fs::read_dir(&base) else { return };
+    for entry in entries.flatten() {
+        let old = entry.metadata().ok().and_then(|meta| meta.modified().ok()).and_then(|time| time.elapsed().ok()).is_some_and(|age| age > max_age);
+        if old {
+            remove_ram_dir(&entry.path().display().to_string(), image);
+        }
+    }
+}
+
 /// A shell script that lists, as `path<TAB>content`, the small files under `directories` newer
 /// than `started` and named like a credential.
 pub fn credential_script(directories: &str, started: &str) -> String {
