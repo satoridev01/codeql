@@ -354,3 +354,33 @@ Order:
  D. JavaScript/TypeScript and Python through CodeQL's queries and this adapter's oracles,
     cross-validated with JSSpector/PySpector on the same repositories.
  E. C#, Ruby, then C/C++ (spector's Clang design) and Swift where a server is buildable.
+
+Goal (2026-12-17, later): hourly verification of exploitation in every CodeQL language
+---------------------------------------------------------------------------------------
+The online mode searches every language CodeQL supports. What we do not want written in
+the code per language (build systems, launchers, instrumentation, request recovery) is
+built dynamically by AI, abstractly, when no deterministic recipe exists or it fails, as
+JSSpector and PySpector do, or better; what an AI-built step achieved, proven, becomes a
+recipe that makes the next case deterministic and fast.
+
+The generic path for any language:
+ 1. Scan: CodeQL's extractor for the language (build mode none where CodeQL supports it:
+    Java, C#, JavaScript/TypeScript, Python, Ruby; autobuild for Go; the deterministic
+    profiles for Rust and Go), the bundle's security suite, rules mapped to the classes.
+ 2. Entry: the language's facts queries where written (Rust, Go); otherwise a model reads
+    the handler and suggests the request (the request-shape hint, generalized to
+    candidates with no recovered route). It suggests only; the oracles decide.
+ 3. Environment: the deterministic profile (Rust, Go), else a build agent: from the
+    repository's manifests, Dockerfile/compose, Makefile and README, and the failure log,
+    it returns a plan (a base image from an allow-list, fetch commands run with the
+    network, build commands run offline, the start command, settings, the port). The
+    sandbox runs it; the program listening is the only success. A plan that started a
+    program is recorded as a build recipe keyed by the stack (manifests, framework), and
+    replayed deterministically for the next repository of that stack; promoted after it
+    starts programs in two repositories.
+ 4. Sink binding: the deterministic instrumenter (Rust, Go), else a model inserts the
+    marker statement in the language's syntax at the sink; accepted only when the program
+    builds and the change adds nothing but the marker.
+ 5. Oracles, controls, the fix proof, review and Satori: unchanged for every language.
+ 6. The hourly loop reads every language's logs and outputs (polyglot), names the
+    blocker of each failed step, and turns repeated AI successes into recipes.
