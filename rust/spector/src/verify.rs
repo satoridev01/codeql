@@ -78,6 +78,9 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
             None => drivable.push(index),
         }
     }
+    // One input of one route reaching sinks of one class is one vulnerability: its candidates
+    // are tried in turn until one verifies, and that one stands for the others.
+    let mut same_vulnerability: BTreeMap<usize, usize> = BTreeMap::new();
     if !options.only.is_empty() {
         let (wanted, others): (Vec<usize>, Vec<usize>) =
             drivable.iter().partition(|index| options.only.contains(&file.candidates[**index].fingerprint));
@@ -92,38 +95,13 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
     } else {
         // One vulnerability, one finding: the same input of the same route reaching several
         // sinks of one class (the calls of one request chain, a helper and its caller) is
-        // verified, fixed and reported once, through the sink an oracle observes best.
+        // verified, fixed and reported once; the sink an oracle observes best is tried first,
+        // the others only if it does not verify (the first may not run for that request).
         drivable.sort_by(|a, b| {
             let (left, right) = (&file.candidates[*a], &file.candidates[*b]);
             right.severity.cmp(&left.severity).then(observable(right).cmp(&observable(left))).then(a.cmp(b))
         });
-        let mut kept: BTreeMap<(String, String, String, String), usize> = BTreeMap::new();
-        drivable.retain(|index| {
-            let candidate = &file.candidates[*index];
-            let key = (
-                candidate.class.clone(),
-                candidate.entry.label().unwrap_or_default(),
-                candidate.input.as_ref().and_then(|plan| plan.names.first().cloned()).unwrap_or_default(),
-                format!("{}:{}", candidate.source.file, candidate.source.line),
-            );
-            if key.1.is_empty() {
-                return true;
-            }
-            match kept.get(&key) {
-                Some(first) => {
-                    let reason = format!(
-                        "the same input of the same route reaches the same kind of sink as {}, which stands for both",
-                        file.candidates[*first].fingerprint
-                    );
-                    verdicts.insert(*index, Verdict { exploitation: Exploitation::skipped(reason), fix: None });
-                    false
-                }
-                None => {
-                    kept.insert(key, *index);
-                    true
-                }
-            }
-        });
+        same_vulnerability = groups_of(file, &drivable);
         // Higher severity first (the candidate file is already in that order), and every
         // entry point once before any of them twice: a handler often reaches several sinks
         // with the same input, and the budget is better spent across handlers.
@@ -192,7 +170,7 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
                         }
                         continue;
                     }
-                    let group = run_group(root, file, &launch, &members, runtime, options, progress, &mut notes);
+                    let group = run_group(root, file, &launch, &members, &same_vulnerability, runtime, options, progress, &mut notes);
                     stop = options.until_first && group.values().any(|verdict| verdict.exploitation.is_verified());
                     verdicts.extend(group);
                 }
@@ -216,6 +194,29 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
         findings.push(finding(root, candidate.clone(), verdict.exploitation, verdict.fix));
     }
     Ok(Report { tool: Tool::current(), git: file.git.clone(), complete: file.complete, notes, findings })
+}
+
+/// The group of each drivable candidate: the first candidate (in `drivable`'s order) of the same
+/// class, route, input and source, whose vulnerability they share. A candidate without a route
+/// is in no group.
+fn groups_of(file: &CandidateFile, drivable: &[usize]) -> BTreeMap<usize, usize> {
+    let mut first: BTreeMap<(String, String, String, String), usize> = BTreeMap::new();
+    let mut groups = BTreeMap::new();
+    for index in drivable {
+        let candidate = &file.candidates[*index];
+        let key = (
+            candidate.class.clone(),
+            candidate.entry.label().unwrap_or_default(),
+            candidate.input.as_ref().and_then(|plan| plan.names.first().cloned()).unwrap_or_default(),
+            format!("{}:{}", candidate.source.file, candidate.source.line),
+        );
+        if key.1.is_empty() {
+            continue;
+        }
+        let group = *first.entry(key).or_insert(*index);
+        groups.insert(*index, group);
+    }
+    groups
 }
 
 /// A finding without a verification verdict, for a scan that was not asked to verify.
@@ -273,6 +274,7 @@ fn run_group(
     file: &CandidateFile,
     launch: &Launch,
     members: &[usize],
+    groups: &BTreeMap<usize, usize>,
     runtime: Runtime,
     options: &VerifyOptions,
     progress: &Progress,
@@ -439,8 +441,18 @@ fn run_group(
         progress.debug(format!("sign-in for routes behind authentication: {}", plan.describe()));
     }
     let mut stopped_after_first = false;
+    // The group whose vulnerability a candidate already verified, and that candidate.
+    let mut verified_groups: BTreeMap<usize, usize> = BTreeMap::new();
     for index in &active {
         let candidate = &file.candidates[*index];
+        if let Some(first) = groups.get(index).and_then(|group| verified_groups.get(group)) {
+            let reason = format!(
+                "the same input of the same route reaches the same kind of sink as {}, which stands for both",
+                file.candidates[*first].fingerprint
+            );
+            verdicts.insert(*index, Verdict { exploitation: Exploitation::skipped(reason), fix: None });
+            continue;
+        }
         if stopped_after_first {
             verdicts.insert(*index, Verdict { exploitation: not_attempted_after_first(), fix: None });
             continue;
@@ -842,6 +854,11 @@ fn run_group(
         }
         progress.event("candidate_finished", Some(&candidate.fingerprint), Some(&exploitation.outcome), Some(candidate_started.elapsed()));
         stopped_after_first = options.until_first && exploitation.is_verified();
+        if exploitation.is_verified() {
+            if let Some(group) = groups.get(index) {
+                verified_groups.insert(*group, *index);
+            }
+        }
         verdicts.insert(*index, Verdict { exploitation, fix: fixed });
     }
     sandbox.teardown();
@@ -1399,34 +1416,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn one_input_of_one_route_reaching_several_sinks_is_one_finding() {
+    fn one_input_of_one_route_reaching_several_sinks_is_one_group() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let root = base.join("apps/axum-vulnapp");
         let log = crate::sarif::parse(&std::fs::read_to_string(base.join("sarif/axum-vulnapp.sarif")).unwrap()).unwrap();
         let mut candidates = crate::candidates::build(&root, &log, &crate::routes::Project::load(&root)).candidates;
-        let first = candidates.iter().find(|candidate| candidate.class == "ssrf" && candidate.undrivable.is_none()).unwrap().clone();
+        let first = candidates.iter().position(|candidate| candidate.class == "ssrf" && candidate.undrivable.is_none()).unwrap();
         // The next call of the same request chain, a few lines further.
-        let mut next = first.clone();
+        let mut next = candidates[first].clone();
         next.sink.line += 4;
-        next.fingerprint = format!("{}-next", first.fingerprint);
+        next.fingerprint = format!("{}-next", next.fingerprint);
         candidates.push(next);
+        let next = candidates.len() - 1;
         let file = CandidateFile { tool: Tool::current(), git: None, complete: true, notes: Vec::new(), candidates };
-        let options = VerifyOptions {
-            runtime: Runtime::Local,
-            strict: false,
-            max_candidates: 0,
-            only: Vec::new(),
-            until_first: false,
-            fix: None,
-            sandbox: crate::sandbox::Options::default(),
-        };
-        let report = verify(&root, &file, &options, &Progress::from_env()).unwrap();
-        let reason = |fingerprint: &str| {
-            report.findings.iter().find(|finding| finding.candidate.fingerprint == fingerprint).unwrap().exploitation.reason.clone().unwrap_or_default()
-        };
-        assert!(reason(&format!("{}-next", first.fingerprint)).contains(&format!("as {}, which stands for both", first.fingerprint)));
-        assert!(reason(&first.fingerprint).contains("budget"), "{}", reason(&first.fingerprint));
+        let drivable: Vec<usize> = (0..file.candidates.len()).filter(|index| file.candidates[*index].undrivable.is_none()).collect();
+        let groups = groups_of(&file, &drivable);
+        // Both are kept to be tried, the second only if the first does not verify.
+        assert_eq!(groups.get(&first), Some(&first));
+        assert_eq!(groups.get(&next), Some(&first));
+        let others: Vec<&usize> = groups.iter().filter(|(index, group)| **index != next && **group == first && **index != first).map(|(index, _)| index).collect();
+        assert!(others.is_empty(), "{others:?}");
     }
+
 
     #[test]
     fn a_member_that_reads_files_of_its_workspace_is_started_there() {
