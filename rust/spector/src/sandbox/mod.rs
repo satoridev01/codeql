@@ -233,6 +233,12 @@ pub trait Sandbox {
     /// Paths, relative to the working directory, of files whose name contains `needle`.
     fn find_in_app(&mut self, needle: &str) -> Vec<String>;
 
+    /// Runs a shell script in the application's container, as the program's user, with `input`
+    /// on its standard input: what it printed, or why it failed.
+    fn run_in_app(&mut self, _script: &str, _input: Option<&str>) -> Result<String, String> {
+        Err("this runtime runs nothing beside the program".to_string())
+    }
+
     /// Sink identifiers recorded since the last call; the record is cleared.
     fn take_sink_hits(&mut self) -> Vec<String>;
 

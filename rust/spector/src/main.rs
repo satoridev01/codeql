@@ -21,6 +21,7 @@ mod mcp;
 mod model;
 mod online;
 mod progress;
+mod promote;
 mod project;
 mod learned;
 mod repair;

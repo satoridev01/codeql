@@ -29,7 +29,7 @@ use crate::util::{self, Output};
 const DOCKERFILE: &str = r#"FROM rust:1-slim
 RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-      build-essential pkg-config cmake clang libclang-dev protobuf-compiler git curl ca-certificates perl \
+      build-essential pkg-config cmake clang libclang-dev protobuf-compiler git curl ca-certificates perl sqlite3 \
       libssl-dev libpq-dev libsqlite3-dev default-libmysqlclient-dev zlib1g-dev libzstd-dev liblzma-dev \
       libbz2-dev libsasl2-dev \
  && rm -rf /var/lib/apt/lists/*
@@ -897,6 +897,15 @@ impl Sandbox for DockerSandbox {
     fn list_out(&mut self) -> Vec<String> {
         let listed = self.exec(&["ls", "-1A", "/spector-out"], None, QUICK);
         listed.out().lines().map(str::to_string).filter(|name| !name.is_empty()).collect()
+    }
+
+    fn run_in_app(&mut self, script: &str, input: Option<&str>) -> Result<String, String> {
+        let run = self.exec(&["sh", "-c", script], input.map(str::as_bytes), QUICK);
+        if run.ok() {
+            Ok(run.out())
+        } else {
+            Err(util::clip(&run.combined(), 400))
+        }
     }
 
     fn find_in_app(&mut self, needle: &str) -> Vec<String> {

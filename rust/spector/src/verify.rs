@@ -785,6 +785,30 @@ fn run_group(
                 break;
             }
         }
+        if exploitation.outcome == "not-reproduced" && !session.auth.is_empty() && session.answered_with(&[403]) {
+            // Signed in and still refused: roles are rows an administrator writes. The account is
+            // given an administrator's role in the program's own database, as an operator would;
+            // what is verified then needs high privileges, and its CVSS says so.
+            match session.promote() {
+                Ok(changes) => {
+                    progress.debug(format!("answered 403 to a signed-in account: {}; trying again", changes.join("; ")));
+                    let (retried, retried_hit) = exploit::verify(&mut session);
+                    tried_by.push("db-promotion".to_string());
+                    if retried.is_verified() {
+                        enabled_by.push("db-promotion".to_string());
+                        exploitation = retried;
+                        exploitation.how = exploitation.how.take().map(|how| {
+                            format!("{how}; the account was given an administrator's role in the program's own database first, as an operator would ({})", changes.join("; "))
+                        });
+                        hit = retried_hit;
+                    } else {
+                        exploitation = retried;
+                        hit = retried_hit;
+                    }
+                }
+                Err(reason) => progress.debug(format!("answered 403 to a signed-in account; no promotion: {reason}")),
+            }
+        }
         if exploitation.outcome == "not-reproduced" && session.answered_with(&[415]) {
             let other = match candidate.input.as_ref().map(|plan| plan.location) {
                 Some(crate::model::InputLocation::Json) => Some("form"),
