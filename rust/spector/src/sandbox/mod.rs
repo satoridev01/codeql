@@ -148,6 +148,12 @@ pub trait Sandbox {
         false
     }
 
+    /// Takes another build agent's plan for the program: its stack, and its fetch, build and
+    /// start commands, fetched again before the next build. Only a planned program can.
+    fn replan(&mut self, _plan: &crate::build_agent::BuildPlan) -> Result<(), StageError> {
+        Err(StageError::Build("this program was not built from a plan".to_string()))
+    }
+
     /// Starts `variant` with a fresh copy of the source tree as its working state, and
     /// returns once it accepts HTTP. Any earlier instance is stopped first.
     fn start(&mut self, variant: &str) -> Result<(), StageError>;

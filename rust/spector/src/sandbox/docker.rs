@@ -1002,6 +1002,17 @@ impl Sandbox for DockerSandbox {
         )))
     }
 
+    fn replan(&mut self, plan: &crate::build_agent::BuildPlan) -> Result<(), StageError> {
+        if self.target.launch.plan.is_none() {
+            return Err(StageError::Build("this program was not built from a plan".to_string()));
+        }
+        let image = plan.image().ok_or_else(|| StageError::Build(format!("the stack `{}` is not allowed", plan.stack)))?;
+        self.image = ensure_stack_image(&plan.stack, image)?;
+        self.target.launch.plan = Some(plan.clone());
+        self.fetched = false;
+        Ok(())
+    }
+
     fn variants_share_source(&self) -> bool {
         // A planned program starts from its source tree (`/src` copied to `/app`); only its
         // start script is kept per variant.

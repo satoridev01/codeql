@@ -27,6 +27,8 @@ const MAX_COPY_BYTES: u64 = 200 * 1024 * 1024;
 const MAX_START_REMEDIES: usize = 6;
 /// The most starts a model suggests for one program.
 const MAX_START_HINTS: usize = 2;
+/// Plans a build agent writes again for a planned program that did not start.
+const MAX_REPLANS: usize = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Runtime {
@@ -551,7 +553,29 @@ fn run_group_steps(
     let build_started = Instant::now();
     progress.event("runtime_started", None, None, None);
     progress.debug(format!("building `{}` (binary `{}`) in the {} runtime", launch.package, launch.bin, sandbox.runtime()));
-    if let Err(error) = sandbox.build("original") {
+    // A planned program that does not build or start is planned once more, with what it
+    // printed; that plan is the one in use from then on, for every candidate of the group.
+    let mut replans = 0;
+    let mut current_plan = launch.plan.clone();
+    let mut built = sandbox.build("original");
+    if let (Err(StageError::Build(output)), Some(plan), Some(model)) = (&built, current_plan.clone(), options.fix.as_ref().filter(|fix| fix.llm)) {
+        replans += 1;
+        let mut files: Vec<String> = members.iter().map(|index| file.candidates[*index].sink.file.clone()).collect();
+        files.sort();
+        files.dedup();
+        if let Some(next) = crate::build_agent::plan(root, Some((&plan, output.as_str())), &files, model).filter(|next| next != &plan) {
+            eprintln!("[verify] the build agent planned again: {}", serde_json::to_string(&next).unwrap_or_default());
+            for (name, value) in &next.env {
+                sandbox.set_env(name, value);
+            }
+            built = sandbox.replan(&next).and_then(|_| sandbox.build("original"));
+            if built.is_ok() {
+                notes.push("the build agent planned the program again with what its first build printed".to_string());
+                current_plan = Some(next);
+            }
+        }
+    }
+    if let Err(error) = built {
         progress.event("runtime_finished", None, Some("failed"), Some(build_started.elapsed()));
         notes.push(format!("`{}` could not be built: {}", launch.package, util::clip(&util::tail(error.message(), 12), 1500)));
         // A failure of the sandbox says nothing about the project.
@@ -747,6 +771,33 @@ fn run_group_steps(
                 // setting named in prose): a model reads the program's entry point, settings
                 // code and README and suggests arguments and settings. It only suggests; the
                 // program serving, and every oracle after it, decide as for any start.
+                if let (Some(plan), Some(model), true) = (current_plan.clone(), options.fix.as_ref().filter(|fix| fix.llm), replans < MAX_REPLANS) {
+                    replans += 1;
+                    let mut files: Vec<String> = members.iter().map(|index| file.candidates[*index].sink.file.clone()).collect();
+                    files.sort();
+                    files.dedup();
+                    match crate::build_agent::plan(root, Some((&plan, message.as_str())), &files, model) {
+                        Some(next) if next != plan => {
+                            eprintln!("[verify] the build agent planned again: {}", serde_json::to_string(&next).unwrap_or_default());
+                            for (name, value) in &next.env {
+                                sandbox.set_env(name, value);
+                            }
+                            if let Err(error) = sandbox.replan(&next).and_then(|_| sandbox.build("original")) {
+                                progress.debug(format!("start remedy: the new plan did not build: {}", util::clip(error.message(), 400)));
+                                break;
+                            }
+                            notes.push("the build agent planned the program again with what its first start printed".to_string());
+                            current_plan = Some(next);
+                            started = sandbox.start("original");
+                            continue;
+                        }
+                        _ => progress.debug("start remedy: the build agent planned nothing new"),
+                    }
+                }
+                if current_plan.is_some() {
+                    // The start model reads a Rust program's entry point and settings code.
+                    break;
+                }
                 let Some(model) = options.fix.as_ref().filter(|fix| fix.llm && start_hints < MAX_START_HINTS) else { break };
                 start_hints += 1;
                 let Some(hint) = crate::hint::start(root, &launch.package_dir, &launch.bin, &program_args, message, start_hint.as_ref(), model)
