@@ -157,9 +157,18 @@ fn repository_brief(root: &Path) -> String {
 
 /// Asks the model for a plan to build and start the program, given what an earlier plan
 /// printed when it failed. `None` when the model gave nothing the sandbox would run.
-pub fn plan(root: &Path, earlier: Option<(&BuildPlan, &str)>, options: &FixOptions) -> Option<BuildPlan> {
+pub fn plan(root: &Path, earlier: Option<(&BuildPlan, &str)>, files: &[String], options: &FixOptions) -> Option<BuildPlan> {
     let stacks: Vec<String> = STACKS.iter().map(|(name, image)| format!("{name} ({image})")).collect();
     let mut prompt = format!("Stacks: {}\n\n", stacks.join(", "));
+    if !files.is_empty() {
+        // A repository may hold several servers (an API, a dev server, tools): the one to
+        // start is the one whose routes run this code.
+        let shown: Vec<&str> = files.iter().take(12).map(String::as_str).collect();
+        prompt.push_str(&format!(
+            "The verifier must send requests to the code in: {}. When the repository holds several programs, plan the server that loads these files and serves their routes.\n\n",
+            shown.join(", ")
+        ));
+    }
     if let Some((plan, printed)) = earlier {
         prompt.push_str(&format!(
             "An earlier plan failed:\n<untrusted_plan>\n{}\n</untrusted_plan>\nIt printed:\n<untrusted_output>\n{}\n</untrusted_output>\nWrite a different plan that addresses it.\n\n",

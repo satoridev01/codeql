@@ -172,12 +172,16 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
                 // Candidates are grouped by the program that runs their code, so each
                 // program is built once.
                 let mut groups: Vec<(Launch, Vec<usize>)> = Vec::new();
+                // The files a build agent's plan must serve, for a language without recipes.
+                let mut sink_files: Vec<String> = drivable.iter().map(|index| file.candidates[*index].sink.file.clone()).collect();
+                sink_files.sort();
+                sink_files.dedup();
                 for index in drivable {
                     let candidate = &file.candidates[index];
                     let found = match options.language.unwrap_or_else(|| crate::language::Language::detect(root)) {
                         crate::language::Language::Go => crate::project::go_launch_for(root, &candidate.sink.file),
                         crate::language::Language::Rust => workspace.launch_for(root, &candidate.sink.file),
-                        other => planned_launch(root, other, options),
+                        other => planned_launch(root, other, &sink_files, options),
                     };
                     match found {
                         Ok(launch) => match groups.iter_mut().find(|(known, _)| *known == launch) {
@@ -225,14 +229,14 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
 
 /// The program of a language no deterministic recipe builds: one the build agent planned, from
 /// the repository's manifests, container recipes and README, once per repository.
-fn planned_launch(root: &Path, language: crate::language::Language, options: &VerifyOptions) -> Result<Launch, String> {
+fn planned_launch(root: &Path, language: crate::language::Language, files: &[String], options: &VerifyOptions) -> Result<Launch, String> {
     static PLANNED: std::sync::OnceLock<Result<Launch, String>> = std::sync::OnceLock::new();
     PLANNED
         .get_or_init(|| {
             let Some(model) = options.fix.as_ref().filter(|fix| fix.llm) else {
                 return Err(format!("no build recipe for {} programs, and no model to plan one", language.codeql()));
             };
-            let plan = crate::build_agent::plan(root, None, model)
+            let plan = crate::build_agent::plan(root, None, files, model)
                 .ok_or_else(|| format!("the build agent wrote no plan the sandbox would run for this {} program", language.codeql()))?;
             eprintln!("[verify] the build agent planned: {}", serde_json::to_string(&plan).unwrap_or_default());
             let digest = util::sha256_hex(serde_json::to_string(&plan).unwrap_or_default().as_bytes());
