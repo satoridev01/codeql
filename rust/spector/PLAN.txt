@@ -299,3 +299,58 @@ Each engine also teaches the others: what enables a verification is recorded and
 an exploit recipe; a proven fix becomes a recipe or an example. Hands-on work on what
 blocks a real attack path in a particular repository is in scope, as long as what is
 changed is general.
+
+Polyglot CodeQL (2026-12-17): every language CodeQL supports
+=============================================================
+
+Decisions (Leonardo, 2026-12-17): the adapter takes the fork's name back
+(`codeql-spector`, Satori tool `codeql`; the code stays in rust/spector); the online
+mode discovers and verifies every language CodeQL supports, JavaScript/TypeScript and
+Python included, cross-validating JSSpector and PySpector (a finding they miss is raised,
+one they also raise is deduplicated by repository, revision and finding); Go first, then
+Java. The spector middleware (satoridev01/spector: architecture, adapters, class catalog,
+contracts) is the contract the languages fill.
+
+What stays language-independent (already in this adapter): the online controller
+(discovery, ranking, lanes, budgets, review, Satori sync, recipe books, operator ledger),
+the oracles (canary files, marker over HTTP and HTTPS, command effect, query differential
+with fresh-program reproduction, forged log line, headless-browser script, availability
+loss, forged token, default credentials), the fix proof (patch, replay, benign controls,
+restore, reapply) and the authentication engines (sign-in plans, seeded and written
+tokens, own and fixed headers, forged JWTs, database promotion, default credentials from
+the source, unseeded retries).
+
+What each language adds (a profile, per spector's adapter contract):
+ 1. CodeQL: database creation (`--language`, build mode), the query suite, and the facts
+    queries (sources, sinks, and ENTRY POINTS from CodeQL's own framework models: route,
+    method, handler, the input's name), so entry recovery is CodeQL's, not a parser per
+    language.
+ 2. Class mapping: rule ids to spector classes (most CWE classes already exist).
+ 3. Environment: detection (go.mod, pom.xml/build.gradle, package.json, pyproject,
+    Gemfile, *.csproj), build and launch in the sandbox image (toolchains per language),
+    readiness on the listening port, services from the manifest.
+ 4. Sink binding: a marker statement inserted before the sink's statement, in the
+    language's syntax (with the import it needs), or a runtime hook where the language
+    has one (Node loader, Python audit hook, Java agent).
+ 5. Payload spellings and benign controls per framework where they differ.
+
+AI assistance, an agent per step, when the deterministic step fails (a model suggests,
+code decides): build (read the build log and the manifests, propose the commands or the
+missing toolchain/package; the build itself and the program's start decide), start (the
+model start suggestion, generalized), exploit (request shapes, already for HTTP), fix
+(already), and a log reviewer that reads a run's outputs across languages and names the
+blocker in the operator ledger, so the next deterministic recipe can be written; what an
+agent's suggestion achieved becomes a recipe only after it is proven again.
+
+Order:
+ A. Rename (done: b577372). Language profiles in the code: the Rust profile extracted
+    from today's code paths, behind the same interfaces.
+ B. Go: CodeQL Go database (autobuild), entry facts for net/http, gin, echo, chi,
+    gorilla/mux, fiber; `go build` of the main package and launch; Go marker statements;
+    a fixture with path traversal, command injection, SQL injection, SSRF; then online
+    with `language:Go`.
+ C. Java/Kotlin: Spring (MVC/WebFlux), Jakarta/JAX-RS, Micronaut, Javalin; Maven/Gradle
+    builds to a runnable jar; marker statements; fixture; online.
+ D. JavaScript/TypeScript and Python through CodeQL's queries and this adapter's oracles,
+    cross-validated with JSSpector/PySpector on the same repositories.
+ E. C#, Ruby, then C/C++ (spector's Clang design) and Swift where a server is buildable.
