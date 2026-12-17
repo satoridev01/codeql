@@ -303,7 +303,7 @@ changed is general.
 Polyglot CodeQL (2026-12-17): every language CodeQL supports
 =============================================================
 
-Decisions (Leonardo, 2026-12-17): the adapter takes the fork's name back
+Decisions (2026-12-17): the adapter takes the fork's name back
 (`codeql-spector`, Satori tool `codeql`; the code stays in rust/spector); the online
 mode discovers and verifies every language CodeQL supports, JavaScript/TypeScript and
 Python included, cross-validating JSSpector and PySpector (a finding they miss is raised,
