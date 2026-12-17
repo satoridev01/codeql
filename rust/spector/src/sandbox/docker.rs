@@ -559,7 +559,8 @@ impl DockerSandbox {
                 "-e", "HOME=/deps/home", "-e", "CI=1",
                 // The build runs as a user without a passwd entry: a JVM takes `/root` for its
                 // home (Maven's repository, Gradle's caches) unless told otherwise.
-                "-e", "JAVA_TOOL_OPTIONS=-Duser.home=/deps/home", "-e", "GRADLE_USER_HOME=/deps/home/.gradle",
+                // The Maven image also names `/root/.m2` in MAVEN_CONFIG, which its launcher creates.
+                "-e", "JAVA_TOOL_OPTIONS=-Duser.home=/deps/home", "-e", "MAVEN_CONFIG=/deps/home/.m2", "-e", "GRADLE_USER_HOME=/deps/home/.gradle",
                 "-e", "DOTNET_CLI_HOME=/deps/home", "-e", "NUGET_PACKAGES=/deps/home/.nuget/packages",
                 "-v", &format!("{}:/src", self.name("src")),
                 "-v", &deps,
