@@ -1,0 +1,17 @@
+[package]
+name = "mcp-vulnapp"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Deliberately vulnerable MCP server (rmcp, streamable HTTP): one tool per RustSpector vulnerability class reachable through a tool's arguments. Never deploy."
+
+[dependencies]
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false }
+rmcp = { version = "3.12", default-features = false, features = ["server", "macros", "transport-streamable-http-server", "schemars"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+
+# A fixture is its own workspace so it never attaches to the adapter's.
+[workspace]
