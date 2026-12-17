@@ -38,7 +38,9 @@ pub struct Plan {
 /// sandbox-only identity and password.
 pub const SEED_USERNAME: &str = "spectoradmin";
 pub const SEED_EMAIL: &str = "spectoradmin@example.com";
-pub const SEED_PASSWORD: &str = "Spector-Seed-7f3a9c-Aa1!";
+/// Long, of every character class, and sharing nothing with the identity: strength checks
+/// (zxcvbn and the like) refuse a password that contains the username or common words.
+pub const SEED_PASSWORD: &str = "Rk7!vQ2m#Tz9xLp4@Wd8^Hn3";
 /// The access token the verifier gives a program that guards its API with one of its settings.
 pub const SEED_TOKEN: &str = "spectorseedtoken9c1e7b2d4f6a8c0e2b4d6f8a1c3e5f7a9b1d3f5e7c9a2b4d6";
 
@@ -496,7 +498,7 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, S
     let account = Account {
         username: format!("spector{nonce}"),
         email: format!("spector{nonce}@example.com"),
-        password: format!("Spector-{nonce}-Aa1!"),
+        password: format!("Tz{}!Qa{}#9w", util::hex(&util::random_bytes(6)), util::hex(&util::random_bytes(3)).to_ascii_uppercase()),
     };
     // A program that protects its forms against CSRF hands the token out on the form's page.
     let csrf = fetch_csrf(sandbox, &plan.login);
