@@ -199,6 +199,42 @@
       "not_when": "the API is public, returns no user data and sends no credentials, where `*` without credentials is acceptable",
       "change": "Compare the request's Origin exactly against a fixed list of trusted origins and answer Access-Control-Allow-Origin only for those; never reflect the Origin and never allow `null` with credentials.",
       "example": "const TRUSTED = new Set(['https://app.example.com']);\napp.use(cors({ origin: (origin, done) => done(null, TRUSTED.has(origin)), credentials: true }));\n"
+    },
+    {
+      "id": "template-fixed-with-data",
+      "class": "template-injection",
+      "language": "Python",
+      "when": "a request value is compiled or rendered as a template (render_template_string, Template(value), ERB.new(value))",
+      "not_when": "users are meant to author templates, where a sandboxed engine with no object access is the fix",
+      "change": "Render a fixed template from the code or the template directory and pass the request value to it as a variable, so the engine treats it as data and escapes it.",
+      "example": "from flask import render_template_string\n\nPAGE = '<p>Hello {{ name }}</p>'\n\ndef greet(name: str) -> str:\n    return render_template_string(PAGE, name=name)\n"
+    },
+    {
+      "id": "xml-no-entities",
+      "class": "xxe",
+      "language": "Python",
+      "when": "an XML document from a request is parsed with DTDs or external entities enabled",
+      "not_when": "the parser already refuses DOCTYPE declarations",
+      "change": "Configure the parser to refuse DTDs and never resolve entities or load from the network (lxml: resolve_entities=False, no_network=True, load_dtd=False; Java: disallow-doctype-decl; .NET: DtdProcessing.Prohibit, XmlResolver null), or parse with a library that never resolves them (defusedxml).",
+      "example": "from lxml import etree\n\nPARSER = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False)\n\ndef parse(document: bytes):\n    return etree.fromstring(document, PARSER)\n"
+    },
+    {
+      "id": "xpath-bound-variable",
+      "class": "xpath-injection",
+      "language": "Python",
+      "when": "an XPath expression is built by concatenating a request value",
+      "not_when": "the value only selects among fixed expressions",
+      "change": "Pass the value as an XPath variable bound at evaluation time instead of splicing it into the expression text.",
+      "example": "def find_user(tree, name: str):\n    return tree.xpath('//user[name=$name]', name=name)\n"
+    },
+    {
+      "id": "jwt-verify-with-key",
+      "class": "jwt-unverified",
+      "language": "JavaScript",
+      "when": "a token's claims are read with a decode function that does not check its signature",
+      "not_when": "the token is only displayed and never trusted for access",
+      "change": "Verify the token with the issuer's key and an explicit list of algorithms before reading any claim, and refuse the request when verification fails.",
+      "example": "const jwt = require('jsonwebtoken');\n\nfunction claims(token) {\n  return jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });\n}\n"
     }
   ]
 }

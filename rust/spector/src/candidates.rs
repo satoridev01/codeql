@@ -320,6 +320,22 @@ fn candidate(
                 col: step.location.col,
             }
         }
+        None if !sink_location.file.ends_with(".rs") && registration.is_none() && header_input(&info.class).is_some() => {
+            // A query that reports a call with no flow from a request (a token decoded
+            // without its signature checked, a cross-origin policy): the route around the
+            // call is left to the model, and the input is the header the attack sets.
+            let header = header_input(&info.class).unwrap_or_default();
+            entry = Entry { kind: "request".to_string(), ..Entry::default() };
+            input = Some(InputPlan { location: InputLocation::Header, names: vec![header.to_string()], position: None, siblings: Vec::new(), encoding: None, prefix: None });
+            Source {
+                kind: "http".to_string(),
+                expr: header.to_string(),
+                name: Some(header.to_string()),
+                file: sink_location.file.clone(),
+                line: sink_location.line,
+                col: sink_location.col,
+            }
+        }
         None if !sink_location.file.ends_with(".rs") && registration.is_some() => {
             // Another language, whose entry points the adapter does not recover from the source:
             // the request is left to a model reading the handler before the attack (its route,
@@ -625,6 +641,15 @@ fn handler_name(handler: &Handler) -> Option<String> {
 /// A first guess at the name of a request input from the expression that reads it: its string
 /// literal (`request.args.get("file")`, `r.URL.Query().Get("name")`), or the last identifier
 /// (`req.query.file`, `name`).
+/// The request header a class's attack sets, for a query that reports a call with no flow.
+fn header_input(class: &str) -> Option<&'static str> {
+    match class {
+        "jwt-unverified" => Some("Authorization"),
+        "cors-misconfiguration" => Some("Origin"),
+        _ => None,
+    }
+}
+
 /// Whether a source's text is the import of a framework's request object, not a read of it.
 fn is_request_import(text: &str) -> bool {
     let text = text.trim();

@@ -43,6 +43,14 @@ pub enum Family {
     /// A cross-origin policy that echoes any origin (with credentials, any site reads the
     /// signed-in user's answers).
     Cors,
+    /// A value rendered as a template: an expression in the engine's syntax is evaluated.
+    TemplateInjection,
+    /// An XML document whose external entities are resolved: a planted file comes back.
+    Xxe,
+    /// A value spliced into an XPath query: always-true and always-false predicates split.
+    XPath,
+    /// A token decoded without its signature checked: one signed with any key is accepted.
+    JwtUnverified,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -142,6 +150,50 @@ pub const CATALOG: &[ClassInfo] = &[
         description: "The cross-origin policy allows any origin: it echoes the request's `Origin` in `Access-Control-Allow-Origin`, and with `Access-Control-Allow-Credentials: true` any web site a signed-in user visits can read the application's answers as that user.",
         remediation: "Allow only a fixed list of trusted origins, compared exactly, and never reflect the request's `Origin` or allow `null` together with credentials.",
         cvss_impact: "VC:H/VI:L/VA:N/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
+        rule: "rust/template-injection",
+        class: "template-injection",
+        cwe: "CWE-1336",
+        severity: Severity::Critical,
+        name: "Server-side template injection",
+        drive: Drive::Driven(Family::TemplateInjection),
+        description: "A value an attacker controls is rendered as a template, so expressions in the engine's syntax are evaluated on the server; in most engines that reaches arbitrary code.",
+        remediation: "Render a fixed template and pass the value to it as data; never compile a template from a request value. Where users must write templates, use a sandboxed engine with no access to objects or functions.",
+        cvss_impact: "VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
+        rule: "rust/xxe",
+        class: "xxe",
+        cwe: "CWE-611",
+        severity: Severity::High,
+        name: "XML external entity expansion",
+        drive: Drive::Driven(Family::Xxe),
+        description: "An XML document an attacker sends is parsed with external entities resolved, so it can include the server's files in the parsed result or make the server fetch URLs.",
+        remediation: "Disable DTDs and external entities in the parser (no DOCTYPE, no entity resolution, no network), or use a parser that never resolves them.",
+        cvss_impact: "VC:H/VI:N/VA:L/SC:L/SI:N/SA:N",
+    },
+    ClassInfo {
+        rule: "rust/xpath-injection",
+        class: "xpath-injection",
+        cwe: "CWE-643",
+        severity: Severity::High,
+        name: "XPath injection",
+        drive: Drive::Driven(Family::XPath),
+        description: "A value an attacker controls is spliced into an XPath query, so it can change the query's predicates and read nodes it should not (another user's record, a secret).",
+        remediation: "Pass the value as an XPath variable (a bound parameter) instead of building the expression, or refuse quotes and brackets in it.",
+        cvss_impact: "VC:H/VI:N/VA:N/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
+        rule: "rust/jwt-unverified",
+        class: "jwt-unverified",
+        cwe: "CWE-347",
+        severity: Severity::High,
+        name: "JWT signature not verified",
+        drive: Drive::Driven(Family::JwtUnverified),
+        description: "A JSON Web Token is decoded without its signature being checked, so a token anyone writes, with any claims, is accepted as genuine.",
+        remediation: "Verify the token with the issuer's key and an explicit algorithm (`jwt.verify` with `algorithms`, a parser built with a signing key) before trusting any claim.",
+        cvss_impact: "VC:H/VI:H/VA:N/SC:N/SI:N/SA:N",
     },
     ClassInfo {
         rule: "rust/sql-injection",
@@ -424,6 +476,14 @@ const RULE_ALIASES: &[(&str, &str)] = &[
     ("information-exposure-through-exception", "stack-trace-exposure"),
     ("cors-misconfiguration-for-credentials", "cors-misconfiguration"),
     ("cors-permissive-configuration", "cors-misconfiguration"),
+    ("template-injection", "template-injection"),
+    ("server-side-template-injection", "template-injection"),
+    ("xxe", "xxe"),
+    ("xml/insecure-dtd-handling", "xxe"),
+    ("xpath-injection", "xpath-injection"),
+    ("xml/xpath-injection", "xpath-injection"),
+    ("missing-jwt-signature-check", "jwt-unverified"),
+    ("jwt-missing-verification", "jwt-unverified"),
     ("hardcoded-credentials", "hardcoded-cryptographic-value"),
     ("hard-coded-cryptographic-value", "hardcoded-cryptographic-value"),
     ("disabled-certificate-check", "disabled-certificate-check"),
