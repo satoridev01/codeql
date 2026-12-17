@@ -151,6 +151,11 @@ fn bind(host: &Path, mount: &str) -> Result<String, String> {
     Ok(format!("{text}:{mount}:ro"))
 }
 
+/// The C# load: the archive, then a one-line empty `partial class Program` blanked.
+const CSHARP_LOAD_SCRIPT: &str = "tar -xf - -C /src || exit 1; \
+    grep -rlE --include='*.cs' '^[[:space:]]*((public|internal)[[:space:]]+)?partial[[:space:]]+class[[:space:]]+Program[[:space:]]*(\\{[[:space:]]*\\}|;)[[:space:]]*$' /src 2>/dev/null \
+    | while IFS= read -r file; do sed -i -E 's/^([[:space:]]*)((public|internal)[[:space:]]+)?partial[[:space:]]+class[[:space:]]+Program[[:space:]]*(\\{[[:space:]]*\\}|;)[[:space:]]*$/\\1/' \"$file\"; done; true";
+
 /// Where the Java extractor keeps the jars it downloads for buildless extraction: in the shared
 /// dependency volume, so each jar is downloaded once for every scan on the host.
 const JAVA_DEPENDENCY_DIR_ENV: &str = "CODEQL_EXTRACTOR_JAVA_OPTION_BUILDLESS_DEPENDENCY_DIR";
@@ -215,11 +220,16 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
     }
     let mut load = vec!["run".to_string(), "--rm".to_string(), "-i".to_string(), "--name".to_string(), scan.name("-load")];
     load.extend(scan.labels());
-    load.extend(
-        ["--network", "none", "--user", USER, "--cap-drop", "ALL", "-v", &src, &scan.image, "tar", "-xf", "-", "-C", "/src"]
-            .iter()
-            .map(|arg| (*arg).to_string()),
-    );
+    load.extend(["--network", "none", "--user", USER, "--cap-drop", "ALL", "-v", &src, &scan.image].iter().map(|arg| (*arg).to_string()));
+    if request.language == crate::language::Language::CSharp {
+        // CodeQL's C# extractor drops a file whose top-level statements sit beside a one-line
+        // `public partial class Program { }` (the declaration test factories need): every
+        // minimal-API route in it would be lost. In the scan's copy only, that one line is
+        // blanked; the line count stays, and verification builds the checkout as it is.
+        load.extend(["sh".to_string(), "-c".to_string(), CSHARP_LOAD_SCRIPT.to_string()]);
+    } else {
+        load.extend(["tar", "-xf", "-", "-C", "/src"].iter().map(|arg| (*arg).to_string()));
+    }
     let loaded = docker_owned(&load, Some(&archive.stdout), Duration::from_secs(600));
     if !loaded.ok() {
         return Err(format!("could not copy the source into the sandbox: {}", loaded.combined()));
@@ -297,16 +307,27 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
     // Spring handler's `@RequestParam` is no source and no flow starts. It runs with the
     // network, into a jar cache kept in the shared dependency volume; it compiles nothing.
     let java = request.language == crate::language::Language::Java;
+    // C# likewise: the extractor restores the projects' NuGet packages itself; without them
+    // their types (a SQLite client, say) stay unresolved and the flows through them are lost.
+    let csharp = request.language == crate::language::Language::CSharp;
+    let online_extract = java || csharp;
     let memory = format!("{}m", (request.ram_mb + 6144).max(8192));
     // Go's extractor builds the module: its cache is mounted where Go reads it.
     let cargo_ro = if go {
         format!("{GOMOD_VOLUME}:/gomod")
-    } else if java {
+    } else if online_extract {
         format!("{CARGO_VOLUME}:/cargo-home")
     } else {
         format!("{CARGO_VOLUME}:/cargo-home:ro")
     };
-    let java_env = if java { format!("export {JAVA_DEPENDENCY_DIR_ENV}={JAVA_DEPENDENCY_DIR}; ") } else { String::new() };
+    let java_env = if java {
+        format!("export {JAVA_DEPENDENCY_DIR_ENV}={JAVA_DEPENDENCY_DIR}; ")
+    } else if csharp {
+        // NuGet's download cache in the shared volume: each package is downloaded once.
+        "export NUGET_HTTP_CACHE_PATH=/cargo-home/nuget-http-cache DOTNET_CLI_HOME=/tmp; ".to_string()
+    } else {
+        String::new()
+    };
     let extract_script = format!(
         "export CARGO_NET_OFFLINE=true GOPROXY=off GOFLAGS='-mod=mod -buildvcs=false'; {java_env}\
          exec {DIST_MOUNT}/codeql database create /work/db --language={language}{mode} --overwrite \
@@ -321,7 +342,7 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
     let phase = Instant::now();
     let extracted = scan.container(&Step {
         name: "extract",
-        network: java,
+        network: online_extract,
         memory: &memory,
         cpus: request.threads,
         mounts: &[src, cargo_ro, work.clone(), dist.clone()],

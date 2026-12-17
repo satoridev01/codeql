@@ -20,7 +20,7 @@ pub const STACKS: &[(&str, &str)] = &[
     ("java-maven", "maven:3.9-eclipse-temurin-21"),
     ("java-gradle", "gradle:8.10-jdk21"),
     ("ruby", "ruby:3.3-bookworm"),
-    ("dotnet", "mcr.microsoft.com/dotnet/sdk:9.0"),
+    ("dotnet", "mcr.microsoft.com/dotnet/sdk:10.0"),
     ("php", "php:8.3-cli-bookworm"),
     ("go", "golang:1.27-trixie"),
 ];
