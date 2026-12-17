@@ -285,9 +285,60 @@ pub const CATALOG: &[ClassInfo] = &[
     },
 ];
 
+/// The catalog entry for a CodeQL rule of any language: the rule itself (`rust/path-injection`),
+/// or the class its name stands for in another language's queries (`go/path-injection`,
+/// `py/tarslip`, `java/command-line-injection`, `js/reflected-xss`).
 pub fn by_rule(rule: &str) -> Option<&'static ClassInfo> {
-    CATALOG.iter().find(|info| info.rule == rule)
+    if let Some(info) = CATALOG.iter().find(|info| info.rule == rule) {
+        return Some(info);
+    }
+    let name = rule.split_once('/').map(|(_, name)| name).unwrap_or(rule);
+    let class = RULE_ALIASES.iter().find(|(alias, _)| *alias == name).map(|(_, class)| *class)?;
+    by_class(class)
 }
+
+/// What the security queries of CodeQL's other languages are named, by the class they report.
+const RULE_ALIASES: &[(&str, &str)] = &[
+    ("path-injection", "path-traversal"),
+    ("tainted-path", "path-traversal"),
+    ("zipslip", "path-traversal"),
+    ("tarslip", "path-traversal"),
+    ("command-injection", "command-injection"),
+    ("command-line-injection", "command-injection"),
+    ("indirect-command-line-injection", "command-injection"),
+    ("shell-command-constructed-from-input", "command-injection"),
+    ("concatenated-command-line", "command-injection"),
+    ("stored-command", "command-injection"),
+    ("sql-injection", "sql-injection"),
+    ("concatenated-sql-query", "sql-injection"),
+    ("unsafe-quoting", "sql-injection"),
+    ("request-forgery", "ssrf"),
+    ("full-ssrf", "ssrf"),
+    ("partial-ssrf", "ssrf"),
+    ("server-side-request-forgery", "ssrf"),
+    ("xss", "xss"),
+    ("reflected-xss", "xss"),
+    ("reflective-xss", "xss"),
+    ("stored-xss", "xss"),
+    ("html-template-escaping-bypass-xss", "xss"),
+    ("log-injection", "log-injection"),
+    ("uncontrolled-allocation-size", "uncontrolled-allocation"),
+    ("allocation-size-overflow", "uncontrolled-allocation"),
+    ("unsafe-deserialization", "deserialization"),
+    ("hardcoded-credentials", "hardcoded-cryptographic-value"),
+    ("hard-coded-cryptographic-value", "hardcoded-cryptographic-value"),
+    ("disabled-certificate-check", "disabled-certificate-check"),
+    ("disabling-certificate-validation", "disabled-certificate-check"),
+    ("request-without-cert-validation", "disabled-certificate-check"),
+    ("insecure-tls", "disabled-certificate-check"),
+    ("regex-injection", "regex-injection"),
+    ("clear-text-logging", "cleartext-logging"),
+    ("clear-text-logging-sensitive-data", "cleartext-logging"),
+    ("weak-cryptographic-algorithm", "weak-cryptography"),
+    ("weak-sensitive-data-hashing", "weak-hashing"),
+    ("insecure-cookie", "insecure-cookie"),
+    ("cookie-secure-not-set", "insecure-cookie"),
+];
 
 pub fn by_class(class: &str) -> Option<&'static ClassInfo> {
     CATALOG.iter().find(|info| info.class == class)
@@ -332,6 +383,17 @@ pub fn path_effect(api: &str) -> PathEffect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_languages_rules_map_to_the_same_classes() {
+        assert_eq!(by_rule("go/path-injection").map(|info| info.class), Some("path-traversal"));
+        assert_eq!(by_rule("py/tarslip").map(|info| info.class), Some("path-traversal"));
+        assert_eq!(by_rule("java/command-line-injection").map(|info| info.class), Some("command-injection"));
+        assert_eq!(by_rule("go/reflected-xss").map(|info| info.class), Some("xss"));
+        assert_eq!(by_rule("py/full-ssrf").map(|info| info.class), Some("ssrf"));
+        assert_eq!(by_rule("rust/path-injection").map(|info| info.rule), Some("rust/path-injection"));
+        assert!(by_rule("go/incomplete-hostname-regexp").is_none(), "a query without a class of the catalog");
+    }
 
     #[test]
     fn every_rule_is_unique_and_well_formed() {
