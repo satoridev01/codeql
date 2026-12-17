@@ -51,6 +51,9 @@ pub enum Family {
     XPath,
     /// A token decoded without its signature checked: one signed with any key is accepted.
     JwtUnverified,
+    /// A regular expression a backtracking engine evaluates on (or compiles from) a request
+    /// value: a value built on its ambiguous part keeps the program busy.
+    Redos,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -196,6 +199,17 @@ pub const CATALOG: &[ClassInfo] = &[
         cvss_impact: "VC:H/VI:H/VA:N/SC:N/SI:N/SA:N",
     },
     ClassInfo {
+        rule: "rust/redos",
+        class: "redos",
+        cwe: "CWE-1333",
+        severity: Severity::High,
+        name: "Regular expression denial of service",
+        drive: Drive::Driven(Family::Redos),
+        description: "A regular expression with ambiguous repetition is matched against a value an attacker controls with a backtracking engine: a value that repeats the ambiguous part and then fails to match keeps the program busy for seconds to hours.",
+        remediation: "Rewrite the pattern without nested or overlapping repetition, bound the input's length before matching, or use a linear-time engine (RE2, Rust's regex).",
+        cvss_impact: "VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
         rule: "rust/sql-injection",
         class: "sql-injection",
         cwe: "CWE-89",
@@ -234,9 +248,10 @@ pub const CATALOG: &[ClassInfo] = &[
         cwe: "CWE-730",
         severity: Severity::High,
         name: "Regular expression injection",
-        drive: Drive::NotYet("the `regex` crate matches in linear time, so the response-time oracle used for backtracking engines does not apply; no oracle for pattern-compilation cost exists yet"),
-        description: "A value an attacker controls is compiled as a regular expression, so the attacker chooses what the pattern matches and how expensive it is to compile.",
-        remediation: "Escape the value with `regex::escape` before embedding it in a pattern, or match it as a literal.",
+        // Rust's `regex` crate matches in linear time: its attack is refused for Rust sources.
+        drive: Drive::Driven(Family::Redos),
+        description: "A value an attacker controls is compiled as a regular expression, so the attacker chooses what the pattern matches and, with a backtracking engine, how long matching takes.",
+        remediation: "Escape the value before embedding it in a pattern (`re.escape`, `Regex.Escape`, `Pattern.quote`, `regex::escape`, an escape function in JavaScript), or match it as a literal.",
         cvss_impact: "VC:N/VI:L/VA:L/SC:N/SI:N/SA:N",
     },
     ClassInfo {
@@ -483,6 +498,9 @@ const RULE_ALIASES: &[(&str, &str)] = &[
     ("xpath-injection", "xpath-injection"),
     ("xml/xpath-injection", "xpath-injection"),
     ("missing-jwt-signature-check", "jwt-unverified"),
+    ("redos", "redos"),
+    ("polynomial-redos", "redos"),
+    ("regexp-injection", "regex-injection"),
     ("jwt-missing-verification", "jwt-unverified"),
     ("hardcoded-credentials", "hardcoded-cryptographic-value"),
     ("hard-coded-cryptographic-value", "hardcoded-cryptographic-value"),

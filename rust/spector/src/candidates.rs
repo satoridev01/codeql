@@ -525,10 +525,15 @@ fn candidate(
         Some(place) => format!("{name} in {place}: `{source_label}` reaches `{api}`"),
         None => format!("{name}: `{source_label}` reaches `{api}`"),
     };
+    if info.class == "regex-injection" && sink_location.file.ends_with(".rs") {
+        undrivable = undrivable.or_else(|| Some("Rust's `regex` crate matches in linear time, so a response-time oracle does not apply".to_string()));
+    }
     let mut description = if info.description.is_empty() {
         result.message.replace("[user-provided value](1)", "user-provided value")
     } else {
-        info.description.to_string()
+        // The analyzer's own words, after the class's: some attacks read them (the repetition
+        // a backtracking alert names).
+        format!("{}\n\nCodeQL: {}", info.description, util::clip(&result.message, 600))
     };
     description.push_str(&format!(
         "\n\nFlow: `{}` ({}:{}) reaches `{}` ({}:{}).",

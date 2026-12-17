@@ -235,6 +235,24 @@
       "not_when": "the token is only displayed and never trusted for access",
       "change": "Verify the token with the issuer's key and an explicit list of algorithms before reading any claim, and refuse the request when verification fails.",
       "example": "const jwt = require('jsonwebtoken');\n\nfunction claims(token) {\n  return jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });\n}\n"
+    },
+    {
+      "id": "redos-unambiguous-pattern",
+      "class": "redos",
+      "language": "Python",
+      "when": "a fixed regular expression with nested or overlapping repetition is matched against request input",
+      "not_when": "the engine matches in linear time (RE2, Rust's regex)",
+      "change": "Rewrite the ambiguous part so each character can be matched one way only (no `(a+)+`, `(a|a)*`, `\\\\s*\\\\s*`), and bound the input's length before matching.",
+      "example": "import re\n\nTAG = re.compile(r'^[a-z0-9]+(?:-[a-z0-9]+)*$')  # was ^([a-z0-9]+-?)*$\n\ndef valid_tag(value: str) -> bool:\n    return len(value) <= 64 and TAG.match(value) is not None\n"
+    },
+    {
+      "id": "regex-escape-input",
+      "class": "regex-injection",
+      "language": "Python",
+      "when": "a request value is embedded in or compiled as a regular expression",
+      "not_when": "users must write patterns, where a linear-time engine and a length limit are the fix",
+      "change": "Escape the value before embedding it in the pattern, or compare it as a literal (substring or equality) instead of compiling it.",
+      "example": "import re\n\ndef contains_word(text: str, word: str) -> bool:\n    return re.search(r'\\\\b' + re.escape(word) + r'\\\\b', text) is not None\n"
     }
   ]
 }

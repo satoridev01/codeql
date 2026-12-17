@@ -48,7 +48,7 @@ FAKE_SCANNER = textwrap.dedent('''\
             json.dump({"runs": []}, open(opt("--keep-sarif"), "w"))
         found = []
         if os.path.exists(os.path.join(args[1], "VULN")):
-            found = [candidate("rss1-aaaaaaaaaaaaaaaa", "path-traversal"), candidate("rss1-bbbbbbbbbbbbbbbb", "regex-injection")]
+            found = [candidate("rss1-aaaaaaaaaaaaaaaa", "path-traversal"), candidate("rss1-bbbbbbbbbbbbbbbb", "weak-hashing")]
         json.dump({"tool": {}, "complete": True, "notes": [], "candidates": found}, open(opt("--out"), "w"))
         json.dump({"findings": []}, open(opt("--output"), "w"))
         sys.exit(0)
@@ -288,7 +288,7 @@ class PassTests(unittest.TestCase):
         static = [event for event in events if event["type"] == "stage_finished" and event["stage"] == "static"]
         vulnerable = next(event for event in static if event["repository"] == "o/shop")
         self.assertEqual((vulnerable["candidates"], vulnerable["drivable"]), (2, 1))
-        self.assertEqual(vulnerable["undrivable"], {"no-oracle:regex-injection": 1})
+        self.assertEqual(vulnerable["undrivable"], {"no-oracle:weak-hashing": 1})
         self.assertTrue(any(event["type"] == "progress" and event["event"] == "runtime_started" for event in events))
         self.assertEqual(events[-1]["type"], "run_finished")
         self.assertEqual(events[-1]["summary"]["verified"], 1)

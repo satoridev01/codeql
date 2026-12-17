@@ -279,7 +279,7 @@ class PipelineHelperTests(unittest.TestCase):
                 "source": {"kind": "http"}}
         self.assertIsNone(pipeline.is_drivable(base, "medium"))
         self.assertEqual(pipeline.is_drivable(dict(base, severity="low"), "medium"), "below-severity:path-traversal")
-        self.assertEqual(pipeline.is_drivable(dict(base, **{"class": "regex-injection"}), "medium"), "no-oracle:regex-injection")
+        self.assertEqual(pipeline.is_drivable(dict(base, **{"class": "weak-hashing"}), "medium"), "no-oracle:weak-hashing")
         self.assertIsNone(pipeline.is_drivable(dict(base, **{"class": "xss"}), "medium"))
         # An MCP tool at its endpoint, and a hard-coded key or default password (the program itself).
         self.assertIsNone(pipeline.is_drivable(dict(base, entry={"kind": "mcp", "method": "POST", "route": "/mcp", "tool": "read"}), "medium"))
