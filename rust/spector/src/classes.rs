@@ -54,6 +54,12 @@ pub enum Family {
     /// A regular expression a backtracking engine evaluates on (or compiles from) a request
     /// value: a value built on its ambiguous part keeps the program busy.
     Redos,
+    /// A value placed in a document query as an operator object (`{"$ne": …}`): match-all and
+    /// match-none operators are answered differently.
+    NoSql,
+    /// A count, a size or a nesting depth from the request drives work the program does:
+    /// a large one keeps it busy or ends it.
+    Exhaustion,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -207,6 +213,28 @@ pub const CATALOG: &[ClassInfo] = &[
         drive: Drive::Driven(Family::Redos),
         description: "A regular expression with ambiguous repetition is matched against a value an attacker controls with a backtracking engine: a value that repeats the ambiguous part and then fails to match keeps the program busy for seconds to hours.",
         remediation: "Rewrite the pattern without nested or overlapping repetition, bound the input's length before matching, or use a linear-time engine (RE2, Rust's regex).",
+        cvss_impact: "VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
+        rule: "rust/nosql-injection",
+        class: "nosql-injection",
+        cwe: "CWE-943",
+        severity: Severity::High,
+        name: "NoSQL injection",
+        drive: Drive::Driven(Family::NoSql),
+        description: "A request value is placed in a document database query as it was parsed, so an object such as `{\"$ne\": null}` in place of a string turns a match into a match-all (a login without the password, another user's records).",
+        remediation: "Require the value to be a string (or the expected scalar) before it reaches the query, or wrap it in `$eq`; turn on the driver's filter sanitization (mongoose `sanitizeFilter`).",
+        cvss_impact: "VC:H/VI:H/VA:N/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
+        rule: "rust/resource-exhaustion",
+        class: "resource-exhaustion",
+        cwe: "CWE-400",
+        severity: Severity::High,
+        name: "Uncontrolled resource consumption",
+        drive: Drive::Driven(Family::Exhaustion),
+        description: "A count, a size, a nesting depth or an entity expansion taken from the request drives the work the program does, so one request keeps it busy or ends it for everyone.",
+        remediation: "Bound every count, size and depth taken from a request before it drives a loop, an allocation or a parse, and refuse documents with entity expansion or excessive nesting.",
         cvss_impact: "VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
     },
     ClassInfo {
@@ -498,6 +526,12 @@ const RULE_ALIASES: &[(&str, &str)] = &[
     ("xpath-injection", "xpath-injection"),
     ("xml/xpath-injection", "xpath-injection"),
     ("missing-jwt-signature-check", "jwt-unverified"),
+    ("nosql-injection", "nosql-injection"),
+    ("loop-bound-injection", "resource-exhaustion"),
+    ("resource-exhaustion", "resource-exhaustion"),
+    ("resource-exhaustion-from-deep-object-traversal", "resource-exhaustion"),
+    ("xml-bomb", "resource-exhaustion"),
+    ("server-crash", "resource-exhaustion"),
     ("redos", "redos"),
     ("polynomial-redos", "redos"),
     ("regexp-injection", "regex-injection"),

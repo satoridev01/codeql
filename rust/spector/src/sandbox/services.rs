@@ -141,11 +141,24 @@ impl Service {
             Service::Postgres => vec![
                 ("DATABASE_URL", self.url()),
                 ("POSTGRES_URL", self.url()),
-                ("PGHOST", alias),
-                ("PGPORT", port),
+                ("PGHOST", alias.clone()),
+                ("PGPORT", port.clone()),
                 ("PGUSER", USER.to_string()),
                 ("PGPASSWORD", PASSWORD.to_string()),
                 ("PGDATABASE", DATABASE.to_string()),
+                // The spellings programs build their own URL from.
+                ("PG_HOST", alias.clone()),
+                ("PG_PORT", port.clone()),
+                ("PG_USER", USER.to_string()),
+                ("PG_PASS", PASSWORD.to_string()),
+                ("PG_PASSWORD", PASSWORD.to_string()),
+                ("PG_DB", DATABASE.to_string()),
+                ("PG_DATABASE", DATABASE.to_string()),
+                ("POSTGRES_HOST", alias),
+                ("POSTGRES_PORT", port),
+                ("POSTGRES_USER", USER.to_string()),
+                ("POSTGRES_PASSWORD", PASSWORD.to_string()),
+                ("POSTGRES_DB", DATABASE.to_string()),
             ],
             Service::Mysql => vec![("DATABASE_URL", self.url()), ("MYSQL_URL", self.url())],
             Service::Redis => vec![("REDIS_URL", self.url()), ("REDIS_HOST", alias), ("REDIS_PORT", port)],
@@ -228,18 +241,82 @@ pub fn declared(texts: &[String]) -> Vec<Service> {
     found
 }
 
+/// The client libraries of other languages that mean a service, by name as their manifests
+/// write it (npm, PyPI, RubyGems, Maven, NuGet), and the images a compose file names.
+const BY_PACKAGE: &[(&str, Service)] = &[
+    ("mongoose", Service::Mongo), ("mongodb", Service::Mongo), ("pymongo", Service::Mongo), ("motor", Service::Mongo),
+    ("mongoengine", Service::Mongo), ("mongoid", Service::Mongo), ("spring-boot-starter-data-mongodb", Service::Mongo),
+    ("mongodb.driver", Service::Mongo), ("image: mongo", Service::Mongo),
+    ("pg", Service::Postgres), ("pg-promise", Service::Postgres), ("postgres", Service::Postgres), ("psycopg2", Service::Postgres),
+    ("psycopg2-binary", Service::Postgres), ("psycopg", Service::Postgres), ("asyncpg", Service::Postgres), ("pg8000", Service::Postgres),
+    ("org.postgresql", Service::Postgres), ("npgsql", Service::Postgres), ("image: postgres", Service::Postgres), ("image: pgvector", Service::Postgres),
+    ("mysql", Service::Mysql), ("mysql2", Service::Mysql), ("pymysql", Service::Mysql), ("mysqlclient", Service::Mysql),
+    ("mysql-connector-python", Service::Mysql), ("aiomysql", Service::Mysql), ("mysql-connector-j", Service::Mysql),
+    ("mysql.data", Service::Mysql), ("pomelo.entityframeworkcore.mysql", Service::Mysql), ("image: mysql", Service::Mysql), ("image: mariadb", Service::Mysql),
+    ("redis", Service::Redis), ("ioredis", Service::Redis), ("jedis", Service::Redis), ("lettuce-core", Service::Redis),
+    ("spring-boot-starter-data-redis", Service::Redis), ("stackexchange.redis", Service::Redis), ("image: redis", Service::Redis),
+];
+
+/// The manifests of other languages a program's directory may hold.
+const OTHER_MANIFESTS: &[&str] = &[
+    "package.json", "requirements.txt", "requirements-prod.txt", "pyproject.toml", "Pipfile", "setup.py", "Gemfile", "pom.xml",
+    "build.gradle", "build.gradle.kts", "docker-compose.yml", "docker-compose.yaml", "compose.yaml", "compose.yml",
+];
+
+/// The services other languages' manifests in `texts` declare: a client library named as a
+/// whole word (a quoted name, a requirement at the start of a line, an artifact id), or a
+/// compose service's image.
+pub fn declared_elsewhere(texts: &[String]) -> Vec<Service> {
+    let mut found: Vec<Service> = Vec::new();
+    for text in texts {
+        let lower = text.to_ascii_lowercase();
+        for (name, service) in BY_PACKAGE {
+            let named = if name.starts_with("image: ") {
+                lower.contains(name)
+            } else {
+                [format!("\"{name}\""), format!("'{name}'"), format!("<artifactid>{name}</artifactid>"), format!("<groupid>{name}</groupid>"), format!("include=\"{name}\"")]
+                    .iter()
+                    .any(|quoted| lower.contains(quoted))
+                    // A Gradle coordinate: `group:artifact:version`.
+                    || (name.contains('.') && lower.contains(&format!("{name}:")))
+                    || lower.lines().any(|line| {
+                        let line = line.trim();
+                        line.starts_with(name) && line[name.len()..].chars().next().is_none_or(|next| matches!(next, '=' | '>' | '<' | '~' | '!' | '[' | ' ' | ';'))
+                    })
+            };
+            if named && !found.contains(service) {
+                found.push(*service);
+            }
+        }
+    }
+    found
+}
+
 /// The services a program at `package_dir` needs: those its manifests declare and those the
 /// URLs of its example environment name.
 pub fn needed(root: &Path, package_dir: &str, workspace_dir: &str, example_env: &[(String, String)]) -> Vec<Service> {
     let mut texts = Vec::new();
-    for directory in [package_dir, workspace_dir] {
+    let mut others = Vec::new();
+    for directory in ["", package_dir, workspace_dir] {
         if let Ok(text) = std::fs::read_to_string(root.join(directory).join("Cargo.toml")) {
             if !texts.contains(&text) {
                 texts.push(text);
             }
         }
+        for manifest in OTHER_MANIFESTS {
+            if let Ok(text) = std::fs::read_to_string(root.join(directory).join(manifest)) {
+                if !others.contains(&text) {
+                    others.push(text);
+                }
+            }
+        }
     }
     let mut found = declared(&texts);
+    for service in declared_elsewhere(&others) {
+        if !found.contains(&service) {
+            found.push(service);
+        }
+    }
     for (_, value) in example_env {
         for service in Service::ALL {
             if service.schemes().iter().any(|scheme| value.starts_with(scheme)) && !found.contains(&service) {
@@ -309,6 +386,24 @@ pub fn value_for(services: &[Service], variable: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_languages_manifests_name_their_services() {
+        let texts = vec![
+            "{\"dependencies\": {\"express\": \"^5\", \"mongoose\": \"^8\"}}".to_string(),
+            "flask==3.1.3\npsycopg2-binary==2.9.10\n".to_string(),
+            "source 'https://rubygems.org'\ngem 'redis', '~> 5'\n".to_string(),
+            "<PackageReference Include=\"MySql.Data\" Version=\"9\" />".to_string(),
+        ];
+        let found = declared_elsewhere(&texts);
+        for service in [Service::Mongo, Service::Postgres, Service::Redis, Service::Mysql] {
+            assert!(found.contains(&service), "{found:?}");
+        }
+        assert!(declared_elsewhere(&["services:\n  db:\n    image: postgres:16\n".to_string()]).contains(&Service::Postgres));
+        assert!(declared_elsewhere(&["implementation 'org.postgresql:postgresql:42.7.4'".to_string()]).contains(&Service::Postgres));
+        assert!(declared_elsewhere(&["pgadmin-tools==1\n{\"pgpass\": 1}".to_string()]).is_empty(), "a longer name is not the client");
+        assert!(Service::Postgres.variables().iter().any(|(name, value)| *name == "PG_PASS" && value == PASSWORD));
+    }
 
     #[test]
     fn services_are_read_from_dependencies_and_their_features() {

@@ -262,6 +262,24 @@
       "not_when": "the format is already a data-only one (JSON, yaml.safe_load)",
       "change": "Load untrusted input only with a data-only format (json, yaml.safe_load, JSON without type names) into plain values or a typed structure, and validate it; never unpickle or run constructors named by the document.",
       "example": "import json\n\ndef load_settings(body: bytes) -> dict:\n    settings = json.loads(body)\n    if not isinstance(settings, dict):\n        raise ValueError('expected an object')\n    return settings\n"
+    },
+    {
+      "id": "nosql-scalar-or-eq",
+      "class": "nosql-injection",
+      "language": "JavaScript",
+      "when": "a request value is placed in a document query (find, findOne, updateOne) as it was parsed",
+      "not_when": "the query is built from fixed operators and the value is already checked to be a string",
+      "change": "Refuse the value unless it is a string (or the expected scalar), or wrap it in `$eq` so an object cannot become an operator; with mongoose, turn on `sanitizeFilter`.",
+      "example": "function byName(name) {\n  if (typeof name !== 'string') throw new Error('name must be a string');\n  return Users.findOne({ name: { $eq: name } });\n}\n"
+    },
+    {
+      "id": "bound-request-work",
+      "class": "resource-exhaustion",
+      "language": "JavaScript",
+      "when": "a count, size, nesting depth or entity expansion from the request drives a loop, an allocation or a parse",
+      "not_when": "the value is already bounded before it is used",
+      "change": "Check the count or size against a fixed maximum before it drives the work, limit body size and nesting depth when parsing, and parse XML with entity expansion disabled.",
+      "example": "const MAX_ITEMS = 1000;\n\nfunction count(value) {\n  const n = Number.parseInt(value, 10);\n  if (!Number.isInteger(n) || n < 0 || n > MAX_ITEMS) throw new Error('count out of range');\n  return n;\n}\n"
     }
   ]
 }

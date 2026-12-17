@@ -102,7 +102,10 @@ pub fn build(root: &Path, log: &Log, project: &Project) -> Built {
             continue;
         }
         let rule_meta = log.rules.get(&result.rule);
-        let info = match classes::by_rule(&result.rule) {
+        // JavaScript reports operator injection into a document query as SQL injection, its
+        // message naming a "query object".
+        let nosql = result.rule.ends_with("/sql-injection") && result.message.contains("query object");
+        let info = match if nosql { classes::by_class("nosql-injection") } else { classes::by_rule(&result.rule) } {
             Some(info) => *info,
             // A security query that upstream added after this catalog was written is still
             // reported, under its own identifier.
