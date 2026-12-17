@@ -44,6 +44,19 @@ class LearnedBookTest(unittest.TestCase):
         self.assertIsNone(kept)
         self.assertIn("xss-escape-html", why)
 
+    def test_the_same_strategy_in_another_language_is_its_own_example(self):
+        same = proposal("xss-escape-html-in-go-pages", "Escape the five HTML-significant characters of each dynamic "
+                        "value before it is interpolated into the HTML page.")
+        same["example"] = "func page(q string) string { return \"<p>\" + html.EscapeString(q) + \"</p>\" }"
+        same["language"] = "Go"
+        kept, why = recipes.learn(self.book, same, {"repository": "o/g"}, BUILTIN)
+        # The recipe's own example is Rust's standard library; Go's is a proven example of its own.
+        self.assertEqual(kept, "example", why)
+        examples = json.loads(self.book.read_text())["examples"]["xss-escape-html"]
+        self.assertEqual((examples[0]["language"], examples[0]["crates"]), ("Go", []))
+        again = dict(same, id="xss-escape-html-in-go-again")
+        self.assertIsNone(recipes.learn(self.book, again, {}, BUILTIN)[0], "one Go standard-library example is enough")
+
     def test_an_incomplete_proposal_is_refused(self):
         broken = dict(proposal("xss-x", "Escape."), example="")
         self.assertEqual(recipes.learn(self.book, broken, {}, BUILTIN), (None, "the proposal has no `example`"))

@@ -1,0 +1,17 @@
+{
+  "name": "js-vulnapp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Deliberately vulnerable Express service: a spector fixture. Never deploy.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "5.2.1",
+    "sql.js": "1.17.0"
+  }
+}

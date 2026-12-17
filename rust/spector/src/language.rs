@@ -82,6 +82,23 @@ impl Language {
         })
     }
 
+    /// The language a source file is written in, by its extension, as a person names it.
+    pub fn of_file(file: &str) -> &'static str {
+        match file.rsplit('.').next().unwrap_or_default().to_ascii_lowercase().as_str() {
+            "rs" => "Rust",
+            "go" => "Go",
+            "java" => "Java",
+            "kt" | "kts" => "Kotlin",
+            "js" | "mjs" | "cjs" | "jsx" => "JavaScript",
+            "ts" | "mts" | "cts" | "tsx" => "TypeScript",
+            "py" => "Python",
+            "rb" | "erb" => "Ruby",
+            "cs" | "cshtml" | "razor" => "C#",
+            "php" => "PHP",
+            _ => "the program's language",
+        }
+    }
+
     /// The language of a checkout: the one whose manifest is nearest its root (Rust when both
     /// are as near, as before Go was supported), or Rust when neither is found.
     pub fn detect(root: &Path) -> Language {

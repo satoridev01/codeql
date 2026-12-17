@@ -172,7 +172,15 @@ def learn(path: Path, proposal: Mapping[str, Any], provenance: Mapping[str, Any]
     if problem:
         return None, problem
     builtin = list(builtin_recipes() if builtin is None else builtin)
-    crates = crates_of(str(proposal["example"]))
+    # A recipe without a language was written for Rust; crates are a Rust notion.
+    language = str(proposal.get("language") or "Rust")
+    crates = crates_of(str(proposal["example"])) if language == "Rust" else []
+    using = ", ".join(crates) or "the standard library"
+    if language != "Rust":
+        using = "%s (%s)" % (using, language)
+
+    def language_of(entry: Mapping[str, Any]) -> str:
+        return str(entry.get("language") or "Rust")
 
     def known_of(book: Mapping[str, Any]) -> List[Mapping[str, Any]]:
         return builtin + list(book["recipes"]) + list(book["retired"])
@@ -185,8 +193,9 @@ def learn(path: Path, proposal: Mapping[str, Any], provenance: Mapping[str, Any]
         if recipe in book["retired"]:
             return "it follows a retired recipe"
         examples = book["examples"].get(recipe_id, [])
-        if crates == crates_of(str(recipe.get("example") or "")) or any(example.get("crates") == crates for example in examples):
-            return "`%s` already has a proven example for %s" % (recipe_id, ", ".join(crates) or "the standard library")
+        own = language_of(recipe) == language and crates == crates_of(str(recipe.get("example") or ""))
+        if own or any(language_of(example) == language and example.get("crates") == crates for example in examples):
+            return "`%s` already has a proven example for %s" % (recipe_id, using)
         if len(examples) >= MAX_EXAMPLES:
             return "`%s` already has %d proven examples" % (recipe_id, MAX_EXAMPLES)
         return None
@@ -197,11 +206,11 @@ def learn(path: Path, proposal: Mapping[str, Any], provenance: Mapping[str, Any]
             if why:
                 return None, "%s; %s" % (reason, why)
             book["examples"].setdefault(recipe_id, []).append({
-                "proposed_id": str(proposal["id"]), "crates": crates, "when": str(proposal["when"]),
+                "proposed_id": str(proposal["id"]), "crates": crates, "language": language, "when": str(proposal["when"]),
                 "change": str(proposal["change"]), "example": str(proposal["example"]),
                 "learned": dict(provenance, at=round(time.time(), 1)),
             })
-        return "example", "a proven example of `%s` for %s" % (recipe_id, ", ".join(crates) or "the standard library")
+        return "example", "a proven example of `%s` for %s" % (recipe_id, using)
 
     snapshot = load(Path(path))
     for recipe in known_of(snapshot):
@@ -229,6 +238,7 @@ def learn(path: Path, proposal: Mapping[str, Any], provenance: Mapping[str, Any]
         if any(recipe.get("id") == proposal["id"] for recipe in known_of(book)):
             return None, "a recipe with the id `%s` exists" % proposal["id"]
         recipe: Dict[str, Any] = {field: str(proposal[field]) for field in FIELDS}
+        recipe["language"] = language
         recipe["learned"] = dict(provenance, at=round(time.time(), 1))
         recipe["shown"] = 0
         recipe["proven"] = 0
