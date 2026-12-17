@@ -253,6 +253,15 @@
       "not_when": "users must write patterns, where a linear-time engine and a length limit are the fix",
       "change": "Escape the value before embedding it in the pattern, or compare it as a literal (substring or equality) instead of compiling it.",
       "example": "import re\n\ndef contains_word(text: str, word: str) -> bool:\n    return re.search(r'\\\\b' + re.escape(word) + r'\\\\b', text) is not None\n"
+    },
+    {
+      "id": "deserialize-data-format",
+      "class": "deserialization",
+      "language": "Python",
+      "when": "a request body is loaded with pickle, an unsafe YAML loader, node-serialize or a type-naming JSON setting",
+      "not_when": "the format is already a data-only one (JSON, yaml.safe_load)",
+      "change": "Load untrusted input only with a data-only format (json, yaml.safe_load, JSON without type names) into plain values or a typed structure, and validate it; never unpickle or run constructors named by the document.",
+      "example": "import json\n\ndef load_settings(body: bytes) -> dict:\n    settings = json.loads(body)\n    if not isinstance(settings, dict):\n        raise ValueError('expected an object')\n    return settings\n"
     }
   ]
 }
