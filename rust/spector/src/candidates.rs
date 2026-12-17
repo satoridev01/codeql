@@ -402,6 +402,12 @@ fn candidate(
         let signs_tokens = ["from_secret", "from_base64_secret", "EncodingKey", "DecodingKey", "HS256Key", "HS384Key", "HS512Key"]
             .iter()
             .any(|word| key_call.contains(word));
+        // A literal handed to a password hash or to the creation of an account: a default password.
+        let lower_call = key_call.to_ascii_lowercase();
+        let sets_password = !signs_tokens
+            && ["hash_password", "create_user", "create_admin", "ensure_admin", "bootstrap", "seed_admin", "set_password", "admin_password", "default_password", "hash("]
+                .iter()
+                .any(|word| lower_call.contains(word));
         let in_tests = |sources: &mut Sources, file: &str, line: usize| -> bool {
             let lower = file.to_ascii_lowercase();
             ["test", "bench", "example", "fixture", "mock", "seed"].iter().any(|word| lower.contains(word))
@@ -412,14 +418,15 @@ fn candidate(
             || function.as_deref().is_some_and(|name| name.starts_with("test") || name.contains("_test") || name.contains("for_tests"));
         let key = crate::jwt::literal_key(sink_arg.as_deref().unwrap_or_default())
             .or_else(|| literal_line.split_once('=').and_then(|(_, value)| crate::jwt::literal_key(value.trim().trim_end_matches(';'))));
-        let usable = key.as_ref().is_some_and(|key| key.len() >= 8 && key.iter().any(|byte| *byte != key[0]));
-        entry = Entry { kind: "credential".to_string(), ..Entry::default() };
+        let minimum = if sets_password { 4 } else { 8 };
+        let usable = key.as_ref().is_some_and(|key| key.len() >= minimum && key.iter().any(|byte| *byte != key[0]));
+        entry = Entry { kind: if sets_password { "default-password" } else { "credential" }.to_string(), ..Entry::default() };
         undrivable = if !sink_location.in_source_root {
             undrivable
         } else if test_code {
             Some("a hard-coded value in test, example or seed code is not a key the program runs with".to_string())
-        } else if !signs_tokens {
-            Some("a hard-coded value that signs none of the program's tokens is a property of the code; no request to the application demonstrates it".to_string())
+        } else if !signs_tokens && !sets_password {
+            Some("a hard-coded value that signs none of the program's tokens and is no account's password is a property of the code; no request to the application demonstrates it".to_string())
         } else if !usable {
             Some("the hard-coded value is not a key literal the verifier can read (a buffer filled later, an empty or short value)".to_string())
         } else {

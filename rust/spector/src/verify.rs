@@ -670,6 +670,7 @@ fn run_group(
         let prefixed: Option<Candidate>;
         let mut session = Session::new(sandbox.as_mut(), candidate, progress, "original");
         session.root = Some(root.to_path_buf());
+        session.plan = signin_plan.clone();
         // A hard-coded signing key is attacked without credentials: no remedy signs in for it.
         let keyless = exploit::family_of(candidate) == Ok(crate::classes::Family::Credential);
         // An MCP tool is called within a session the server hands out.

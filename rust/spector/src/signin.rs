@@ -802,6 +802,37 @@ fn login_requests(step: &Step, account: &Account, use_email: bool, csrf: &Csrf, 
 /// First-run passwords programs ship and expect their operator to change, the empty one for a
 /// first start that accepts any password.
 const DEFAULT_PASSWORDS: &[&str] = &["admin", "123456", "password", "changeme", "admin123", ""];
+/// Signs in as `username` with `password` through the plan's login: the session's headers,
+/// `None` when the login refuses them, an error when it limits attempts (429).
+pub fn login_as(sandbox: &mut dyn Sandbox, plan: &Plan, username: &str, password: &str) -> Result<Option<Vec<(String, String)>>, String> {
+    let csrf = fetch_csrf(sandbox, &plan.login);
+    let email = if username.contains('@') { username.to_string() } else { format!("{username}@example.com") };
+    let account = Account { username: username.to_string(), email, password: password.to_string() };
+    for use_email in [false, true] {
+        for spec in login_requests(&plan.login, &account, use_email, &csrf, false) {
+            match tried(sandbox, &spec) {
+                Tried::Session(session) => return Ok(Some(with_csrf(session, &csrf))),
+                Tried::Limited => return Err(format!("the login {} limits sign-in attempts (429)", plan.login.path)),
+                Tried::Refused(..) => {}
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The usernames worth trying with a default password: those the source names, then the
+/// common first accounts.
+pub fn default_usernames(plan: &Plan) -> Vec<String> {
+    let mut names: Vec<String> = plan.defaults.iter().map(|(username, _)| username.clone()).collect();
+    for fixed in ["admin", "administrator", "root", "operator"] {
+        if !names.iter().any(|name| name == fixed) {
+            names.push(fixed.to_string());
+        }
+    }
+    names.truncate(4);
+    names
+}
+
 /// The most default accounts from the source tried, a login that counts failures in mind.
 const MAX_SOURCE_DEFAULTS: usize = 4;
 
