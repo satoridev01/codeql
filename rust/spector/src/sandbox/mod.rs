@@ -141,6 +141,13 @@ pub trait Sandbox {
     /// Replaces one source file (relative to the repository root) for the next build.
     fn update_source(&mut self, file: &str, content: &str) -> Result<(), StageError>;
 
+    /// Whether every variant runs from the one source tree (a program a plan starts from its
+    /// sources, not a binary kept per variant): switching variants then means writing the
+    /// variant's source back and building it again.
+    fn variants_share_source(&self) -> bool {
+        false
+    }
+
     /// Starts `variant` with a fresh copy of the source tree as its working state, and
     /// returns once it accepts HTTP. Any earlier instance is stopped first.
     fn start(&mut self, variant: &str) -> Result<(), StageError>;

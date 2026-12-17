@@ -152,8 +152,12 @@ pub fn fix(session: &mut Session, hit: &Attempt, poc: &Poc, target: &FixTarget, 
         // Which recipes the model was shown: what proven fixes are counted against.
         outcome.recipes = fix_recipes(&candidate.class).into_iter().map(|recipe| recipe.id).collect();
     }
-    // Whatever happened, the next candidate must find the source as verification built it.
+    // Whatever happened, the next candidate must find the source as verification built it,
+    // and, where every variant runs from that source, the original built from it again.
     let _ = session.sandbox.update_source(target.file, target.instrumented);
+    if session.sandbox.variants_share_source() {
+        let _ = session.sandbox.build("original");
+    }
     session.progress.event("fix_finished", Some(&candidate.fingerprint), Some(&outcome.outcome), Some(started.elapsed()));
     outcome
 }
@@ -300,7 +304,13 @@ fn prove(session: &mut Session, hit: &Attempt, benign: &Benign, target: &FixTarg
     session.sandbox.build("patched").map_err(stage)?;
     let mut controls = Vec::new();
 
+    let shared = session.sandbox.variants_share_source();
     for round in ["first", "second"] {
+        if round == "second" && shared {
+            // The original's source was written back for its run: the change again.
+            session.sandbox.update_source(target.file, text).map_err(stage)?;
+            session.sandbox.build("patched").map_err(stage)?;
+        }
         session.variant = "patched".to_string();
         let mut started = session.start("patched");
         // A fix that takes a setting the original did not need (a key read from configuration,
@@ -363,6 +373,11 @@ fn prove(session: &mut Session, hit: &Attempt, benign: &Benign, target: &FixTarg
             // Back to the original: the exploit must work again, or something other than
             // the change (state the first run left behind) stopped it.
             session.variant = "original".to_string();
+            if shared {
+                // One source tree for every variant: the original is the instrumented file.
+                session.sandbox.update_source(target.file, target.instrumented).map_err(stage)?;
+                session.sandbox.build("original").map_err(stage)?;
+            }
             session.start("original").map_err(stage)?;
             let again = exploit::attempt(session, &hit.shape).map_err(|stop| format!("the exploit could not be replayed on the original source: {}", describe(&stop)))?;
             if !(again.effect && again.bound) {

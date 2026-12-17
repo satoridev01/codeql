@@ -985,6 +985,12 @@ impl Sandbox for DockerSandbox {
         )))
     }
 
+    fn variants_share_source(&self) -> bool {
+        // A planned program starts from its source tree (`/src` copied to `/app`); only its
+        // start script is kept per variant.
+        self.target.launch.plan.is_some()
+    }
+
     fn update_source(&mut self, file: &str, content: &str) -> Result<(), StageError> {
         self.ensure_networks()?;
         self.load_source()?;
