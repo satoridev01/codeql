@@ -34,7 +34,7 @@ pub fn initialize(endpoint: &str, headers: &[(String, String)]) -> RequestSpec {
         endpoint,
         serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "rustspector", "version": "1"}}
+            "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "codeql-spector", "version": "1"}}
         }),
         headers,
     )

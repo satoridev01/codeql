@@ -68,7 +68,7 @@ def run(options: Any, *, client: Optional[github.GitHubClient], satori_client: O
     """Every check of a pass with `options` (a `pipeline.Options`)."""
     report = Report()
     scanner = util.run([options.scanner, "--version"], timeout=30)
-    report.add("rustspector", scanner.ok, scanner.stdout.strip() or util.tail(scanner.stderr, 1) or "does not run")
+    report.add("codeql-spector", scanner.ok, scanner.stdout.strip() or util.tail(scanner.stderr, 1) or "does not run")
     doctor = util.run([options.scanner, "doctor"], timeout=180)
     engine = next((line for line in doctor.stdout.splitlines() if " codeql:" in line), "")
     report.add("codeql", engine.startswith("ok"), engine.split("codeql:", 1)[-1].strip()

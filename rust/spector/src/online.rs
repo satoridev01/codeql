@@ -1,4 +1,4 @@
-//! `rustspector online`: the autonomous research pass.
+//! `codeql-spector online`: the autonomous research pass.
 //!
 //! The controller is a Python program (`online/rsonline`), embedded in this binary and
 //! unpacked into a private directory when a pass starts. It discovers repositories, runs
@@ -74,7 +74,7 @@ fn python() -> Result<&'static str> {
             }
         }
     }
-    bail!("`rustspector online` needs Python 3.9 or newer on PATH")
+    bail!("`codeql-spector online` needs Python 3.9 or newer on PATH")
 }
 
 pub fn run(args: &[String]) -> Result<u8> {

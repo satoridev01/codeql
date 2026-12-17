@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const TOOL_NAME: &str = "rustspector";
+pub const TOOL_NAME: &str = "codeql";
 pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const ADAPTER_NAME: &str = "codeql-rust";
 

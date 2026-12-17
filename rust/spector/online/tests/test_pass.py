@@ -267,7 +267,7 @@ class PassTests(unittest.TestCase):
         self.assertEqual([issue["status"] for issue in execution["issues"]], ["TP"])
         tags = execution["tags"]
         self.assertEqual(tags["campaign"], "verified_research")
-        self.assertEqual(tags["tool"], "rustspector")
+        self.assertEqual(tags["tool"], "codeql")
         self.assertEqual(tags["revision"], REVISION)
         self.assertEqual(tags["security_advisories"], "disabled")
         self.assertIn("dev@project.dev", tags["repository_contact_emails"])

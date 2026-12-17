@@ -381,7 +381,7 @@ pub fn install_bundle() -> Result<PathBuf> {
     let url = format!(
         "https://github.com/github/codeql-action/releases/download/codeql-bundle-v{CODEQL_VERSION}/codeql-bundle-{platform}.{format}"
     );
-    eprintln!("rustspector: downloading CodeQL {CODEQL_VERSION} ({platform}) from github.com");
+    eprintln!("codeql-spector: downloading CodeQL {CODEQL_VERSION} ({platform}) from github.com");
     let downloaded = util::run(
         Command::new("curl")
             .args(["--proto", "=https", "--tlsv1.2", "-fsSL", "--retry", "3", "-o"])

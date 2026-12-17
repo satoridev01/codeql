@@ -1,15 +1,15 @@
 [package]
-name = "rustspector"
+name = "codeql-spector"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
 publish = false
-description = "Static findings in, proven and fixed vulnerabilities out: the spector adapter that builds, exploits and fixes what CodeQL reports in Rust code."
+description = "Static findings in, proven and fixed vulnerabilities out: the spector adapter that builds, exploits and fixes what CodeQL reports."
 repository = "https://github.com/satoridev01/codeql"
 
 [[bin]]
-name = "rustspector"
+name = "codeql-spector"
 path = "src/main.rs"
 
 [dependencies]

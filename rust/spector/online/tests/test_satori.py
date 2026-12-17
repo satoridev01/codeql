@@ -360,7 +360,7 @@ class SynchronizeTest(StateCase):
         self.assertEqual((args[args.index("--visibility") + 1], args[args.index("--repo") + 1], args[-1]),
                          ("private", REPO, "--sync"))
         self.assertEqual(fake.staged["tags"], [
-            ("campaign", "verified_research"), ("tool", "rustspector"), ("repo", REPO), ("revision", REV),
+            ("campaign", "verified_research"), ("tool", "codeql"), ("repo", REPO), ("revision", REV),
             ("sync_key", out.key), ("peer_review_policy", "rustspector-peer-review")])
         self.assertEqual(fake.made("local"), 1)
         self.assertTrue(all(env["SATORI_PROFILE"] == "research" for env in fake.envs))

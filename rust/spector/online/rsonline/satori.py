@@ -43,7 +43,7 @@ from .peer_review import POLICY as PEER_REVIEW_POLICY, PUBLISHABLE, _relativize,
 
 ACCOUNT_STATUSES = frozenset({401, 402, 403})
 CAMPAIGN = "verified_research"
-TOOL = "rustspector"
+TOOL = "codeql"
 _EMPTY_LISTING = re.compile(r"^No [A-Za-z ]+ found\.?$")
 _BOX_ERROR = re.compile(r"╭─ Error ─+╮\n(.*?)╰", re.S)
 _REPOSITORY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+$")

@@ -193,7 +193,7 @@ mod tests {
         assert_eq!(finding["entry_point"]["kind"], "http");
         assert_eq!(finding["exploitation"]["outcome"], "not-reproduced");
         assert_eq!(finding["exploitation"]["tried"], 12);
-        assert_eq!(value["tool"]["name"], "rustspector");
+        assert_eq!(value["tool"]["name"], "codeql");
     }
 
     #[test]

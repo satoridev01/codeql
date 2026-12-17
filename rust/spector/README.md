@@ -1,8 +1,8 @@
-# RustSpector
+# CodeQL spector adapter (`codeql-spector`)
 
-**Static findings in, proven and fixed vulnerabilities out, for Rust.**
+**Static findings in, proven and fixed vulnerabilities out.**
 
-RustSpector takes what CodeQL reports in a Rust codebase and, for each reported flow:
+The CodeQL fork's spector adapter (formerly RustSpector) takes what CodeQL reports in a codebase (Rust today; Go, Java and the other CodeQL languages next) and, for each reported flow:
 
 1. builds the program and starts it in a disposable sandbox;
 2. exploits it from the outside, with a per-run oracle and negative controls, and binds the
@@ -22,7 +22,7 @@ This directory is the whole tool. The rest of the repository is upstream
 ## What a result looks like
 
 ```text
-$ rustspector scan . --verify=strict --fix
+$ codeql-spector scan . --verify=strict --fix
 
 [HIGH] Path traversal in GET /files: `name` reaches `std::fs::read_to_string` (CWE-22)
   src/main.rs:62  rss1-acd3cc43d7e07b10
@@ -160,7 +160,7 @@ either, the bundle's precompiled queries run.
 
 The queries and libraries in this repository are MIT-licensed. The engine that runs them, the
 CodeQL CLI, is GitHub's proprietary software. RustSpector does not redistribute it:
-`rustspector install-codeql` downloads the pinned bundle from GitHub's release and checks its
+`codeql-spector install-codeql` downloads the pinned bundle from GitHub's release and checks its
 sha256 against the value recorded in [`src/codeql.rs`](src/codeql.rs).
 
 GitHub's terms allow using the CLI to analyze a codebase only when that codebase is released
@@ -180,17 +180,17 @@ application is that, and the report records the statement.
 
 ```sh
 cargo build --release --manifest-path rust/spector/Cargo.toml
-rustspector doctor                       # what this host can do
-rustspector install-codeql               # once
+codeql-spector doctor                       # what this host can do
+codeql-spector install-codeql               # once
 
-rustspector scan PATH                                   # static only
-rustspector scan PATH --verify=strict --fix             # the whole pipeline
-rustspector scan PATH --verify=strict --format json     # what Satori's parser reads
+codeql-spector scan PATH                                   # static only
+codeql-spector scan PATH --verify=strict --fix             # the whole pipeline
+codeql-spector scan PATH --verify=strict --format json     # what Satori's parser reads
 
 # The adapter contract, in two steps:
-rustspector scan   PATH --out candidates.json
-rustspector verify PATH --candidates candidates.json --out report.json --fix
-rustspector replay PATH --report report.json --fingerprint rss1-…
+codeql-spector scan   PATH --out candidates.json
+codeql-spector verify PATH --candidates candidates.json --out report.json --fix
+codeql-spector replay PATH --report report.json --fingerprint rss1-…
 ```
 
 | Flag | Default | Meaning |
@@ -229,8 +229,8 @@ Environment, as the adapter contract names it:
 | `LLM_API_KEY`, `LLM_BASE_URL` | Endpoint for the fix model (any Anthropic-compatible one) |
 | `RUSTSPECTOR_CODEQL`, `RUSTSPECTOR_CACHE` | A CLI to use; where downloads and caches go |
 
-`rustspector clean` removes what a crashed run left in Docker; `clean --caches` also removes
-the dependency caches and the base image. Do not run it while another `rustspector` works on
+`codeql-spector clean` removes what a crashed run left in Docker; `clean --caches` also removes
+the dependency caches and the base image. Do not run it while another `codeql-spector` works on
 the same host: it removes that one's containers too.
 
 ### Scanning code nobody has reviewed
@@ -255,18 +255,18 @@ compilation cache: build the packs once and pass them with `--packs`.
 
 ```sh
 rust/spector/scripts/build-packs.sh ~/.cache/rustspector/built-packs     # about two minutes
-rustspector scan PATH --scan-runtime docker --packs ~/.cache/rustspector/built-packs
+codeql-spector scan PATH --scan-runtime docker --packs ~/.cache/rustspector/built-packs
 ```
 
 The sandbox image carries the toolchain the extractor asks for (`EXTRACTOR_TOOLCHAIN` in
 `src/codeql.rs`, checked against `rust/extractor/src/toolchain.rs` by a test) with the
-standard library's sources; `rustspector base-image` builds the image ahead of time.
+standard library's sources; `codeql-spector base-image` builds the image ahead of time.
 
 ## Autonomous online research
 
 ```sh
-rustspector online --preflight      # every account and tool, and how to fix what is missing
-rustspector online                  # a pass, with the dashboard
+codeql-spector online --preflight      # every account and tool, and how to fix what is missing
+codeql-spector online                  # a pass, with the dashboard
 ```
 
 `online` discovers public Rust repositories pushed during the last 24 hours (`--since`),
@@ -304,12 +304,12 @@ profile (`--satori-profile` or `SATORI_PROFILE`). Every pass runs the preflight 
 refuses to start when a check fails.
 
 ```sh
-rustspector online --since 3d --packs DIR --satori-sync --satori-profile NAME --out STATE
-rustspector online --watch  --out STATE     # the dashboard of that pass, from another terminal
-rustspector online --status --out STATE     # the same numbers as text (--scope 1h, --json)
-rustspector online --stop   --out STATE     # a graceful stop: work in flight drains
-rustspector online --repo OWNER/NAME        # this repository instead of a search (repeatable)
-rustspector online --repos FILE             # one per line
+codeql-spector online --since 3d --packs DIR --satori-sync --satori-profile NAME --out STATE
+codeql-spector online --watch  --out STATE     # the dashboard of that pass, from another terminal
+codeql-spector online --status --out STATE     # the same numbers as text (--scope 1h, --json)
+codeql-spector online --stop   --out STATE     # a graceful stop: work in flight drains
+codeql-spector online --repo OWNER/NAME        # this repository instead of a search (repeatable)
+codeql-spector online --repos FILE             # one per line
 ```
 
 A named repository goes through the same stages as a discovered one, with the same filters

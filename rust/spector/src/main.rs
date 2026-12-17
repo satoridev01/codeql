@@ -50,7 +50,7 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_ENGINE: u8 = 3;
 
 #[derive(Parser)]
-#[command(name = "rustspector", version, about = "Builds, exploits and fixes what CodeQL reports in Rust code")]
+#[command(name = "codeql-spector", version, about = "Builds, exploits and fixes what CodeQL reports")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -69,7 +69,7 @@ enum Commands {
     /// Research recently pushed public repositories autonomously
     #[command(disable_help_flag = true)]
     Online {
-        /// Options of the online controller (`rustspector online --help` lists them)
+        /// Options of the online controller (`codeql-spector online --help` lists them)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -294,7 +294,7 @@ fn main() -> ExitCode {
         Ok(Ok(code)) => code,
         Ok(Err(_)) => ExitCode::from(EXIT_ENGINE),
         Err(error) => {
-            eprintln!("rustspector: could not start: {error}");
+            eprintln!("codeql-spector: could not start: {error}");
             ExitCode::from(EXIT_ENGINE)
         }
     }
@@ -331,10 +331,10 @@ fn run() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             if error.downcast_ref::<RuntimeUnavailable>().is_some() || error.downcast_ref::<Usage>().is_some() {
-                eprintln!("rustspector: {error}");
+                eprintln!("codeql-spector: {error}");
                 return ExitCode::from(EXIT_USAGE);
             }
-            eprintln!("rustspector: {error:#}");
+            eprintln!("codeql-spector: {error:#}");
             ExitCode::from(EXIT_ENGINE)
         }
     }
@@ -508,7 +508,7 @@ fn scan(args: ScanArgs) -> Result<u8> {
     let incomplete = !file.complete && !args.allow_incomplete;
     let report = match args.verify {
         Some(_) if incomplete => {
-            eprintln!("rustspector: the analysis is incomplete, so verification was skipped (pass --allow-incomplete to verify what was found)");
+            eprintln!("codeql-spector: the analysis is incomplete, so verification was skipped (pass --allow-incomplete to verify what was found)");
             verify::unverified(&root, &file)
         }
         Some(mode) => {
@@ -666,7 +666,7 @@ fn doctor() -> u8 {
         "codeql",
         match &engine {
             Some(engine) => Ok(format!("{} at {}", engine.version, engine.binary.display())),
-            None => Err(format!("not found; `rustspector install-codeql` downloads {}", codeql::CODEQL_VERSION)),
+            None => Err(format!("not found; `codeql-spector install-codeql` downloads {}", codeql::CODEQL_VERSION)),
         },
     );
     if let Some(note) = engine.as_ref().and_then(|engine| engine.version_note()) {

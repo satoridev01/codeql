@@ -44,7 +44,7 @@ def parser() -> argparse.ArgumentParser:
     actions.add_argument("--version", action="version", version="rustspector online %s" % VERSION)
 
     p.add_argument("--out", default=DEFAULT_OUT, help="state directory: lock, events, ledger, reports and logs (default %(default)s)")
-    p.add_argument("--scanner", default=os.environ.get("RUSTSPECTOR_BINARY") or "rustspector", help=argparse.SUPPRESS)
+    p.add_argument("--scanner", default=os.environ.get("RUSTSPECTOR_BINARY") or "codeql-spector", help=argparse.SUPPRESS)
     p.add_argument("--no-tui", action="store_true", help="print plain lines instead of the dashboard")
     p.add_argument("--json", action="store_true", help="with --status or --preflight: print JSON")
     p.add_argument("--scope", default="last", help="with --status: last (pass), all, or a number of hours such as 1h (default %(default)s)")
