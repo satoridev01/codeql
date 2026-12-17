@@ -55,7 +55,12 @@ impl BuildPlan {
 
     /// The working directory, relative to the repository root, `""` for the root.
     pub fn relative_workdir(&self) -> String {
-        self.workdir.trim_start_matches("./").trim_matches('/').trim_start_matches('.').to_string()
+        let mut path = self.workdir.trim();
+        while let Some(rest) = path.strip_prefix("./") {
+            path = rest;
+        }
+        let path = path.trim_end_matches('/');
+        if path == "." { String::new() } else { path.to_string() }
     }
 }
 
@@ -85,7 +90,8 @@ pub fn parse(reply: &str) -> Option<BuildPlan> {
         && plan.fetch.iter().chain(&plan.build).all(|command| plain(command, 600))
         && plain(&plan.start, 400)
         && !plan.fetch.iter().chain(&plan.build).chain(std::iter::once(&plan.start)).any(|command| command.contains("sudo "))
-        && !workdir.contains("..")
+        && !plan.workdir.contains("..")
+        && !workdir.starts_with('/')
         && workdir.len() <= 200;
     accepted.then_some(plan)
 }

@@ -1776,6 +1776,7 @@ mod tests {
             workspace_dir: "lab".to_string(),
             dependency_digest: String::new(),
             has_lockfile: false,
+            plan: None,
         };
         let said = "Error: failed to read configuration config/app.toml: No such file or directory (os error 2)";
         assert_eq!(directory_of_missing_file(said, &root, &launch).as_deref(), Some("lab"));
@@ -1864,6 +1865,7 @@ mod tests {
             workspace_dir: String::new(),
             dependency_digest: String::new(),
             has_lockfile: false,
+            plan: None,
         };
         let message = "Error: tidak bisa membaca config.toml\n\nCaused by:\n    No such file or directory (os error 2)";
         assert_eq!(config_from_example(message, &root, &launch, &[]), Some(("server/config.toml".to_string(), "port = 8080\n".to_string())));
@@ -1905,6 +1907,7 @@ mod tests {
             workspace_dir: String::new(),
             dependency_digest: String::new(),
             has_lockfile: false,
+            plan: None,
         };
         let message = "thread 'main' (9) panicked at backend/src/config.rs:4:36:\nUnable to create database directory!: Os { code: 30, kind: ReadOnlyFilesystem, message: \"Read-only file system\" }";
         assert_eq!(writable_from_source(message, &root, &launch), vec!["/data"]);
