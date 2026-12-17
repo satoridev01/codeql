@@ -30,7 +30,8 @@ from .discover import RepoCandidate
 #: Classes the adapter has an oracle for; a candidate of another class is reported, not driven.
 DRIVEN_CLASSES = frozenset({"path-traversal", "command-injection", "sql-injection", "ssrf", "log-injection", "xss",
                             "uncontrolled-allocation", "deserialization", "hardcoded-cryptographic-value",
-                            "code-injection"})
+                            "code-injection", "url-redirection", "header-injection", "stack-trace-exposure",
+                            "cors-misconfiguration"})
 #: Entry kinds the adapter drives: an HTTP route, an MCP tool at its endpoint, the program itself
 #: for a hard-coded key or default password (no route of their own), and a request a model
 #: recovers before the attack, in a language whose routes the adapter does not read itself.

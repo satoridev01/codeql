@@ -154,6 +154,51 @@
       "not_when": "the set of operations cannot be listed",
       "change": "Map the value to an operation through a fixed table of allowed names, and call the operation with the other values as arguments. Refuse a name outside the table instead of evaluating it.",
       "example": "import operator\n\nOPERATIONS = {\"add\": operator.add, \"sub\": operator.sub, \"mul\": operator.mul}\n\ndef apply(name: str, left: float, right: float) -> float:\n    if name not in OPERATIONS:\n        raise ValueError(\"unknown operation\")\n    return OPERATIONS[name](left, right)\n"
+    },
+    {
+      "id": "redirect-relative-path-only",
+      "class": "url-redirection",
+      "language": "Python",
+      "when": "the redirect target is meant to be a page of the same site (a `next` or return URL)",
+      "not_when": "the route exists to send users to other sites, where an allow-list of hosts applies",
+      "change": "Accept the target only as a relative path that starts with a single `/` and not `//` or `/\\\\`, with no scheme; otherwise redirect to a fixed page of the site.",
+      "example": "def safe_next(target: str) -> str:\n    if target.startswith('/') and not target.startswith(('//', '/\\\\')) and ':' not in target.split('/', 2)[1]:\n        return target\n    return '/'\n"
+    },
+    {
+      "id": "redirect-host-allow-list",
+      "class": "url-redirection",
+      "language": "Python",
+      "when": "the route redirects to other sites, but only to known ones",
+      "not_when": "every target is a page of the same site",
+      "change": "Parse the target, require an http or https scheme and a host that is exactly one of a fixed list, and refuse everything else.",
+      "example": "from urllib.parse import urlsplit\n\nALLOWED = {'docs.example.com', 'status.example.com'}\n\ndef allowed(target: str) -> bool:\n    parts = urlsplit(target)\n    return parts.scheme in ('http', 'https') and parts.hostname in ALLOWED\n"
+    },
+    {
+      "id": "header-refuse-line-breaks",
+      "class": "header-injection",
+      "language": "Python",
+      "when": "a request value is written into a response header",
+      "not_when": "the header value is fixed",
+      "change": "Refuse the value when it contains CR or LF (or any control character) before it is written into the header; never strip them silently into a different value.",
+      "example": "def header_value(value: str) -> str:\n    if any(ord(c) < 32 or ord(c) == 127 for c in value):\n        raise ValueError('control character in header value')\n    return value\n"
+    },
+    {
+      "id": "error-generic-answer",
+      "class": "stack-trace-exposure",
+      "language": "Python",
+      "when": "a handler returns an exception's text or trace to the client",
+      "not_when": "the endpoint is a development tool that is never deployed",
+      "change": "Log the exception with its trace on the server and answer a generic message with an identifier the operator can find in the log; the trace never goes into the response.",
+      "example": "import logging, uuid\n\ndef failed(error: Exception):\n    reference = uuid.uuid4().hex[:12]\n    logging.exception('request failed (%s)', reference)\n    return {'error': 'internal error', 'reference': reference}, 500\n"
+    },
+    {
+      "id": "cors-origin-allow-list",
+      "class": "cors-misconfiguration",
+      "language": "JavaScript",
+      "when": "the cross-origin policy reflects the request's Origin or allows any origin",
+      "not_when": "the API is public, returns no user data and sends no credentials, where `*` without credentials is acceptable",
+      "change": "Compare the request's Origin exactly against a fixed list of trusted origins and answer Access-Control-Allow-Origin only for those; never reflect the Origin and never allow `null` with credentials.",
+      "example": "const TRUSTED = new Set(['https://app.example.com']);\napp.use(cors({ origin: (origin, done) => done(null, TRUSTED.has(origin)), credentials: true }));\n"
     }
   ]
 }
