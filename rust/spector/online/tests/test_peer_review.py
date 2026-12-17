@@ -119,13 +119,13 @@ class CheckoutCase(unittest.TestCase):
 
 class ContractTest(unittest.TestCase):
     def test_policy_decisions_and_reviewer_defaults(self):
-        self.assertEqual(PR.POLICY, "rustspector-peer-review")
+        self.assertEqual(PR.POLICY, "codeql-peer-review")
         self.assertEqual(PR.PUBLISHABLE, {"publish_fixed", "publish_unfixed"})
         self.assertEqual(PR.DECISIONS, PR.PUBLISHABLE | {"retry_fix", "hold_inconclusive", "delete_false_positive"})
         config = PeerReviewConfig()
         self.assertEqual((config.model, config.reasoning_effort, config.timeout_s), ("claude-opus-5-5", "medium", 600.0))
         self.assertEqual(config.describe(), {"model": "claude-opus-5-5", "reasoning_effort": "medium",
-                                             "policy": "rustspector-peer-review"})
+                                             "policy": "codeql-peer-review"})
         for bad in (0, -1):
             with self.assertRaises(ValueError):
                 PeerReviewConfig(timeout_s=bad)
@@ -154,7 +154,7 @@ class StagingTest(CheckoutCase):
                          ("src/main.rs", "src/main.rs", "src/main.rs"))
         self.assertNotIn(str(self.checkout), json.dumps(bundle.evidence))
         self.assertNotIn(str(self.checkout), bundle.prompt)
-        self.assertEqual(bundle.evidence["policy"], "rustspector-peer-review")
+        self.assertEqual(bundle.evidence["policy"], "codeql-peer-review")
         self.assertEqual((bundle.evidence["repository"], bundle.evidence["revision"]), (REPO, REV))
         self.assertEqual(bundle.evidence["finding_fingerprint"], raw["fingerprint"])
         self.assertEqual(len(bundle.evidence["source_contexts"]), 1)
@@ -293,7 +293,7 @@ class PromptTest(CheckoutCase):
     def test_the_prompt_names_the_identity_the_role_and_the_rules(self):
         bundle = self.bundle()
         prompt = bundle.prompt
-        self.assertTrue(prompt.startswith("You are the final adjudicator for one RustSpector finding.\n"))
+        self.assertTrue(prompt.startswith("You are the final adjudicator for one CodeQL finding.\n"))
         self.assertIn("Expected repository: %s\n" % REPO, prompt)
         self.assertIn("MUST be exactly this revision and nothing else: %s\n" % REV, prompt)
         self.assertIn("Expected finding fingerprint: rss1-acd3cc43d7e07b10\n", prompt)

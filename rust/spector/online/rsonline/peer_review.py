@@ -38,7 +38,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 from . import util
 from .claude import ClaudeCLI, LLMError, LLMUnavailable
 
-POLICY = "rustspector-peer-review"
+POLICY = "codeql-peer-review"
 DECISIONS = frozenset({"publish_fixed", "publish_unfixed", "retry_fix", "hold_inconclusive",
                        "delete_false_positive"})
 PUBLISHABLE = frozenset({"publish_fixed", "publish_unfixed"})
@@ -217,7 +217,7 @@ def review_prompt(bundle: ReviewBundle) -> str:
     # spelled with a JSON escape here, so the block ends only where the controller ends it
     for delimiter in (_EVIDENCE_BEGIN, _EVIDENCE_END):
         evidence_text = evidence_text.replace(delimiter, "\\u003c" + delimiter[1:])
-    return """You are the final adjudicator for one RustSpector finding.
+    return """You are the final adjudicator for one CodeQL finding.
 
 Expected repository: {repository}
 The final `reviewed_commit` field MUST be exactly this revision and nothing else: {revision}

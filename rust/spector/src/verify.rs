@@ -1355,7 +1355,7 @@ pub(crate) fn start_remedy(message: &str, used: usize, provided: &[services::Ser
     } else if name.ends_with("_PORT") {
         "8080".to_string()
     } else {
-        "rustspector-placeholder-0123456789abcdef".to_string()
+        "codeql-placeholder-0123456789abcdef".to_string()
     };
     Some((name, value))
 }
@@ -2130,7 +2130,7 @@ mod tests {
     fn remedies_only_a_named_missing_variable() {
         let (key, value) = start_remedy("thread 'main' panicked: JWT_SECRET must be set: NotPresent", 0, &[]).unwrap();
         assert_eq!(key, "JWT_SECRET");
-        assert!(value.starts_with("rustspector-placeholder"));
+        assert!(value.starts_with("codeql-placeholder"));
         let (key, value) = start_remedy("environment variable not found: DATABASE_URL", 0, &[]).unwrap();
         assert_eq!((key.as_str(), value.as_str()), ("DATABASE_URL", "sqlite::memory:"));
         assert!(start_remedy("Address already in use (os error 98)", 0, &[]).is_none());

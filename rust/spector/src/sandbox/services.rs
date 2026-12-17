@@ -439,7 +439,7 @@ mysql = "25"
         let mut environment = vec![
             ("DATABASE_URL".to_string(), "postgres://app:secret@localhost:5432/app_dev".to_string()),
             ("CACHE".to_string(), "redis://127.0.0.1:6379".to_string()),
-            ("JWT_SECRET".to_string(), "rustspector-placeholder".to_string()),
+            ("JWT_SECRET".to_string(), "codeql-placeholder".to_string()),
         ];
         apply(&[Service::Postgres, Service::Redis], &mut environment);
         let value = |key: &str| environment.iter().find(|(known, _)| known == key).map(|(_, value)| value.clone());
@@ -447,7 +447,7 @@ mysql = "25"
         assert_eq!(value("CACHE").as_deref(), Some("redis://spector-redis:6379/0"));
         assert_eq!(value("REDIS_URL").as_deref(), Some("redis://spector-redis:6379/0"));
         assert_eq!(value("PGHOST").as_deref(), Some("spector-postgres"));
-        assert_eq!(value("JWT_SECRET").as_deref(), Some("rustspector-placeholder"));
+        assert_eq!(value("JWT_SECRET").as_deref(), Some("codeql-placeholder"));
         assert_eq!(environment.iter().filter(|(key, _)| key == "DATABASE_URL").count(), 1);
 
         let mut only_mysql = Vec::new();

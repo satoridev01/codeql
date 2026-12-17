@@ -309,9 +309,9 @@ mod tests {
             ("src/auth.rs".to_string(), "const JWT_KEY: &str = \"hunter2-jwt\";\nfn keys() { let a = DecodingKey::from_secret(JWT_KEY.as_bytes()); let b = EncodingKey::from_secret(b\"inline-secret\"); }\n".to_string()),
             ("src/config.rs".to_string(), "let s = std::env::var(\"APP_SECRET\").unwrap_or_else(|_| \"dev-secret\".to_string());\nlet t = std::env::var(\"JWT_SECRET\").unwrap_or(\"ignored\");\n".to_string()),
         ];
-        let settings = vec![("JWT_SECRET".to_string(), "rustspector-placeholder-0123456789abcdef".to_string()), ("PORT".to_string(), "8080".to_string())];
+        let settings = vec![("JWT_SECRET".to_string(), "codeql-placeholder-0123456789abcdef".to_string()), ("PORT".to_string(), "8080".to_string())];
         let found = secrets(&sources, &settings);
-        assert_eq!(found, vec!["hunter2-jwt", "inline-secret", "rustspector-placeholder-0123456789abcdef", "dev-secret"]);
+        assert_eq!(found, vec!["hunter2-jwt", "inline-secret", "codeql-placeholder-0123456789abcdef", "dev-secret"]);
     }
 
     #[test]

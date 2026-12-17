@@ -379,7 +379,7 @@ pub fn example_env(root: &Path, dir: &str) -> Vec<(String, String)> {
             }
             let value = value.trim().trim_matches('"').trim_matches('\'');
             let value = if value.is_empty() || value.contains("<") || value.to_ascii_lowercase().contains("changeme") {
-                "rustspector-placeholder".to_string()
+                "codeql-placeholder".to_string()
             } else {
                 value.to_string()
             };
@@ -514,8 +514,8 @@ mod tests {
         write(&root, ".env.example", "# comment\nDATABASE_URL=sqlite://data.db\nexport JWT_SECRET=\nAPI_KEY=<your key>\nbad key=1\n");
         let variables = example_env(&root, "");
         assert_eq!(variables[0], ("DATABASE_URL".to_string(), "sqlite://data.db".to_string()));
-        assert_eq!(variables[1].1, "rustspector-placeholder");
-        assert_eq!(variables[2].1, "rustspector-placeholder");
+        assert_eq!(variables[1].1, "codeql-placeholder");
+        assert_eq!(variables[2].1, "codeql-placeholder");
         assert_eq!(variables.len(), 3);
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -111,7 +111,7 @@ pub fn relay(host: &str, method: &str, path: &str) -> Option<Relay> {
             "--header",
             &format!("X-Satori-Original-Method: {}", if method.is_empty() { "GET" } else { method.as_str() }),
             "--user-agent",
-            "RustSpector relay of a request made by the application in its isolated sandbox",
+            "CodeQL relay of a request made by the application in its isolated sandbox",
             &url,
         ]),
         None,

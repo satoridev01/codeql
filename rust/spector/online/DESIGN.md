@@ -125,7 +125,7 @@ starts at the last `run_started`.
   `LLMError`, `LLMUnavailable`; a process-wide gate that pauses calls at a usage limit.
 
 ### peer_review.py
-- `POLICY = "rustspector-peer-review"`, `PUBLISHABLE`, `PeerReviewConfig(model, reasoning_effort, timeout_s)`,
+- `POLICY = "codeql-peer-review"`, `PUBLISHABLE`, `PeerReviewConfig(model, reasoning_effort, timeout_s)`,
   `prepare_review_bundle(*, subject, repository, revision, finding, config=None, root=None, precedents=None)`,
   `run_peer_review(bundle, config=None, cli=None) -> PeerReviewRun`, `validate_verdict`, `reviewed_finding(finding, verdict)`.
 

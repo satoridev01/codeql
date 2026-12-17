@@ -494,7 +494,7 @@ class SyncResult:
 #: option `--json` is read by its verification-aware parser, the one that keeps the exploit
 #: verdict, the reproduction and the proven fix of each finding. The report RustSpector
 #: writes has the shape that parser reads, so the replay carries that word in its name.
-REPLAY_NAME = "rustspector-jsspector-compat"
+REPLAY_NAME = "codeql-jsspector-compat"
 #: The name of the playbook of every execution: the tool, as the Satori catalog names it.
 PLAYBOOK_NAME = "CodeQL"
 #: Tags the synchronization sets itself; an extra tag may not replace one (the last
@@ -586,7 +586,7 @@ def synchronize(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
                 data["pending"][key] = {"repository": repository, "revision": revision, "fingerprints": fingerprints,
                                         "queued_at": util.iso()}
             state.update(mark_pending)
-            with tempfile.TemporaryDirectory(prefix="rustspector-satori-sync-") as temporary:
+            with tempfile.TemporaryDirectory(prefix="codeql-satori-sync-") as temporary:
                 _stage(report, Path(temporary), build)
                 client.local_sync(Path(temporary), repository, tags)
 

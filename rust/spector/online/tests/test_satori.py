@@ -291,10 +291,10 @@ class StageTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
 
     def test_the_playbook_replays_the_report_through_a_command_satori_recognizes(self):
-        self.assertEqual(satori.REPLAY_NAME, "rustspector-jsspector-compat")
-        self.assertEqual(playbook_commands(Path("/x/rustspector-jsspector-compat")),
-                         ["/x/rustspector-jsspector-compat scan --json ."])
-        command = playbook_commands(Path("/tmp/rustspector-satori-sync-abc") / satori.REPLAY_NAME)[0]
+        self.assertEqual(satori.REPLAY_NAME, "codeql-jsspector-compat")
+        self.assertEqual(playbook_commands(Path("/x/codeql-jsspector-compat")),
+                         ["/x/codeql-jsspector-compat scan --json ."])
+        command = playbook_commands(Path("/tmp/codeql-satori-sync-abc") / satori.REPLAY_NAME)[0]
         # what Satori looks for in a command line to choose its verification-aware parser
         self.assertRegex(command, re.compile(r"\bjsspector\b", re.I))
         self.assertRegex(command, re.compile(r"--json\b", re.I))
@@ -305,8 +305,8 @@ class StageTest(unittest.TestCase):
         stage = Path(self.tmp.name)
         report = {"tool": {"name": "rustspector"}, "findings": [{"fingerprint": "rss1-1", "title": "naïve \"quote\""}]}
         satori._stage(report, stage, "0.1.0+5a863f0")
-        self.assertEqual(sorted(os.listdir(str(stage))), [".satori.yml", "report.json", "rustspector-jsspector-compat"])
-        replay = stage / "rustspector-jsspector-compat"
+        self.assertEqual(sorted(os.listdir(str(stage))), [".satori.yml", "codeql-jsspector-compat", "report.json"])
+        replay = stage / "codeql-jsspector-compat"
         self.assertEqual((stage / ".satori.yml").read_text(encoding="utf-8"),
                          'settings:\n  name: "CodeQL"\n'
                          'test:\n  run:\n    - "%s scan --json ."\n' % replay)
@@ -362,17 +362,17 @@ class SynchronizeTest(StateCase):
                          ("private", REPO, "--sync"))
         self.assertEqual(fake.staged["tags"], [
             ("campaign", "verified_research"), ("tool", "codeql"), ("repo", REPO), ("revision", REV),
-            ("sync_key", out.key), ("peer_review_policy", "rustspector-peer-review")])
+            ("sync_key", out.key), ("peer_review_policy", "codeql-peer-review")])
         self.assertEqual(fake.made("local"), 1)
         self.assertTrue(all(env["SATORI_PROFILE"] == "research" for env in fake.envs))
 
         # what Satori ran: the proven report, replayed
-        self.assertTrue(os.path.basename(fake.staged["stage"]).startswith("rustspector-satori-sync-"))
+        self.assertTrue(os.path.basename(fake.staged["stage"]).startswith("codeql-satori-sync-"))
         self.assertFalse(os.path.exists(fake.staged["stage"]))          # the stage is removed afterwards
-        self.assertEqual(fake.staged["files"], [".satori.yml", "report.json", "rustspector-jsspector-compat"])
+        self.assertEqual(fake.staged["files"], [".satori.yml", "codeql-jsspector-compat", "report.json"])
         self.assertIn('  name: "CodeQL"\n', fake.staged["playbook"])
         self.assertEqual(len(fake.staged["commands"]), 1)
-        self.assertTrue(fake.staged["commands"][0].endswith("/rustspector-jsspector-compat scan --json ."))
+        self.assertTrue(fake.staged["commands"][0].endswith("/codeql-jsspector-compat scan --json ."))
         report = fake.staged["report"]
         self.assertEqual([f["fingerprint"] for f in report["findings"]], ["rss1-1", "rss1-2"])
         self.assertEqual([f["file"] for f in report["findings"]], ["src/main.rs", "src/main.rs"])
@@ -438,7 +438,7 @@ class SynchronizeTest(StateCase):
         out = self.sync(fake, finding(), build="0.1.0+5a863f0",
                         extra_tags=[("security_advisories", "enabled"), ("run", "20261215T120000Z-abc123")])
         self.assertTrue(out.success)
-        self.assertEqual(fake.staged["tags"][5:], [("peer_review_policy", "rustspector-peer-review"),
+        self.assertEqual(fake.staged["tags"][5:], [("peer_review_policy", "codeql-peer-review"),
                                                    ("scanner_build", "0.1.0+5a863f0"),
                                                    ("security_advisories", "enabled"),
                                                    ("run", "20261215T120000Z-abc123")])
