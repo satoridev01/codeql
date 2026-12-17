@@ -175,10 +175,7 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
                     let found = match crate::language::Language::detect(root) {
                         crate::language::Language::Go => crate::project::go_launch_for(root, &candidate.sink.file),
                         crate::language::Language::Rust => workspace.launch_for(root, &candidate.sink.file),
-                        other => Err(format!(
-                            "no build recipe for {} programs yet: the sandbox cannot build and start this one",
-                            other.codeql()
-                        )),
+                        other => planned_launch(root, other, options),
                     };
                     match found {
                         Ok(launch) => match groups.iter_mut().find(|(known, _)| *known == launch) {
@@ -222,6 +219,32 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
         findings.push(finding(root, candidate.clone(), verdict.exploitation, verdict.fix));
     }
     Ok(Report { tool: Tool::current(), git: file.git.clone(), complete: file.complete, notes, findings })
+}
+
+/// The program of a language no deterministic recipe builds: one the build agent planned, from
+/// the repository's manifests, container recipes and README, once per repository.
+fn planned_launch(root: &Path, language: crate::language::Language, options: &VerifyOptions) -> Result<Launch, String> {
+    static PLANNED: std::sync::OnceLock<Result<Launch, String>> = std::sync::OnceLock::new();
+    PLANNED
+        .get_or_init(|| {
+            let Some(model) = options.fix.as_ref().filter(|fix| fix.llm) else {
+                return Err(format!("no build recipe for {} programs, and no model to plan one", language.codeql()));
+            };
+            let plan = crate::build_agent::plan(root, None, model)
+                .ok_or_else(|| format!("the build agent wrote no plan the sandbox would run for this {} program", language.codeql()))?;
+            let digest = util::sha256_hex(serde_json::to_string(&plan).unwrap_or_default().as_bytes());
+            let workdir = plan.relative_workdir();
+            Ok(Launch {
+                package: format!("{}-program", language.codeql()),
+                bin: "planned".to_string(),
+                package_dir: workdir.clone(),
+                workspace_dir: workdir,
+                dependency_digest: digest,
+                has_lockfile: false,
+                plan: Some(plan),
+            })
+        })
+        .clone()
 }
 
 /// The group of each drivable candidate: the first candidate (in `drivable`'s order) of the same
@@ -417,6 +440,13 @@ fn run_group(
             "the program's own account and access-token settings were seeded with sandbox values: {}",
             seeds.iter().map(|(name, _)| format!("`{name}`")).collect::<Vec<_>>().join(", ")
         ));
+    }
+    // A build agent's plan names settings the program needs.
+    if let Some(plan) = &launch.plan {
+        for (name, value) in &plan.env {
+            example_env.retain(|(known, _)| known != name);
+            example_env.push((name.clone(), value.clone()));
+        }
     }
     let target = Target {
         language: crate::language::Language::detect(root),

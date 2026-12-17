@@ -224,7 +224,10 @@ const SLOW: Duration = Duration::from_secs(240);
 
 impl DockerSandbox {
     pub fn new(target: Target, options: Options) -> Result<DockerSandbox, StageError> {
-        let image = ensure_language_image(target.language)?;
+        let image = match target.launch.plan.as_ref().and_then(|plan| plan.image().map(|image| (plan.stack.clone(), image))) {
+            Some((stack, image)) => ensure_stack_image(&stack, image)?,
+            None => ensure_language_image(target.language)?,
+        };
         let id = util::hex(&util::random_bytes(6));
         Ok(DockerSandbox {
             marker_name: format!("rustspector-marker-{id}"),
@@ -507,6 +510,69 @@ impl DockerSandbox {
     }
 
     /// Runs a cargo command in a build container.
+    /// Builds what a build agent planned: its fetch commands once (with the network; HOME is a
+    /// cache the stack's builds share), its build commands offline, then the start command made
+    /// the variant's program in `/spector-bin`, so starting it is as for any program.
+    fn build_planned(&mut self, variant: &str, started: Instant, budget: Duration) -> Result<(), StageError> {
+        let Some(plan) = self.target.launch.plan.clone() else { return Err(StageError::Build("no plan".to_string())) };
+        let remaining = || budget.saturating_sub(started.elapsed()).max(Duration::from_secs(30));
+        if !self.fetched && !plan.fetch.is_empty() {
+            let fetched = self.planned(&plan.stack, &plan.fetch.join(" && "), true, remaining());
+            if !fetched.ok() {
+                return Err(StageError::Build(format!("the plan's dependencies could not be downloaded:\n{}", util::tail(&fetched.combined(), 30))));
+            }
+        }
+        self.fetched = true;
+        let mut steps = plan.build.clone();
+        // The start command, as the variant's program.
+        steps.push(format!(
+            "printf '#!/bin/sh\\n%s\\n' {start} > \"/spector-bin/.{variant}.new\" && chmod 755 \"/spector-bin/.{variant}.new\" && mv -f \"/spector-bin/.{variant}.new\" \"/spector-bin/{variant}\"",
+            start = util::shell_quote(&format!("exec {}", plan.start))
+        ));
+        let built = self.planned(&plan.stack, &steps.join(" && "), false, remaining());
+        if built.ok() {
+            return Ok(());
+        }
+        if built.timed_out {
+            return Err(StageError::Build(format!("the plan's build did not finish within {} s", budget.as_secs())));
+        }
+        Err(StageError::Build(format!("the plan's build failed:\n{}", crate::sandbox::build_failure(&built.combined(), built.code))))
+    }
+
+    /// Runs a plan's commands at the repository's root in a build container of its stack.
+    fn planned(&self, stack: &str, script: &str, network: bool, timeout: Duration) -> Output {
+        let name = self.name("build");
+        let mut args = vec!["run".to_string(), "--rm".to_string(), "--name".to_string(), name.clone()];
+        args.extend(self.labels());
+        args.extend(self.weight());
+        if network {
+            args.extend(self.options.fetch_env());
+        } else {
+            args.extend(["--network".to_string(), "none".to_string()]);
+        }
+        let deps = format!("rustspector-deps-{stack}:/deps");
+        args.extend(
+            [
+                "--user", USER, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "4096",
+                "--memory", &self.options.build_memory, "--cpus", &self.options.build_jobs.to_string(),
+                "--tmpfs", "/tmp:rw,exec,nosuid,size=2g,mode=1777",
+                "-e", "HOME=/deps/home", "-e", "CI=1",
+                "-v", &format!("{}:/src", self.name("src")),
+                "-v", &deps,
+                "-v", &format!("{}:/spector-bin", self.name("bin")),
+                "-w", "/src",
+                &self.image, "sh", "-c", script,
+            ]
+            .iter()
+            .map(|arg| (*arg).to_string()),
+        );
+        let output = docker_owned(&args, None, timeout);
+        if output.timed_out {
+            let _ = docker(&["rm", "-f", "-v", &name], None, QUICK);
+        }
+        output
+    }
+
     /// Builds a Go program: its module's dependencies once (with the network, into the shared
     /// module cache), then the main package offline. `go build` runs none of the project's code.
     fn build_go(&mut self, variant: &str, started: Instant, budget: Duration) -> Result<(), StageError> {
@@ -747,6 +813,29 @@ RUN apt-get update -qq \
  && rm -rf /var/lib/apt/lists/*
 "#;
 
+/// A build agent's stack, made a sandbox image: the stack's own image with what the sandbox
+/// needs in every program's container (curl to send requests, socat and openssl for the HTTPS
+/// marker, the marker itself, the unprivileged user and its directories).
+const STACK_DOCKERFILE: &str = r#"FROM BASE AS rust
+FROM STACK
+USER root
+RUN (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      curl ca-certificates procps iproute2 socat openssl && rm -rf /var/lib/apt/lists/*) || true
+COPY --from=rust /usr/local/bin/spector-marker /usr/local/bin/spector-marker
+RUN (getent group 10001 >/dev/null || groupadd -g 10001 spector) \
+ && (getent passwd 10001 >/dev/null || useradd -u 10001 -g 10001 -m -d /home/spector spector) \
+ && mkdir -p /src /app /spector-bin /work /deps \
+ && chown -R 10001:10001 /src /app /spector-bin /work /deps
+"#;
+
+/// The image a build agent's plan runs in.
+pub fn ensure_stack_image(stack: &str, image: &str) -> Result<String, StageError> {
+    let base = ensure_base_image()?;
+    let dockerfile = STACK_DOCKERFILE.replacen("BASE", &base, 1).replacen("STACK", image, 1);
+    let digest = util::sha256_hex(dockerfile.as_bytes());
+    ensure_image(&format!("rustspector-stack-{stack}:{}", &digest[..12]), "stack", &[("Dockerfile", &dockerfile)])
+}
+
 /// The shared Go module cache: downloads once per module version for every scan and build.
 pub const GOMOD_VOLUME: &str = "rustspector-gomod";
 
@@ -826,6 +915,9 @@ impl Sandbox for DockerSandbox {
         let started = Instant::now();
         let budget = self.options.build_timeout;
         let remaining = |started: Instant| budget.saturating_sub(started.elapsed()).max(Duration::from_secs(30));
+        if self.target.launch.plan.is_some() {
+            return self.build_planned(variant, started, budget);
+        }
         if self.target.language == crate::language::Language::Go {
             return self.build_go(variant, started, budget);
         }
@@ -1206,7 +1298,7 @@ impl DockerSandbox {
             [
                 "--network", &self.name("net"), "--network-alias", "app", "--read-only",
                 "--tmpfs", "/tmp:rw,exec,nosuid,size=256m,mode=1777",
-                "--tmpfs", &tmpfs("/app", "768m", true),
+                "--tmpfs", &tmpfs("/app", if self.target.launch.plan.is_some() { "3g" } else { "768m" }, true),
                 "--tmpfs", &tmpfs("/spector-canary", "16m", true),
                 "--tmpfs", &tmpfs("/spector-out", "16m", false),
                 "--tmpfs", &tmpfs("/spector-sink", "8m", false),

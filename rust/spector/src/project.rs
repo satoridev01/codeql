@@ -36,6 +36,8 @@ pub struct Launch {
     /// Digest of the lockfile (or of the manifests when there is none).
     pub dependency_digest: String,
     pub has_lockfile: bool,
+    /// For a program no deterministic recipe builds, the build agent's plan.
+    pub plan: Option<crate::build_agent::BuildPlan>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -120,6 +122,7 @@ impl Workspace {
             workspace_dir,
             dependency_digest,
             has_lockfile,
+            plan: None,
         })
     }
 }
@@ -187,7 +190,7 @@ pub fn go_launch_for(root: &Path, file: &str) -> Result<Launch, String> {
         Ok(bytes) => (util::sha256_hex(&bytes), true),
         Err(_) => (util::sha256_hex(module_text.as_bytes()), false),
     };
-    Ok(Launch { package: module_path, bin, package_dir: module_dir.clone(), workspace_dir: module_dir, dependency_digest, has_lockfile })
+    Ok(Launch { package: module_path, bin, package_dir: module_dir.clone(), workspace_dir: module_dir, dependency_digest, has_lockfile, plan: None })
 }
 
 /// The directories (relative to the module, `""` for its root) of a Go module's main packages:

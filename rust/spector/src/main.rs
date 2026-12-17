@@ -5,6 +5,7 @@
 //! per-run oracle, then asks a model for a fix and proves the fix. `replay` repeats one
 //! finding of a report, for review and backfill.
 
+mod build_agent;
 mod callback;
 mod candidates;
 mod classes;
