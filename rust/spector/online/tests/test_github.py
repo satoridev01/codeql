@@ -94,6 +94,11 @@ class Harness:
 
 
 class Tokens(unittest.TestCase):
+    def test_a_clone_reset_midway_is_one_http2_failure(self):
+        said = "error: RPC failed; curl 92 HTTP/2 stream 5 was not closed cleanly: CANCEL (err 8)\nfatal: early EOF"
+        self.assertTrue(gh._HTTP2_RESET.search(said))
+        self.assertIsNone(gh._HTTP2_RESET.search("fatal: repository 'https://github.com/o/r/' not found"))
+
     def setUp(self):
         self.home = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.home, True)

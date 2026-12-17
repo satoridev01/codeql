@@ -644,6 +644,10 @@ def dir_size_kb(path: util.PathLike, *, skip_git: bool = True) -> int:
     return (total + 1023) // 1024
 
 
+#: What git says when an HTTP/2 stream was reset midway through a clone.
+_HTTP2_RESET = re.compile(r"HTTP/2 stream \d+ was not closed cleanly|curl 92|early EOF|unexpected disconnect while reading sideband")
+
+
 def clone(repository: str, dest: util.PathLike, *, token: Optional[str] = None, timeout: float = 120.0,
           stop: Optional[Callable[[], bool]] = None, _source: Optional[util.PathLike] = None) -> CloneResult:
     """Clone the default branch of the GitHub repository `owner/repo` into `dest` (absent or
@@ -704,6 +708,12 @@ def clone(repository: str, dest: util.PathLike, *, token: Optional[str] = None, 
         try:
             cloned = git("clone", "clone", "-q", "--depth", "1", "--single-branch", "--no-tags",
                          "--no-recurse-submodules", "--", source, str(target), budget=timeout)
+            if cloned.code != 0 and not local and _HTTP2_RESET.search(cloned.stderr) and left() > 60:
+                # An HTTP/2 stream the link dropped midway ("curl 92 … not closed cleanly"): once
+                # more over HTTP/1.1, which a slow or lossy link keeps open.
+                shutil.rmtree(str(target), ignore_errors=True)
+                cloned = git("clone", "-c", "http.version=HTTP/1.1", "clone", "-q", "--depth", "1", "--single-branch",
+                             "--no-tags", "--no-recurse-submodules", "--", source, str(target), budget=left())
         finally:
             if not local:
                 _CLONE_SLOTS.release()
