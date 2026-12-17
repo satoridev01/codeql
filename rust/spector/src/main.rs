@@ -16,6 +16,7 @@ mod hint;
 mod instrument;
 mod license;
 mod marker;
+mod mcp;
 mod model;
 mod online;
 mod progress;

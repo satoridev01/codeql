@@ -125,7 +125,7 @@ pub fn poc_command(spec: &RequestSpec) -> String {
 /// PoC commands (and the text that quotes them) for a program that serves HTTPS with a
 /// certificate of its own.
 pub fn over_tls(text: &str) -> String {
-    text.replace("curl -sS -i ", "curl -k -sS -i ").replace("http://TARGET_HOST", "https://TARGET_HOST")
+    text.replace("curl -sS -i ", "curl -k -sS -i ").replace("curl -s -", "curl -k -s -").replace("http://TARGET_HOST", "https://TARGET_HOST")
 }
 
 /// Reads what `curl -i` printed.

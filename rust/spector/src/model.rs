@@ -86,7 +86,7 @@ pub struct Sink {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Entry {
-    /// http, cli, stdin, file, socket, library, unknown.
+    /// http, mcp, cli, stdin, file, socket, library, unknown.
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
@@ -96,6 +96,9 @@ pub struct Entry {
     pub file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
+    /// For an MCP entry, the tool a `tools/call` request names (the route is the endpoint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
 }
 
 impl Entry {
@@ -105,6 +108,9 @@ impl Entry {
 
     /// `GET /files`, the form a person reads.
     pub fn label(&self) -> Option<String> {
+        if let (Some(tool), Some(route)) = (&self.tool, &self.route) {
+            return Some(format!("MCP tool `{tool}` at {route}"));
+        }
         match (&self.method, &self.route) {
             (Some(method), Some(route)) => Some(format!("{method} {route}")),
             (None, Some(route)) => Some(route.clone()),
@@ -132,6 +138,8 @@ pub enum InputLocation {
     Form,
     Body,
     Header,
+    /// An argument of an MCP `tools/call` request, by name.
+    Tool,
 }
 
 /// A value another input of the same request needs so the handler accepts it.

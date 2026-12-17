@@ -109,7 +109,7 @@ mod tests {
             function: None,
             source: Source { kind: "http".into(), expr: String::new(), name: None, file: "src/main.rs".into(), line: 1, col: 1 },
             sink: Sink { file: "src/main.rs".into(), api: api.into(), arg: None, line: 2, col: 1 },
-            entry: Entry { kind: "http".into(), method: Some("POST".into()), route: Some("/x".into()), file: None, line: None },
+            entry: Entry { kind: "http".into(), method: Some("POST".into()), route: Some("/x".into()), file: None, line: None, tool: None },
             auth: String::new(),
             trace: Vec::new(),
             fingerprint: "rss1-1".into(),

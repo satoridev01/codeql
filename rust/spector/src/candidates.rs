@@ -260,6 +260,44 @@ fn candidate(
                 col: step.location.col,
             }
         }
+        None if model == Some("remote") && mcp_tool_of(project, registration).is_some() => {
+            // An argument of an MCP tool call: the endpoint is the route, the tool and the
+            // argument's name say where the value goes.
+            let step = registration.expect("an MCP tool was found at the registration step");
+            let tool = mcp_tool_of(project, registration).expect("checked above");
+            let expr = sources.snippet(&step.location).unwrap_or_else(|| step.message.clone());
+            match &tool.endpoint {
+                Some(endpoint) => {
+                    entry = Entry {
+                        kind: "mcp".to_string(),
+                        method: Some("POST".to_string()),
+                        route: Some(endpoint.clone()),
+                        file: Some(step.location.file.clone()),
+                        line: Some(step.location.line),
+                        tool: Some(tool.name.clone()),
+                    };
+                }
+                None => {
+                    undrivable = Some(format!(
+                        "the MCP tool `{}` is served over standard input; the driver for MCP over standard input is not built yet",
+                        tool.name
+                    ));
+                }
+            }
+            let line_text = sources.text(&step.location.file).and_then(|text| text.lines().nth(step.location.line.saturating_sub(1)).map(str::to_string));
+            match mcp_input(&tool, &expr, line_text.as_deref(), step.location.col) {
+                Ok(plan) => input = Some(plan),
+                Err(reason) => undrivable = undrivable.or(Some(reason)),
+            }
+            Source {
+                kind: "mcp".to_string(),
+                expr,
+                name: input.as_ref().and_then(|plan: &InputPlan| plan.names.first().cloned()),
+                file: step.location.file.clone(),
+                line: step.location.line,
+                col: step.location.col,
+            }
+        }
         None => {
             let (kind, reason) = match model {
                 Some("commandargs") => ("cli", "the source is a command-line argument; the driver for command-line programs is not built yet"),
@@ -424,6 +462,49 @@ fn handler_name(handler: &Handler) -> Option<String> {
     }
 }
 
+/// The MCP tool whose function holds the step where the analyzer introduced the taint.
+fn mcp_tool_of(project: &Project, registration: Option<&Step>) -> Option<crate::routes::McpTool> {
+    let step = registration?;
+    project.mcp_tool_at(&step.location.file, step.location.line, step.location.col)
+}
+
+/// The tool argument a source expression stands for: the field it names when the arguments
+/// were destructured (`Parameters(Read { path })`), or the field read from the bound arguments
+/// right after it (`request.path`), and the other fields as siblings.
+fn mcp_input(tool: &crate::routes::McpTool, expr: &str, line: Option<&str>, col: usize) -> Result<InputPlan, String> {
+    let expr = expr.trim();
+    let param = tool
+        .params
+        .iter()
+        .find(|param| param.bindings.iter().any(|binding| binding == expr) || param.fields.iter().any(|field| field.name == expr))
+        .or_else(|| tool.params.iter().find(|param| !param.fields.is_empty()))
+        .ok_or_else(|| format!("the arguments of the MCP tool `{}` could not be recovered", tool.name))?;
+    let named = param.fields.iter().find(|field| field.name == expr).map(|field| field.name.clone());
+    let read = || {
+        // `request.path`: the identifier after the binding and a dot, on the source's line.
+        let line = line?;
+        let start = line.char_indices().nth(col.saturating_sub(1)).map(|(index, _)| index)?;
+        let rest = line.get(start..)?.strip_prefix(expr)?.strip_prefix('.')?;
+        let field: String = rest.chars().take_while(|character| character.is_ascii_alphanumeric() || *character == '_').collect();
+        param.fields.iter().find(|known| known.name == field).map(|known| known.name.clone())
+    };
+    let only_text = || {
+        let texts: Vec<&crate::routes::Field> = param.fields.iter().filter(|field| field.ty.contains("String") || field.ty.contains("str")).collect();
+        (texts.len() == 1).then(|| texts[0].name.clone())
+    };
+    let name = named
+        .or_else(read)
+        .or_else(only_text)
+        .ok_or_else(|| format!("the argument of the MCP tool `{}` that reaches the code could not be recovered", tool.name))?;
+    let siblings = param
+        .fields
+        .iter()
+        .filter(|field| field.name != name && !field.optional)
+        .map(|field| Sibling { location: InputLocation::Tool, name: field.name.clone(), ty: field.ty.clone(), value: None })
+        .collect();
+    Ok(InputPlan { location: InputLocation::Tool, names: vec![name], position: None, siblings, encoding: None })
+}
+
 fn entry_of(route: &Route) -> Entry {
     Entry {
         kind: "http".to_string(),
@@ -431,6 +512,7 @@ fn entry_of(route: &Route) -> Entry {
         route: Some(route.path.clone()),
         file: Some(route.file.clone()),
         line: Some(route.line),
+        tool: None,
     }
 }
 
@@ -985,6 +1067,17 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         let read = candidates.iter().find(|candidate| candidate.class == "path-traversal").unwrap();
         assert_eq!(read.sink.api, "std::fs::read_to_string");
         assert_eq!(read.function.as_deref(), Some("read_note"));
+        // Each is a call of its tool at the server's MCP endpoint, its argument by name.
+        for (class, tool, argument) in [("path-traversal", "read_note", "path"), ("command-injection", "ping", "host"), ("ssrf", "fetch", "url")] {
+            let candidate = candidates.iter().find(|candidate| candidate.class == class).unwrap();
+            assert_eq!(candidate.undrivable, None, "{class}");
+            assert_eq!(candidate.entry.kind, "mcp");
+            assert_eq!(candidate.entry.route.as_deref(), Some("/mcp"));
+            assert_eq!(candidate.entry.tool.as_deref(), Some(tool));
+            let plan = candidate.input.as_ref().unwrap();
+            assert_eq!((plan.location, plan.names.clone()), (InputLocation::Tool, vec![argument.to_string()]));
+        }
+        assert_eq!(read.entry.label().as_deref(), Some("MCP tool `read_note` at /mcp"));
     }
 
     #[test]

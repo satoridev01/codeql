@@ -134,6 +134,18 @@ pub struct Project {
     unparsed: Vec<String>,
     fns: Vec<FnEntry>,
     routes: Vec<Route>,
+    mcp_endpoint: Option<String>,
+}
+
+/// An MCP tool whose function contains a position.
+#[derive(Debug, Clone)]
+pub struct McpTool {
+    /// The name a `tools/call` request gives.
+    pub name: String,
+    /// The path the server answers MCP requests at over streamable HTTP; `None` when it serves
+    /// over another transport (standard input).
+    pub endpoint: Option<String>,
+    pub params: Vec<ParamInfo>,
 }
 
 impl Project {
@@ -184,6 +196,19 @@ impl Project {
             index.add_source(name, source);
         }
         index.finish()
+    }
+
+    /// The MCP tool whose function contains the position, when it is one (`#[tool]`).
+    pub fn mcp_tool_at(&self, file: &str, line: usize, col: usize) -> Option<McpTool> {
+        let name = normalize_path(file);
+        let file = self.files.iter().position(|known| *known == name)?;
+        let inside = |start: Pos, end: Pos| start <= (line, col) && (line, col) <= end;
+        let entry = self.fns.iter().filter(|entry| entry.file == file && inside(entry.start, entry.end)).max_by_key(|entry| entry.start)?;
+        Some(McpTool {
+            name: entry.tool.clone()?,
+            endpoint: self.mcp_endpoint.clone(),
+            params: entry.params.iter().map(|param| param.info.clone()).collect(),
+        })
     }
 
     /// Files that could not be parsed as Rust, in load order.
@@ -272,6 +297,8 @@ struct FnEntry {
     /// and the `impl` or `trait` name, outermost first.
     quals: Vec<String>,
     params: Vec<Param>,
+    /// The MCP tool a `#[tool]` function serves, by the name a `tools/call` request gives.
+    tool: Option<String>,
 }
 
 struct Param {
@@ -347,6 +374,10 @@ struct Index {
     /// prefixes written as a constant; `None` for a name two constants with different values
     /// share. Collected before any file is walked.
     consts: HashMap<String, Option<String>>,
+    /// Where an MCP server serves over streamable HTTP: the paths it is mounted at
+    /// (`nest_service("/mcp", service)`), and whether any file builds one.
+    mcp_mounts: Vec<String>,
+    mcp_http: bool,
 }
 
 /// The string constants a file declares: `const`/`static` items (module level, in modules
@@ -398,6 +429,14 @@ impl Index {
         let Ok(ast) = syn::parse_file(source) else {
             return self.unparsed.push(name);
         };
+        if source.contains("StreamableHttpService") {
+            self.mcp_http = true;
+            for mount in mcp_mounts(source) {
+                if !self.mcp_mounts.contains(&mount) {
+                    self.mcp_mounts.push(mount);
+                }
+            }
+        }
         let first_draft = self.drafts.len();
         let mut walker = Walker {
             file: self.files.len(),
@@ -492,13 +531,52 @@ impl Index {
             }
         }
         routes.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
+        let mcp_endpoint = self.mcp_http.then(|| self.mcp_mounts.first().cloned().unwrap_or_else(|| "/mcp".to_string()));
         Project {
             files: self.files,
             unparsed: self.unparsed,
             fns: self.fns,
             routes,
+            mcp_endpoint,
         }
     }
+}
+
+/// The MCP tool name a function's `#[tool]` attribute (rmcp's) gives it: its `name = ".."`, or
+/// the function's own name.
+fn mcp_tool_name(attrs: &[Attribute], sig: &Signature) -> Option<String> {
+    let attr = attrs.iter().find(|attr| last_ident(attr.path()) == "tool")?;
+    let mut name = None;
+    if let Meta::List(list) = &attr.meta {
+        let _ = list.parse_nested_meta(|meta| {
+            if meta.path.is_ident("name") {
+                if let Ok(value) = meta.value().and_then(|value| value.parse::<LitStr>()) {
+                    name = Some(value.value());
+                }
+            } else if meta.input.peek(syn::Token![=]) {
+                // Every other `key = value` is read and left.
+                let _ = meta.value().and_then(|value| value.parse::<Expr>());
+            }
+            Ok(())
+        });
+    }
+    Some(name.unwrap_or_else(|| sig.ident.unraw().to_string()))
+}
+
+/// The paths a file mounts an MCP service at: the literal of each `nest_service("..", ..)` or
+/// `route_service("..", ..)` call.
+fn mcp_mounts(source: &str) -> Vec<String> {
+    let mut mounts = Vec::new();
+    for call in ["nest_service(", "route_service("] {
+        for rest in source.split(call).skip(1) {
+            let rest = rest.trim_start();
+            let Some(literal) = rest.strip_prefix('"').and_then(|rest| rest.split('"').next()) else { continue };
+            if literal.starts_with('/') && literal.len() <= 100 && !literal.contains(char::is_whitespace) {
+                mounts.push(literal.to_string());
+            }
+        }
+    }
+    mounts
 }
 
 /// Computes the prefixes under which the routes of a function are mounted, from its uses.
@@ -610,6 +688,7 @@ impl<'ast> Walker<'ast> {
             end,
             quals: sig.map(|_| self.quals.clone()).unwrap_or_default(),
             params,
+            tool: None,
         });
         Some(id)
     }
@@ -627,6 +706,7 @@ impl<'ast> Walker<'ast> {
             return;
         };
         self.attribute_routes(id, attrs);
+        self.index.fns[id].tool = mcp_tool_name(attrs, sig);
         // Its body starts from scratch: no prefix, none of the outer bindings.
         let (owner, head) = (self.owner.replace(id), self.head.take());
         let prefix = std::mem::take(&mut self.prefix);

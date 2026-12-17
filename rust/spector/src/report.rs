@@ -153,7 +153,7 @@ mod tests {
             function: Some("download".to_string()),
             source: Source { kind: "http".to_string(), expr: "Path(name): Path<String>".to_string(), name: None, file: "src/main.rs".to_string(), line: 66, col: 19 },
             sink: Sink { file: "src/main.rs".to_string(), api: "std::fs::read".to_string(), arg: Some("path".to_string()), line: 68, col: 19 },
-            entry: Entry { kind: "http".to_string(), method: Some("GET".to_string()), route: Some("/download/{name}".to_string()), file: Some("src/main.rs".to_string()), line: Some(165) },
+            entry: Entry { kind: "http".to_string(), method: Some("GET".to_string()), route: Some("/download/{name}".to_string()), file: Some("src/main.rs".to_string()), line: Some(165), tool: None },
             auth: "none-detected".to_string(),
             trace: Vec::new(),
             fingerprint: "rss1-0123456789abcdef".to_string(),
