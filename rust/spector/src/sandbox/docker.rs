@@ -579,6 +579,19 @@ impl DockerSandbox {
     /// Runs a command in the files container: one per sandbox, started when first needed,
     /// with the source volume and nothing else, no network, no capabilities.
     fn files_exec(&mut self, args: &[&str], stdin: Option<&[u8]>) -> Output {
+        let output = self.files_exec_once(args, stdin);
+        // A files container that stopped or went away (a busy daemon, a removal) is started
+        // again once: a fix's proof writes through it, and losing it lost proven fixes.
+        let text = output.combined();
+        if !output.ok() && (text.contains("No such container") || text.contains("is not running")) {
+            let _ = docker(&["rm", "-f", &self.name("files")], None, QUICK);
+            self.files_started = false;
+            return self.files_exec_once(args, stdin);
+        }
+        output
+    }
+
+    fn files_exec_once(&mut self, args: &[&str], stdin: Option<&[u8]>) -> Output {
         let name = self.name("files");
         if !self.files_started {
             let mut run = vec!["run".to_string(), "-d".to_string(), "--name".to_string(), name.clone()];
