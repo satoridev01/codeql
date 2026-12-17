@@ -323,13 +323,14 @@ fn candidate(
                 col: step.location.col,
             }
         }
-        None if !sink_location.file.ends_with(".rs") && registration.is_none() && header_input(&info.class).is_some() => {
+        None if !sink_location.file.ends_with(".rs") && (registration.is_none() || model != Some("remote")) && unsourced_input(&info.class).is_some() => {
             // A query that reports a call with no flow from a request (a token decoded
-            // without its signature checked, a cross-origin policy): the route around the
-            // call is left to the model, and the input is the header the attack sets.
-            let header = header_input(&info.class).unwrap_or_default();
+            // without its signature checked, a cross-origin policy), or a flow from something
+            // else (an exception's trace): the route around the call is left to the model, and
+            // the input is the header the attack sets, or one the model names.
+            let (location, header) = unsourced_input(&info.class).unwrap_or((InputLocation::Query, "q"));
             entry = Entry { kind: "request".to_string(), ..Entry::default() };
-            input = Some(InputPlan { location: InputLocation::Header, names: vec![header.to_string()], position: None, siblings: Vec::new(), encoding: None, prefix: None });
+            input = Some(InputPlan { location, names: vec![header.to_string()], position: None, siblings: Vec::new(), encoding: None, prefix: None });
             Source {
                 kind: "http".to_string(),
                 expr: header.to_string(),
@@ -429,7 +430,9 @@ fn candidate(
             plan.names = vec![key];
         }
     }
-    if class == "deserialization" && undrivable.is_none() {
+    // Rust's formats: the expansion attack applies only to untyped YAML. Other languages' loaders
+    // (pickle, PyYAML, node-serialize) run code, which their own payloads show.
+    if class == "deserialization" && undrivable.is_none() && sink_location.file.ends_with(".rs") {
         // Driven only where a document expands beyond its size: YAML (serde_yaml and its forks,
         // whose aliases are followed) parsed into an untyped value. serde_json bounds depth at
         // 128 and the body is capped; a value already parsed cannot expand again; a strict typed
@@ -649,11 +652,14 @@ fn handler_name(handler: &Handler) -> Option<String> {
 /// A first guess at the name of a request input from the expression that reads it: its string
 /// literal (`request.args.get("file")`, `r.URL.Query().Get("name")`), or the last identifier
 /// (`req.query.file`, `name`).
-/// The request header a class's attack sets, for a query that reports a call with no flow.
-fn header_input(class: &str) -> Option<&'static str> {
+/// The input a class's attack sets, for a query whose flow does not start at a request: a
+/// header the attack itself fills, or for a stack trace any input of the handler (the model
+/// names it), which a malformed value makes raise.
+fn unsourced_input(class: &str) -> Option<(InputLocation, &'static str)> {
     match class {
-        "jwt-unverified" => Some("Authorization"),
-        "cors-misconfiguration" => Some("Origin"),
+        "jwt-unverified" => Some((InputLocation::Header, "Authorization")),
+        "cors-misconfiguration" => Some((InputLocation::Header, "Origin")),
+        "stack-trace-exposure" => Some((InputLocation::Query, "q")),
         _ => None,
     }
 }
