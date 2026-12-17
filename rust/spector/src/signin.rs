@@ -85,6 +85,34 @@ pub fn token_settings(variables: &[String], program_names: &[&str]) -> Vec<(Stri
         .collect()
 }
 
+/// Arguments that hand the program its own access token (`--api-token X`, `--auth-token=X`,
+/// `--token X`, never a key for another service), set to the seed token so that the token the
+/// verifier presents is the one the program checks. The names of the options replaced.
+pub fn seed_token_arguments(args: &mut [String]) -> Vec<String> {
+    let names_token = |flag: &str| {
+        let name = flag.trim_start_matches('-').replace('-', "_").to_ascii_uppercase();
+        let third_party = name.split('_').next().is_some_and(|first| THIRD_PARTY.contains(&first));
+        flag.starts_with("--") && !third_party && (name == "TOKEN" || TOKEN_ENDINGS.iter().any(|ending| name.ends_with(ending)))
+    };
+    let mut replaced = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        if let Some((flag, _)) = args[index].split_once('=') {
+            if names_token(flag) {
+                let flag = flag.to_string();
+                args[index] = format!("{flag}={SEED_TOKEN}");
+                replaced.push(flag);
+            }
+        } else if names_token(&args[index]) && index + 1 < args.len() && !args[index + 1].starts_with('-') {
+            args[index + 1] = SEED_TOKEN.to_string();
+            replaced.push(args[index].clone());
+            index += 1;
+        }
+        index += 1;
+    }
+    replaced
+}
+
 /// The headers that present the seed token, the ways programs commonly read one.
 pub fn token_headers() -> Vec<(String, String)> {
     headers_for_token(SEED_TOKEN)
@@ -963,6 +991,20 @@ fn default_attempts(plan: &Plan, csrf: &Csrf) -> Vec<RequestSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_the_program_is_started_with_is_the_seed_token() {
+        let mut args: Vec<String> = ["--listen", "0.0.0.0:8080", "--api-token", "test-token-1234", "--admin-token=abc", "--openai-api-key", "sk-x", "--token", "t"]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        let replaced = seed_token_arguments(&mut args);
+        assert_eq!(replaced, vec!["--api-token", "--admin-token", "--token"]);
+        assert_eq!(args[3], SEED_TOKEN);
+        assert_eq!(args[4], format!("--admin-token={SEED_TOKEN}"));
+        assert_eq!(args[6], "sk-x", "a key for another service is left alone");
+        assert_eq!(args[1], "0.0.0.0:8080");
+    }
 
     #[test]
     fn the_programs_default_accounts_are_read_from_its_source() {

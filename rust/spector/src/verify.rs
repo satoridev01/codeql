@@ -487,7 +487,7 @@ fn run_group_steps(
     read.sort();
     read.dedup();
     let accounts = crate::signin::seed_settings(&read, &[launch.package.as_str(), launch.bin.as_str()]);
-    let tokens = crate::signin::token_settings(&read, &[launch.package.as_str(), launch.bin.as_str()]);
+    let mut tokens = crate::signin::token_settings(&read, &[launch.package.as_str(), launch.bin.as_str()]);
     let seeds: Vec<(String, String)> = accounts.iter().chain(tokens.iter()).cloned().collect();
     for (name, value) in &seeds {
         example_env.retain(|(known, _)| known != name);
@@ -738,9 +738,17 @@ fn run_group_steps(
                         sandbox.remove_env(name);
                     }
                 }
+                // A token the suggestion hands the program (a setting or an option) is the seed
+                // token: the one the verifier presents when the program answers 401.
+                let names: Vec<String> = hint.env.keys().cloned().collect();
+                let own_tokens = crate::signin::token_settings(&names, &[launch.package.as_str(), launch.bin.as_str()]);
                 for (name, value) in &hint.env {
-                    sandbox.set_env(name, value);
+                    match own_tokens.iter().find(|(token, _)| token == name) {
+                        Some((_, seed)) => sandbox.set_env(name, seed),
+                        None => sandbox.set_env(name, value),
+                    }
                 }
+                tokens.extend(own_tokens.into_iter().filter(|(name, _)| !tokens.iter().any(|(known, _)| known == name)).collect::<Vec<_>>());
                 let wanted: Vec<String> = hint
                     .directories
                     .iter()
@@ -754,9 +762,14 @@ fn run_group_steps(
                     }
                 }
                 program_args = hint.args.clone();
+                for flag in crate::signin::seed_token_arguments(&mut program_args) {
+                    if !tokens.iter().any(|(known, _)| known == &flag) {
+                        tokens.push((flag, crate::signin::SEED_TOKEN.to_string()));
+                    }
+                }
                 sandbox.set_args(program_args.clone());
                 let settings: Vec<&str> = hint.env.keys().map(String::as_str).collect();
-                progress.debug(format!("start remedy: as a model suggested, arguments {:?}, settings {:?}", hint.args, settings));
+                progress.debug(format!("start remedy: as a model suggested, arguments {:?}, settings {:?}", program_args, settings));
                 notes.push(format!(
                     "`{}` was started as a model suggested: arguments {:?}{}",
                     launch.bin,
