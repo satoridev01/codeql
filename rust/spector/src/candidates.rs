@@ -324,11 +324,25 @@ fn candidate(
             // Another language, whose entry points the adapter does not recover from the source:
             // the request is left to a model reading the handler before the attack (its route,
             // method, where the input goes); it suggests, the oracles decide.
-            let step = registration.expect("checked above");
-            let expr = sources.snippet(&step.location).unwrap_or_else(|| step.message.clone());
+            let first = registration.expect("checked above");
+            let first_text = sources.snippet(&first.location).unwrap_or_else(|| first.message.clone());
+            // Flask's and Django's flows start at the import (`from flask import request`): the
+            // input is the first later step that reads a named field of the request.
+            let accessor = if is_request_import(&first_text) {
+                steps.iter().skip(1).find_map(|step| {
+                    let text = sources.snippet(&step.location).unwrap_or_else(|| step.message.clone());
+                    request_accessor(&text).map(|location| (step, text, location))
+                })
+            } else {
+                None
+            };
+            let (step, expr, location) = match accessor {
+                Some((step, text, location)) => (step, text, location),
+                None => (first, first_text.clone(), request_accessor(&first_text).unwrap_or(InputLocation::Query)),
+            };
             let guess = request_input_name(&expr);
             entry = Entry { kind: "request".to_string(), ..Entry::default() };
-            input = Some(InputPlan { location: InputLocation::Query, names: vec![guess.clone()], position: None, siblings: Vec::new(), encoding: None, prefix: None });
+            input = Some(InputPlan { location, names: vec![guess.clone()], position: None, siblings: Vec::new(), encoding: None, prefix: None });
             Source {
                 kind: "http".to_string(),
                 expr,
@@ -611,6 +625,33 @@ fn handler_name(handler: &Handler) -> Option<String> {
 /// A first guess at the name of a request input from the expression that reads it: its string
 /// literal (`request.args.get("file")`, `r.URL.Query().Get("name")`), or the last identifier
 /// (`req.query.file`, `name`).
+/// Whether a source's text is the import of a framework's request object, not a read of it.
+fn is_request_import(text: &str) -> bool {
+    let text = text.trim();
+    text.starts_with("from ") || text.starts_with("import ") || text == "request" || text == "req"
+}
+
+/// Where a read of a named request field puts the input (`request.args.get("q")` → query,
+/// `request.form["x"]` → form, `request.json` / `get_json()` → JSON, headers, cookies), when
+/// the text is one; `None` when it names no field.
+fn request_accessor(text: &str) -> Option<InputLocation> {
+    if !text.contains(['"', '\'']) {
+        return None;
+    }
+    let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    if has(&[".form", ".POST", ".files", "request.body", "req.body", "FILES"]) {
+        Some(InputLocation::Form)
+    } else if has(&[".json", "get_json", ".data["]) {
+        Some(InputLocation::Json)
+    } else if has(&[".headers", ".META"]) {
+        Some(InputLocation::Header)
+    } else if has(&[".args", ".GET", ".query", ".values", "query_params", ".params", ".cookies"]) {
+        Some(InputLocation::Query)
+    } else {
+        None
+    }
+}
+
 fn request_input_name(expr: &str) -> String {
     if let Some(start) = expr.find(['"', '\'']) {
         let mark = expr[start..].chars().next().unwrap_or('"');
@@ -1225,6 +1266,11 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
     #[test]
     fn a_request_inputs_name_is_guessed_from_the_expression_that_reads_it() {
         assert_eq!(request_input_name("request.args.get(\"file\")"), "file");
+        assert!(is_request_import("from flask import request") && !is_request_import("request.args.get('f')"));
+        assert_eq!(request_accessor("request.form['path']"), Some(InputLocation::Form));
+        assert_eq!(request_accessor("request.get_json()['url']"), Some(InputLocation::Json));
+        assert_eq!(request_accessor("request.args.get('name')"), Some(InputLocation::Query));
+        assert_eq!(request_accessor("request"), None, "no named field");
         assert_eq!(request_input_name("r.URL.Query().Get(\"name\")"), "name");
         assert_eq!(request_input_name("req.query.file"), "file");
         assert_eq!(request_input_name("c.Param('id')"), "id");

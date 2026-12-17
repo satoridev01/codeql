@@ -317,7 +317,9 @@ fn statement_start(lang: Lang, raw: &[&str], lines: &[Line], mut index: usize) -
             let mut inside = false;
             for candidate in (0..index).rev() {
                 let code = lines[candidate].code.trim_end();
-                if code.trim().is_empty() || lines[candidate].in_string {
+                // Inside a bracket opened above (a signature over several lines, black's
+                // `) -> Dict[str, Any]:`), a line belongs to the one that opened it.
+                if code.trim().is_empty() || lines[candidate].in_string || lines[candidate].open > 0 {
                     continue;
                 }
                 let indent = indentation(raw[candidate]).len();
@@ -439,6 +441,8 @@ mod tests {
         assert!(module.placed.is_empty(), "module level runs at import, not at request time");
         let elif = instrument("def f(x):\n    if x:\n        pass\n    elif open(x):\n        pass\n", &[site(4, "rss1-e")], Lang::Python);
         assert!(elif.placed.is_empty());
+        let black = instrument("def read_file_slice(\n    path: str,\n    start: int = 0,\n) -> Dict[str, Any]:\n    with open(path) as handle:\n        return handle.read()\n", &[site(5, "rss1-k")], Lang::Python);
+        assert!(placed_before(&black.text, "rss1-k", "    with open(path)"), "a signature over several lines: {:?}", black.failed);
         let docstring = instrument("def f(x):\n    '''Reads open(x)\n    and more'''\n    return open(x)\n", &[site(4, "rss1-d")], Lang::Python);
         assert!(placed_before(&docstring.text, "rss1-d", "return open(x)"), "{}", docstring.text);
     }
