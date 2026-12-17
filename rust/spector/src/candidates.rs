@@ -342,6 +342,30 @@ fn candidate(
         })
         .collect();
 
+    if class == "deserialization" && undrivable.is_none() {
+        // Driven only where a document expands beyond its size: YAML (serde_yaml and its forks,
+        // whose aliases are followed) parsed into an untyped value. serde_json bounds depth at
+        // 128 and the body is capped; a value already parsed cannot expand again; a strict typed
+        // target does not follow aliases under fields it does not have.
+        let line_at = |sources: &mut Sources, line: usize| -> String {
+            sources.text(&sink_location.file).and_then(|text| text.lines().nth(line.saturating_sub(1)).map(str::to_string)).unwrap_or_default()
+        };
+        let around = [line_at(sources, sink_location.line.saturating_sub(1)), line_at(sources, sink_location.line), line_at(sources, sink_location.line + 1)].join(" ");
+        let yaml = ["serde_yaml", "serde_yml", "serde_norway"].iter().any(|name| api.contains(name) || around.contains(name));
+        let untyped = ["Value", "Mapping", "Sequence"].iter().any(|word| around.contains(word));
+        let test_code = sources.text(&sink_location.file).is_some_and(|text| util::in_test_item(text, sink_location.line));
+        undrivable = if test_code {
+            Some("the parse is in test code".to_string())
+        } else if api.contains("from_value") {
+            Some("the value was already parsed and bounded by the extractor; converting it cannot expand it".to_string())
+        } else if !yaml {
+            Some("this format bounds what a document can do (serde_json: 128 levels deep, inside a capped body); no generic per-run effect exists for it".to_string())
+        } else if !untyped {
+            Some("the YAML is parsed into a typed structure, which does not follow aliases under fields it does not have".to_string())
+        } else {
+            None
+        };
+    }
     if class == "invalid-pointer-access" || class == "use-after-lifetime" {
         // The source of these flows is a pointer becoming invalid (`null_mut()`, a dropped
         // value), never a request value: a parameter on the way does not make it one. Why one

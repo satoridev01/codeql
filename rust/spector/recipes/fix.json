@@ -120,6 +120,22 @@
       "not_when": "tokens must stay valid across restarts or between several instances of the program",
       "change": "Generate the key at start from the operating system's random source (32 bytes or more) and keep it in the program's state; tokens issued before a restart then stop being valid, which is acceptable only when the program can sign its users in again.",
       "example": "let mut key = [0u8; 32];\ngetrandom::getrandom(&mut key).expect(\"random key\");\nlet decoding = DecodingKey::from_secret(&key);"
+    },
+    {
+      "id": "yaml-node-budget",
+      "class": "deserialization",
+      "when": "untrusted YAML is parsed into an untyped value (`serde_yaml::Value`, a mapping or a sequence)",
+      "not_when": "the YAML comes only from the program's own files or its operator",
+      "change": "Parse the untrusted text into the narrow typed structure the code needs instead of an untyped value; when an untyped value is needed, first walk the document with a budget of nodes (for example 10,000, aliases counted at every use) and refuse it with an error when the budget is spent, before the real parse. A limit on the request's size does not help: the expansion comes from a small document.",
+      "example": "#[derive(serde::Deserialize)]\nstruct Template { name: String, steps: Vec<String> }\nlet template: Template = serde_yaml::from_str(&text).map_err(|error| bad_request(error))?;"
+    },
+    {
+      "id": "yaml-typed-target",
+      "class": "deserialization",
+      "when": "the code reads a few known fields out of an untyped YAML value",
+      "not_when": "the document's shape is open by design (an editor, a passthrough)",
+      "change": "Declare a struct with exactly the fields the code reads and deserialize into it; serde then never follows aliases under fields the struct does not have, and the rest of the code uses the typed fields.",
+      "example": "#[derive(serde::Deserialize)]\nstruct Compose { services: std::collections::BTreeMap<String, Service> }\nlet compose: Compose = serde_yaml::from_str(&text)?;"
     }
   ]
 }

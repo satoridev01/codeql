@@ -29,6 +29,8 @@ pub enum Family {
     Allocation,
     /// A hard-coded key that signs the program's tokens: a token minted with it is accepted.
     Credential,
+    /// A document whose aliases expand beyond any memory: the program dies parsing it.
+    Deserialization,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -133,10 +135,10 @@ pub const CATALOG: &[ClassInfo] = &[
         cwe: "CWE-502",
         severity: Severity::High,
         name: "Deserialization of untrusted data",
-        drive: Drive::NotYet("no oracle yet: the effect depends on the deserialized type, and no generic per-run effect exists for serde formats"),
-        description: "Data an attacker controls is deserialized into application types, which can exhaust memory or build states the program does not expect.",
-        remediation: "Bound the input size, deserialize into narrow types with `deny_unknown_fields`, and validate the result before use.",
-        cvss_impact: "VC:N/VI:L/VA:H/SC:N/SI:N/SA:N",
+        drive: Drive::Driven(Family::Deserialization),
+        description: "Data an attacker controls is deserialized without a bound on what it expands to: a YAML document a few kilobytes long whose anchors are referenced through aliases expands into millions of nodes when it is parsed into an untyped value, and the program exhausts its memory and stops serving everyone.",
+        remediation: "Parse untrusted YAML into a narrow typed structure (aliases under fields it does not have are not followed), or walk the document once with a node budget before the real parse; a size cap on the request does not help, since the expansion comes from a small document.",
+        cvss_impact: "VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
     },
     ClassInfo {
         rule: "rust/uncontrolled-allocation-size",
