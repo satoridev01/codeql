@@ -169,6 +169,13 @@ pub trait Sandbox {
         Vec::new()
     }
 
+    /// The small one-line files the program wrote since it started whose names say they hold
+    /// a code a person reads at first start (`setup.code`, `invite_code`, `admin.pin`):
+    /// (path, content).
+    fn created_codes(&mut self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
     /// Whether the program serves HTTPS, so its requests and PoCs use `https://`.
     fn tls(&self) -> bool {
         false
@@ -448,6 +455,15 @@ pub fn credential_script(directories: &str, started: &str) -> String {
     // a file), then the lines of the configuration files the program wrote that set a key named
     // like a token (`api_token = "…"`), marked `path#config`.
     const SCRIPT: &str = r#"for d in DIRS; do [ -d "$d" ] && find "$d" -maxdepth 5 -type f -size -2k -newer STARTED \( -iname '*token*' -o -iname '*secret*' -o -iname '*api*key*' -o -iname '*password*' -o -iname '*credential*' -o -iname '*passwd*' \) 2>/dev/null; done | sort -u | head -8 | while read -r f; do printf '%s\t%s\n' "$f" "$(head -c 400 "$f" | tr -d '\r\n')"; done; for d in DIRS; do [ -d "$d" ] && find "$d" -maxdepth 5 -type f -size -64k -newer STARTED \( -iname '*.toml' -o -iname '*.json' -o -iname '*.yaml' -o -iname '*.yml' -o -iname '*.ini' -o -iname '*.conf' -o -iname '*.env' -o -iname '.env' \) 2>/dev/null; done | sort -u | head -12 | while read -r f; do grep -i -E '(token|api[_-]?key)["'"'"']?[[:space:]]*[:=]' "$f" 2>/dev/null | head -4 | while IFS= read -r line; do printf '%s#config\t%s\n' "$f" "$line"; done; done"#;
+    SCRIPT.replace("DIRS", directories).replace("STARTED", started)
+}
+
+/// A shell script that lists, as `path<TAB>content`, the small files under `directories` newer
+/// than `started` whose names say they hold a first-start code.
+pub fn code_script(directories: &str, started: &str) -> String {
+    const SCRIPT: &str = r#"for d in DIRS; do [ -d "$d" ] && find "$d" -maxdepth 5 -type f -size -1k -newer STARTED \( -iname '*code*' -o -iname '*setup*' -o -iname '*invite*' -o -iname '*pin*' -o -iname '*otp*' \) 2>/dev/null; done | sort -u | head -8 | while read -r f; do printf '%s	%s
+' "$f" "$(head -c 200 "$f" | tr -d '
+')"; done"#;
     SCRIPT.replace("DIRS", directories).replace("STARTED", started)
 }
 

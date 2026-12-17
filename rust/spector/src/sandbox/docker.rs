@@ -1016,6 +1016,18 @@ impl Sandbox for DockerSandbox {
         self.tls
     }
 
+    fn created_codes(&mut self) -> Vec<(String, String)> {
+        let script = crate::sandbox::code_script("/app /data \"$HOME\" /root /home /tmp /var/lib", STARTED_FILE);
+        let found = self.exec(&["sh", "-c", &script], None, QUICK);
+        found
+            .out()
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .map(|(path, value)| (path.trim().to_string(), value.trim().to_string()))
+            .filter(|(path, value)| !path.ends_with(".rs") && (4..=128).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_graphic()))
+            .collect()
+    }
+
     fn created_credentials(&mut self) -> Vec<(String, String)> {
         // Small files the program wrote since it started, named like a credential, in the
         // places a program keeps its state.

@@ -522,7 +522,16 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, S
             _ => csrf.clone(),
         };
         let first = Account { username: SEED_USERNAME.to_string(), email: SEED_EMAIL.to_string(), password: SEED_PASSWORD.to_string() };
-        let response = sandbox.send(&request_with(setup, &first, false, &form));
+        let mut spec = request_with(setup, &first, false, &form);
+        // A setup that asks for the code the program wrote at its first start, for whoever reads
+        // its files (`setup.code` for a field `code`): what the host's operator would type.
+        let codes = sandbox.created_codes();
+        for field in setup.fields.iter().filter(|field| credential(&field.name).is_none()) {
+            if let Some(value) = code_for(&field.name, &codes) {
+                fill_field(&mut spec, &field.name, &value);
+            }
+        }
+        let response = sandbox.send(&spec);
         answers.push(format!("setup {} {} answered {}", setup.method, setup.path, response.status));
         set_up = response.status / 100 == 2 || is_redirect(response.status);
         // Some setups open the administrator's session at once.
@@ -591,6 +600,37 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, S
     }
     let protection = if csrf.token.is_some() { "; the login page handed out an anti-CSRF token" } else { "" };
     Err(format!("signing in through {} opened no session ({}{protection})", plan.describe(), answers.join(", ")))
+}
+
+/// The content of the first-start code file a setup field names: a file whose name contains the
+/// field's (`setup.code` for `code`, `invite_code.txt` for `invite_code`).
+fn code_for(field: &str, codes: &[(String, String)]) -> Option<String> {
+    let lower = field.to_ascii_lowercase();
+    let codeish = ["code", "token", "key", "pin", "otp", "secret"].iter().any(|word| lower.contains(word));
+    if !codeish {
+        return None;
+    }
+    codes
+        .iter()
+        .find(|(path, _)| path.rsplit('/').next().unwrap_or_default().to_ascii_lowercase().replace(['-', '.'], "_").contains(&lower))
+        .map(|(_, value)| value.clone())
+}
+
+/// `spec` with the JSON or form field `name` set to `value`.
+fn fill_field(spec: &mut RequestSpec, name: &str, value: &str) {
+    let Some(body) = spec.body.as_mut() else { return };
+    if let Ok(serde_json::Value::Object(mut object)) = serde_json::from_str::<serde_json::Value>(body) {
+        object.insert(name.to_string(), serde_json::Value::String(value.to_string()));
+        *body = serde_json::Value::Object(object).to_string();
+        return;
+    }
+    let pairs: Vec<String> = body
+        .split('&')
+        .filter(|pair| pair.split('=').next() != Some(name))
+        .map(str::to_string)
+        .chain(std::iter::once(format!("{}={}", util::percent_encode(name), util::percent_encode(value))))
+        .collect();
+    *body = pairs.join("&");
 }
 
 /// What a sign-in request got.
@@ -735,6 +775,17 @@ mod tests {
         // A `username` field takes no email: one request per password.
         let named = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("username"), field("password")], untyped: false };
         assert_eq!(default_attempts(&Plan { register: None, setup: None, login: named, seeded: false }, &Csrf::default()).len(), DEFAULT_PASSWORDS.len());
+    }
+
+    #[test]
+    fn a_setup_code_the_program_wrote_fills_its_field() {
+        let codes = vec![("/data/setup.code".to_string(), "7G2KQ9".to_string()), ("/tmp/x.pin".to_string(), "1234".to_string())];
+        assert_eq!(code_for("code", &codes).as_deref(), Some("7G2KQ9"));
+        assert_eq!(code_for("pin", &codes).as_deref(), Some("1234"));
+        assert_eq!(code_for("username", &codes), None);
+        let mut spec = RequestSpec { method: "POST".into(), path: "/api/setup".into(), headers: Vec::new(), body: Some(r#"{"code":"spector","username":"a"}"#.into()) };
+        fill_field(&mut spec, "code", "7G2KQ9");
+        assert_eq!(spec.body.as_deref(), Some(r#"{"code":"7G2KQ9","username":"a"}"#));
     }
 
     #[test]
