@@ -218,3 +218,60 @@ Non-goals
 - Other CodeQL languages.
 - Per-class fix code. Fixes come from a model; proofs come from code.
 - Treating a status code, a crash or a model's opinion as proof.
+
+
+Online roadmap: ten times more valid exploits
+---------------------------------------------
+
+The directions do not change: every finding is proven by a deterministic oracle and
+negative controls, never declared by a model, so nothing is fabricated; every finding
+that is proven is raised in Satori, with a fix or without; at least 80% of them carry a
+tool-generated fix proven by the sandwich and accepted by the peer review; every change
+is generic, never a repository's special case; the engine grows by itself through its
+recipe books; the online host is shared and nothing goes that this work did not create.
+
+The measure is valid exploits: repositories with a verified, published finding per day,
+and how steadily they come (the hours between them), at the same 80% of proven fixes.
+
+Consistency comes first, because a regression costs more than any engine gains:
+
+- Positives. Every online repository that ever verified runs on each new revision
+  (target `positives`), as the benchmarks do. One that stops verifying is a regression:
+  the change since the revision that verified it is found and fixed before anything else.
+- Canary lane. A change is installed as the canary (`canary.sh`): the positives and the
+  benchmarks run it while the other passes keep the last promoted revision; it is
+  promoted (`promote.sh`) only when the canary verified what they verified before.
+  `hotswap.sh`, which installs everywhere at once, is for an emergency.
+- Batches. Changes are installed in batches, and a pass's controller is restarted at most
+  every few hours: a restart drains the work in flight.
+- Alarm. Hours without a verified finding while throughput is normal are a loss to
+  explain, never bad luck.
+
+Then the engines, in the order of the losses they remove (measured each hour):
+
+1. Throughput. The host is bound by its disk with its memory idle: CodeQL databases and
+   build outputs in RAM; then more scans and verifications in parallel, as far as the 20
+   cores and the I/O pressure allow; repositories that cannot run (desktop, embedded,
+   GUI) dropped at screening, before they take a slot.
+2. Authentication. The largest loss of attack requests. Tokens forged with the
+   hard-coded secrets CodeQL reports (a verified authentication bypass on its own); the
+   registered account promoted through the database sidecar the verifier owns; the
+   program's mail caught by a sidecar so a confirmation link or a magic link is followed;
+   the program's own commands that create its first account run before it starts.
+3. Resource chaining. A route acting on something that must exist first gets it created
+   through the program's own route, its identifier read from the answer.
+4. More provable classes. Open redirect, template injection and response header injection
+   with deterministic oracles; then broken access control with two accounts, one reading
+   or changing the other's resource.
+5. Precision and coverage. Barriers learned from requests that reached a sink without an
+   effect (true negatives) so false candidates stop spending the budget; more sinks for
+   the classes that verify (HTTP clients, HTML outputs); argument injection through the
+   options of the programs a value reaches (git, curl, tar, find, rsync) for
+   `Command::arg` flows.
+6. Extraction. Files CodeQL could not extract (macros, build scripts) are flows never
+   seen: macro expansion in the sandboxed extraction.
+
+Each engine also teaches the others: what enables a verification is recorded and becomes
+an exploit recipe; a proven fix becomes a recipe or an example. Hands-on work on what
+blocks a real attack path in a particular repository is in scope, as long as what is
+changed is general.
