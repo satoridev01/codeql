@@ -452,7 +452,8 @@ class Pipeline:
                 self.skip(job, "clone", "intentionally-vulnerable", detail=deliberate)
                 return False
         job.screened = screen.screen(destination)
-        reason = screen.skip_reason(job.screened)
+        # The screen reads Rust sources; another language's scan decides by its candidates.
+        reason = screen.skip_reason(job.screened) if self.options.language.lower() == "rust" else None
         if reason:
             self.skip(job, "clone", reason)
             return False
