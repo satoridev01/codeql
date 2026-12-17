@@ -687,7 +687,9 @@ fn request_accessor(text: &str) -> Option<InputLocation> {
         return None;
     }
     let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
-    if has(&[".form", ".POST", ".files", "request.body", "req.body", "FILES"]) {
+    if has(&[".files", "FILES", "IFormFile", "UploadFile", "multipart"]) {
+        Some(InputLocation::Multipart)
+    } else if has(&[".form", ".POST", "request.body", "req.body"]) {
         Some(InputLocation::Form)
     } else if has(&[".json", "get_json", ".data["]) {
         Some(InputLocation::Json)

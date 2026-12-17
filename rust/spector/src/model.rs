@@ -140,6 +140,9 @@ pub enum InputLocation {
     Header,
     /// An argument of an MCP `tools/call` request, by name.
     Tool,
+    /// A field of a `multipart/form-data` body that also uploads a file (the verifier adds the
+    /// file part; when the input is that part, the value is its file name).
+    Multipart,
 }
 
 /// A value another input of the same request needs so the handler accepts it.

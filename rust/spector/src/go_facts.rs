@@ -175,7 +175,8 @@ fn input_location(kind: &str) -> Option<InputLocation> {
     match kind {
         "query" | "url" => Some(InputLocation::Query),
         "path" | "route" => Some(InputLocation::Path),
-        "form" | "multipart" => Some(InputLocation::Form),
+        "form" => Some(InputLocation::Form),
+        "multipart" => Some(InputLocation::Multipart),
         "json" => Some(InputLocation::Json),
         "header" => Some(InputLocation::Header),
         "body" => Some(InputLocation::Body),
