@@ -321,6 +321,10 @@ fn choose_runtime(options: &VerifyOptions) -> Result<Runtime, String> {
     }
 }
 
+/// The model steps a group's candidates went through (`build-agent`, `model-marker`,
+/// `model-request`), entered in each verdict's ledger: tried by every candidate that went
+/// through them, enabling the ones that verified. The ledger is how the hourly analysis tells
+/// which model step, in which language, fails and needs its prompt or a recipe.
 #[allow(clippy::too_many_arguments)]
 fn run_group(
     root: &Path,
@@ -332,6 +336,40 @@ fn run_group(
     options: &VerifyOptions,
     progress: &Progress,
     notes: &mut Vec<String>,
+) -> BTreeMap<usize, Verdict> {
+    let mut steps: BTreeMap<usize, Vec<&'static str>> = BTreeMap::new();
+    if launch.plan.is_some() {
+        for index in members {
+            steps.entry(*index).or_default().push("build-agent");
+        }
+    }
+    let mut verdicts = run_group_steps(root, file, launch, members, groups, runtime, options, progress, notes, &mut steps);
+    for (index, verdict) in verdicts.iter_mut() {
+        for step in steps.get(index).into_iter().flatten() {
+            let exploitation = &mut verdict.exploitation;
+            if !exploitation.tried_by.iter().any(|known| known == step) {
+                exploitation.tried_by.push(step.to_string());
+            }
+            if exploitation.is_verified() && !exploitation.enabled_by.iter().any(|known| known == step) {
+                exploitation.enabled_by.push(step.to_string());
+            }
+        }
+    }
+    verdicts
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_group_steps(
+    root: &Path,
+    file: &CandidateFile,
+    launch: &Launch,
+    members: &[usize],
+    groups: &BTreeMap<usize, usize>,
+    runtime: Runtime,
+    options: &VerifyOptions,
+    progress: &Progress,
+    notes: &mut Vec<String>,
+    steps: &mut BTreeMap<usize, Vec<&'static str>>,
 ) -> BTreeMap<usize, Verdict> {
     let mut verdicts = BTreeMap::new();
     let skip_all = |reason: String, verdicts: &mut BTreeMap<usize, Verdict>| {
@@ -393,7 +431,12 @@ fn run_group(
         } else {
             // A language without a deterministic instrumenter: a model inserts the markers.
             match options.fix.as_ref().filter(|fix| fix.llm) {
-                Some(model) => instrument::instrument_with_model(&pristine, &sites, path, model),
+                Some(model) => {
+                    for index in indexes {
+                        steps.entry(*index).or_default().push("model-marker");
+                    }
+                    instrument::instrument_with_model(&pristine, &sites, path, model)
+                }
                 None => instrument::Instrumented {
                     text: pristine.clone(),
                     failed: sites.iter().map(|site| (site.id.clone(), "no instrumenter for this language and no model to place a marker".to_string())).collect(),
@@ -560,6 +603,7 @@ fn run_group(
         // input goes); it suggests only, and the attack and the oracles decide as for any other.
         let recovered: Option<Candidate>;
         let candidate: &Candidate = if candidate.entry.kind == "request" && candidate.entry.route.is_none() {
+            steps.entry(*index).or_default().push("model-request");
             let suggested = options
                 .fix
                 .as_ref()
