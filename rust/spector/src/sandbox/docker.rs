@@ -908,6 +908,18 @@ impl Sandbox for DockerSandbox {
         }
     }
 
+    fn written_anywhere(&mut self, needle: &str) -> bool {
+        let mut roots = vec![self.app_dir(), "/tmp".to_string(), "/data".to_string()];
+        roots.extend(self.writable.iter().cloned());
+        let mut args: Vec<String> = vec!["find".to_string()];
+        args.extend(roots);
+        args.extend(["-maxdepth", "8", "-name"].iter().map(|arg| arg.to_string()));
+        args.push(format!("*{needle}*"));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let found = self.exec(&args, None, QUICK);
+        found.out().lines().any(|line| !line.trim().is_empty())
+    }
+
     fn find_in_app(&mut self, needle: &str) -> Vec<String> {
         let root = self.app_dir();
         let pattern = format!("*{needle}*");

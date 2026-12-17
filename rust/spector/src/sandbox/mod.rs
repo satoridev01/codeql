@@ -233,6 +233,12 @@ pub trait Sandbox {
     /// Paths, relative to the working directory, of files whose name contains `needle`.
     fn find_in_app(&mut self, needle: &str) -> Vec<String>;
 
+    /// Whether an entry (a file or a directory) whose name contains `needle` exists anywhere
+    /// the program may write: its directory, `/tmp`, `/data` and the directories it was given.
+    fn written_anywhere(&mut self, needle: &str) -> bool {
+        !self.find_in_app(needle).is_empty()
+    }
+
     /// Runs a shell script in the application's container, as the program's user, with `input`
     /// on its standard input: what it printed, or why it failed.
     fn run_in_app(&mut self, _script: &str, _input: Option<&str>) -> Result<String, String> {

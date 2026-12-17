@@ -575,13 +575,22 @@ impl Privilege {
 
 /// Registers a throwaway account (when the program has a registration route) and signs in
 /// with it. The headers that carry the session and its privileges, or why none was opened.
+/// The account the verifier registers, one per run: signing in again (after the account was
+/// promoted, so its new role is in the session) signs the same account in, and a restarted
+/// program, with a fresh database, registers it anew.
+fn run_account() -> Account {
+    static ACCOUNT: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    let (nonce, password) = ACCOUNT.get_or_init(|| {
+        (
+            util::hex(&util::random_bytes(4)),
+            format!("Tz{}!Qa{}#9w", util::hex(&util::random_bytes(6)), util::hex(&util::random_bytes(3)).to_ascii_uppercase()),
+        )
+    });
+    Account { username: format!("spector{nonce}"), email: format!("spector{nonce}@example.com"), password: password.clone() }
+}
+
 pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, String)>, Privilege), String> {
-    let nonce = util::hex(&util::random_bytes(4));
-    let account = Account {
-        username: format!("spector{nonce}"),
-        email: format!("spector{nonce}@example.com"),
-        password: format!("Tz{}!Qa{}#9w", util::hex(&util::random_bytes(6)), util::hex(&util::random_bytes(3)).to_ascii_uppercase()),
-    };
+    let account = run_account();
     // A program that protects its forms against CSRF hands the token out on the form's page.
     let csrf = fetch_csrf(sandbox, &plan.login);
     let opened_with = |session: Vec<(String, String)>| with_csrf(session, &csrf);
