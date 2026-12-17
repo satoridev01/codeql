@@ -142,6 +142,10 @@ struct OutputArgs {
 
 #[derive(Args)]
 struct VerifyArgs {
+    /// The language to analyze (rust, go, java, javascript, python, ruby, csharp); detected from
+    /// the checkout's nearest manifest when absent
+    #[arg(long, env = "SPECTOR_LANGUAGE")]
+    language: Option<String>,
     /// Sandbox runtime
     #[arg(long, value_enum, default_value = "auto")]
     runtime: RuntimeArg,
@@ -408,6 +412,7 @@ fn verify_options(args: &VerifyArgs, strict: bool) -> VerifyOptions {
         feedback: std::env::var("SPECTOR_FIX_REVIEW_FEEDBACK").ok().filter(|text| !text.trim().is_empty()),
     });
     VerifyOptions {
+        language: args.language.as_deref().and_then(crate::language::Language::from_name),
         runtime,
         strict,
         max_candidates: args.max_candidates.max(1),
@@ -467,7 +472,12 @@ fn scan(args: ScanArgs) -> Result<u8> {
                 notes.push(note);
             }
             let work = util::temp_dir("rustspector-scan").context("creating a work directory")?;
-            let language = crate::language::Language::detect(&root);
+            let language = args
+                .verification
+                .language
+                .as_deref()
+                .and_then(crate::language::Language::from_name)
+                .unwrap_or_else(|| crate::language::Language::detect(&root));
             if language != crate::language::Language::Rust {
                 notes.push(format!("the checkout is analyzed as {} (its manifest is nearest the root)", language.codeql()));
             }
@@ -577,6 +587,7 @@ fn replay(args: ReplayArgs) -> Result<u8> {
         candidates: vec![finding.candidate.clone()],
     };
     let options = VerifyOptions {
+        language: None,
         runtime: match args.runtime {
             RuntimeArg::Local => Runtime::Local,
             RuntimeArg::Docker => Runtime::Docker,

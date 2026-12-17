@@ -36,6 +36,8 @@ pub enum Runtime {
 }
 
 pub struct VerifyOptions {
+    /// The language the scan analyzed (`--language`); detected from the checkout when absent.
+    pub language: Option<crate::language::Language>,
     pub runtime: Runtime,
     /// Fail instead of skipping when no sandbox runtime is available.
     pub strict: bool,
@@ -172,7 +174,7 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
                 let mut groups: Vec<(Launch, Vec<usize>)> = Vec::new();
                 for index in drivable {
                     let candidate = &file.candidates[index];
-                    let found = match crate::language::Language::detect(root) {
+                    let found = match options.language.unwrap_or_else(|| crate::language::Language::detect(root)) {
                         crate::language::Language::Go => crate::project::go_launch_for(root, &candidate.sink.file),
                         crate::language::Language::Rust => workspace.launch_for(root, &candidate.sink.file),
                         other => planned_launch(root, other, options),
@@ -462,7 +464,7 @@ fn run_group(
         }
     }
     let target = Target {
-        language: crate::language::Language::detect(root),
+        language: options.language.unwrap_or_else(|| crate::language::Language::detect(root)),
         source: work.clone(),
         launch: launch.clone(),
         env: example_env,

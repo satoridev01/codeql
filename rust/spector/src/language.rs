@@ -70,6 +70,18 @@ impl Language {
         !matches!(self, Language::Rust | Language::Go)
     }
 
+    /// A language by the name a person or the online pass gives it (`Rust`, `go`, `javascript` …).
+    pub fn from_name(name: &str) -> Option<Language> {
+        let name = name.trim().to_ascii_lowercase();
+        ALL.iter().copied().find(|language| language.codeql() == name).or(match name.as_str() {
+            "golang" => Some(Language::Go),
+            "typescript" | "js" | "ts" => Some(Language::JavaScript),
+            "c#" | "cs" => Some(Language::CSharp),
+            "kotlin" => Some(Language::Java),
+            _ => None,
+        })
+    }
+
     /// The language of a checkout: the one whose manifest is nearest its root (Rust when both
     /// are as near, as before Go was supported), or Rust when neither is found.
     pub fn detect(root: &Path) -> Language {

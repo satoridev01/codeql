@@ -496,7 +496,7 @@ class Pipeline:
         self.emit("stage_started", repository=job.name, stage="static", lane="static")
         job.candidates_path = self.store.run_path("reports", "%s.candidates.json" % job.slug)
         report = self.store.run_path("reports", "%s.static.json" % job.slug)
-        argv = [options.scanner, "scan", str(job.checkout), "--scan-runtime", "docker", "--allow-incomplete",
+        argv = [options.scanner, "scan", str(job.checkout), "--language", options.language.lower(), "--scan-runtime", "docker", "--allow-incomplete",
                 "--out", str(job.candidates_path), "--format", "json", "--output", str(report),
                 "--min-severity", options.min_severity, "--threads", str(options.static_threads),
                 "--ram", str(options.static_ram_mb), "--scan-timeout", str(options.static_timeout)]
@@ -568,7 +568,7 @@ class Pipeline:
     # -- verify -----------------------------------------------------------------------
     def _verify_argv(self, job: Job, spector: Path, report: Path, only: Sequence[str]) -> List[str]:
         options = self.options
-        argv = [options.scanner, "verify", str(job.checkout), "--candidates", str(job.candidates_path),
+        argv = [options.scanner, "verify", str(job.checkout), "--language", options.language.lower(), "--candidates", str(job.candidates_path),
                 "--out", str(spector), "--strict", "--runtime", "docker",
                 "--max-candidates", str(options.max_candidates), "--build-timeout", str(options.build_timeout),
                 "--start-timeout", str(options.start_timeout), "--format", "json", "--output", str(report),
