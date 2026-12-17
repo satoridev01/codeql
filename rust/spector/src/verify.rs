@@ -471,7 +471,13 @@ fn run_group_steps(
             let fingerprint = &file.candidates[*index].fingerprint;
             // A hard-coded key's attack is bound by the key itself (only the flagged literal makes
             // the difference), not by a marker: a key written at top level cannot have one.
-            let keyed = matches!(exploit::family_of(&file.candidates[*index]), Ok(crate::classes::Family::Credential | crate::classes::Family::Cors));
+            // Families whose proof does not rest on a marker: a key, a policy configured at start,
+            // and a slowdown, whose pattern CodeQL reports where it is declared (a static field)
+            // while the match runs elsewhere.
+            let keyed = matches!(
+                exploit::family_of(&file.candidates[*index]),
+                Ok(crate::classes::Family::Credential | crate::classes::Family::Cors | crate::classes::Family::Redos | crate::classes::Family::Exhaustion)
+            );
             match instrumented.failed.iter().find(|(id, _)| id == fingerprint).filter(|_| !keyed) {
                 Some((_, reason)) => {
                     verdicts.insert(

@@ -12,13 +12,18 @@
     </parent>
 
     <groupId>com.example</groupId>
-    <artifactId>java-vulnapp</artifactId>
+    <artifactId>java-vulnapp-extra</artifactId>
     <version>1.0.0</version>
-    <name>java-vulnapp</name>
-    <description>Deliberately vulnerable Spring Boot service: a spector fixture. Never deploy.</description>
+    <name>java-vulnapp-extra</name>
+    <description>Deliberately vulnerable Spring Boot service with more exploitation families: a spector fixture. Never deploy.</description>
 
     <properties>
         <java.version>21</java.version>
+        <!-- Not managed by the Spring Boot parent: pinned here. -->
+        <jjwt.version>0.11.5</jjwt.version>
+        <ognl.version>3.4.7</ognl.version>
+        <commons-jexl3.version>3.6.2</commons-jexl3.version>
+        <mvel2.version>2.5.2.Final</mvel2.version>
     </properties>
 
     <dependencies>
@@ -35,10 +40,55 @@
             <artifactId>h2</artifactId>
             <scope>runtime</scope>
         </dependency>
+        <!-- Every actuator endpoint is exposed (application.properties), with no Spring Security. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.freemarker</groupId>
+            <artifactId>freemarker</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.groovy</groupId>
+            <artifactId>groovy</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>ognl</groupId>
+            <artifactId>ognl</artifactId>
+            <version>${ognl.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-jexl3</artifactId>
+            <version>${commons-jexl3.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.mvel</groupId>
+            <artifactId>mvel2</artifactId>
+            <version>${mvel2.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-api</artifactId>
+            <version>${jjwt.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-impl</artifactId>
+            <version>${jjwt.version}</version>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-jackson</artifactId>
+            <version>${jjwt.version}</version>
+            <scope>runtime</scope>
+        </dependency>
     </dependencies>
 
     <build>
-        <finalName>java-vulnapp</finalName>
+        <finalName>java-vulnapp-extra</finalName>
         <plugins>
             <plugin>
                 <groupId>org.springframework.boot</groupId>

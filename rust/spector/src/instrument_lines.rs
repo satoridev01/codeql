@@ -468,14 +468,25 @@ mod tests {
         let apps = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/apps");
         let cases: &[(&str, &[usize], Lang)] = &[
             ("python-vulnapp/app.py", &[69, 88, 101, 121, 141, 165, 179, 209, 218, 235, 274, 293, 302, 334, 359, 367, 387, 407, 471, 487, 497, 516, 537, 556], Lang::Python),
-            ("js-vulnapp/server.js", &[60, 78, 104, 119, 136], Lang::JavaScript),
-            ("java-vulnapp/src/main/java/com/example/vulnapp/VulnController.java", &[68, 88, 98, 124], Lang::Java),
+            ("js-vulnapp/server.js", &[110, 118, 128, 129, 135, 173, 188, 205, 229, 246, 271, 292, 300, 306, 324, 331, 339, 357, 374, 377, 385, 400, 431, 432, 444, 458, 474, 488, 507, 530, 547, 562, 585, 628, 641], Lang::JavaScript),
+            ("java-vulnapp/src/main/java/com/example/vulnapp/ExtraController.java", &[119, 148, 178, 212, 223, 271, 322, 343, 376, 393, 408, 432, 436, 461, 476, 500, 522, 551, 563], Lang::Java),
+            ("java-vulnapp/src/main/java/com/example/vulnapp/VulnController.java", &[68, 98, 106, 125, 128, 156, 160, 179, 180], Lang::Java),
+            ("csharp-vulnapp/Program.cs", &[56, 72, 79, 101, 119, 138, 197, 216, 235, 265, 275, 306, 327, 344, 370, 398, 419], Lang::CSharp),
+        ];
+        // Where no statement can go (a policy configured at module level, a field initializer)
+        // the rules refuse, by these reasons only; every other sink is marked.
+        let allowed = [
+            "the sink is not inside a function body",
+            "the sink is in a class body, not a function body",
+            "the sink's statement is a clause or a declaration a statement cannot precede",
         ];
         for (file, lines, lang) in cases {
             let source = std::fs::read_to_string(format!("{apps}/{file}")).unwrap();
             let sites: Vec<SinkSite> = lines.iter().map(|line| site(*line, &format!("rss1-{line}"))).collect();
             let result = instrument(&source, &sites, *lang);
-            assert_eq!(result.placed.len(), lines.len(), "{file}: {:?}", result.failed);
+            let unexpected: Vec<&(String, String)> = result.failed.iter().filter(|(_, reason)| !allowed.contains(&reason.as_str())).collect();
+            assert!(unexpected.is_empty(), "{file}: {unexpected:?}");
+            assert!(result.placed.len() * 4 >= lines.len() * 3, "{file}: only {} of {} placed: {:?}", result.placed.len(), lines.len(), result.failed);
             if let Some(directory) = std::env::var_os("SPECTOR_MARKED_DIR") {
                 let name = file.rsplit('/').next().unwrap();
                 std::fs::write(std::path::Path::new(&directory).join(name), &result.text).unwrap();
