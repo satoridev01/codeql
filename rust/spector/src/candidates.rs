@@ -298,6 +298,24 @@ fn candidate(
                 col: step.location.col,
             }
         }
+        None if !sink_location.file.ends_with(".rs") && registration.is_some() => {
+            // Another language, whose entry points the adapter does not recover from the source:
+            // the request is left to a model reading the handler before the attack (its route,
+            // method, where the input goes); it suggests, the oracles decide.
+            let step = registration.expect("checked above");
+            let expr = sources.snippet(&step.location).unwrap_or_else(|| step.message.clone());
+            let guess = request_input_name(&expr);
+            entry = Entry { kind: "request".to_string(), ..Entry::default() };
+            input = Some(InputPlan { location: InputLocation::Query, names: vec![guess.clone()], position: None, siblings: Vec::new(), encoding: None, prefix: None });
+            Source {
+                kind: "http".to_string(),
+                expr,
+                name: Some(guess),
+                file: step.location.file.clone(),
+                line: step.location.line,
+                col: step.location.col,
+            }
+        }
         None => {
             let (kind, reason) = match model {
                 Some("commandargs") => ("cli", "the source is a command-line argument; the driver for command-line programs is not built yet"),
@@ -566,6 +584,26 @@ fn handler_name(handler: &Handler) -> Option<String> {
         Handler::Function { name, .. } => Some(name.clone()),
         _ => None,
     }
+}
+
+/// A first guess at the name of a request input from the expression that reads it: its string
+/// literal (`request.args.get("file")`, `r.URL.Query().Get("name")`), or the last identifier
+/// (`req.query.file`, `name`).
+fn request_input_name(expr: &str) -> String {
+    if let Some(start) = expr.find(['"', '\'']) {
+        let mark = expr[start..].chars().next().unwrap_or('"');
+        if let Some(literal) = expr[start + 1..].split(mark).next() {
+            if !literal.is_empty() && literal.len() <= 60 && literal.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']')) {
+                return literal.to_string();
+            }
+        }
+    }
+    let identifier: String = expr
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .find(|part| !part.is_empty() && !part.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .unwrap_or("q")
+        .to_string();
+    identifier
 }
 
 /// The MCP tool whose function holds the step where the analyzer introduced the taint.
@@ -1160,6 +1198,14 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         fingerprints.dedup();
         assert_eq!(fingerprints.len(), 11, "every finding has its own fingerprint");
         assert!(candidates.iter().all(|candidate| !candidate.trace.is_empty() && candidate.title.contains(" reaches ")));
+    }
+
+    #[test]
+    fn a_request_inputs_name_is_guessed_from_the_expression_that_reads_it() {
+        assert_eq!(request_input_name("request.args.get(\"file\")"), "file");
+        assert_eq!(request_input_name("r.URL.Query().Get(\"name\")"), "name");
+        assert_eq!(request_input_name("req.query.file"), "file");
+        assert_eq!(request_input_name("c.Param('id')"), "id");
     }
 
     #[test]

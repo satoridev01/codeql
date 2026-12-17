@@ -30,10 +30,11 @@ from .discover import RepoCandidate
 #: Classes the adapter has an oracle for; a candidate of another class is reported, not driven.
 DRIVEN_CLASSES = frozenset({"path-traversal", "command-injection", "sql-injection", "ssrf", "log-injection", "xss",
                             "uncontrolled-allocation", "deserialization", "hardcoded-cryptographic-value"})
-#: Entry kinds the adapter drives: an HTTP route, an MCP tool at its endpoint, and the program
-#: itself for a hard-coded key or default password (no route of their own).
+#: Entry kinds the adapter drives: an HTTP route, an MCP tool at its endpoint, the program itself
+#: for a hard-coded key or default password (no route of their own), and a request a model
+#: recovers before the attack, in a language whose routes the adapter does not read itself.
 ROUTED_ENTRIES = frozenset({"http", "mcp"})
-UNROUTED_ENTRIES = frozenset({"credential", "default-password"})
+UNROUTED_ENTRIES = frozenset({"credential", "default-password", "request"})
 SEVERITIES = ("low", "medium", "high", "critical")
 PROGRESS_MARKER = "@@SPECTOR_PROGRESS@@"
 #: How long a review waits for a model that reports a usage limit, and how often it asks again.

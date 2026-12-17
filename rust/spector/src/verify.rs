@@ -384,8 +384,21 @@ fn run_group(
                 SinkSite { line: candidate.sink.line, col: candidate.sink.col, id: candidate.fingerprint.clone() }
             })
             .collect();
-        let instrumented =
-            if path.ends_with(".go") { instrument::instrument_go(&pristine, &sites) } else { instrument::instrument(&pristine, &sites) };
+        let instrumented = if path.ends_with(".go") {
+            instrument::instrument_go(&pristine, &sites)
+        } else if path.ends_with(".rs") {
+            instrument::instrument(&pristine, &sites)
+        } else {
+            // A language without a deterministic instrumenter: a model inserts the markers.
+            match options.fix.as_ref().filter(|fix| fix.llm) {
+                Some(model) => instrument::instrument_with_model(&pristine, &sites, path, model),
+                None => instrument::Instrumented {
+                    text: pristine.clone(),
+                    failed: sites.iter().map(|site| (site.id.clone(), "no instrumenter for this language and no model to place a marker".to_string())).collect(),
+                    ..Default::default()
+                },
+            }
+        };
         for index in indexes {
             let fingerprint = &file.candidates[*index].fingerprint;
             // A hard-coded key's attack is bound by the key itself (only the flagged literal makes
@@ -540,6 +553,39 @@ fn run_group(
             verdicts.insert(*index, Verdict { exploitation: Exploitation::skipped(reason.clone()), fix: None });
             continue;
         }
+        // A language whose entry points the adapter does not recover from the source: a model
+        // reads the handler and suggests the request that reaches it (method, route, where the
+        // input goes); it suggests only, and the attack and the oracles decide as for any other.
+        let recovered: Option<Candidate>;
+        let candidate: &Candidate = if candidate.entry.kind == "request" && candidate.entry.route.is_none() {
+            let suggested = options
+                .fix
+                .as_ref()
+                .filter(|fix| fix.llm)
+                .and_then(|model| crate::hint::ask(root, candidate, &crate::driver::Response::default(), None, model))
+                .and_then(|hint| crate::hint::apply(candidate, &hint));
+            match suggested {
+                Some(mut shaped) if shaped.entry.route.is_some() => {
+                    shaped.entry.kind = "http".to_string();
+                    progress.debug(format!(
+                        "a model suggested the request that reaches the handler: {} {}",
+                        shaped.entry.method.as_deref().unwrap_or("GET"),
+                        shaped.entry.route.as_deref().unwrap_or("?")
+                    ));
+                    recovered = Some(shaped);
+                    recovered.as_ref().unwrap_or(candidate)
+                }
+                _ => {
+                    verdicts.insert(
+                        *index,
+                        Verdict { exploitation: Exploitation::skipped("no request that reaches the handler could be recovered"), fix: None },
+                    );
+                    continue;
+                }
+            }
+        } else {
+            candidate
+        };
         let candidate_started = Instant::now();
         progress.event("candidate_started", Some(&candidate.fingerprint), None, None);
         // Each candidate gets a fresh program, so one exploit's side effects never reach
