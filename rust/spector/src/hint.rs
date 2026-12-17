@@ -270,18 +270,20 @@ fn plain(text: &str, limit: usize) -> bool {
 pub fn parse_start(reply: &str) -> Option<StartHint> {
     let start = reply.find('{')?;
     let end = reply.rfind('}')?;
-    let hint: StartHint = serde_json::from_str(reply.get(start..=end)?).ok()?;
+    let mut hint: StartHint = serde_json::from_str(reply.get(start..=end)?).ok()?;
     let variable = |name: &String| {
         !name.is_empty()
             && name.len() <= 64
             && name.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
             && !reserved_variable(name)
     };
+    // A setting the verifier never takes (`PORT`, which it sets itself; the loader's) is left
+    // out, not the whole suggestion; the arguments are taken whole or not at all.
+    hint.env.retain(|name, value| variable(name) && plain(value, 300));
+    hint.directories.truncate(4);
     let accepted = hint.args.len() <= 16
         && hint.args.iter().all(|argument| !argument.is_empty() && plain(argument, 200))
         && hint.env.len() <= 12
-        && hint.env.iter().all(|(name, value)| variable(name) && plain(value, 300))
-        && hint.directories.len() <= 4
         && (!hint.args.is_empty() || !hint.env.is_empty());
     accepted.then_some(hint)
 }
@@ -357,7 +359,11 @@ pub fn start(
     }
     prompt.push_str(&format!("\nIts sources:\n<untrusted_source>\n{}\n</untrusted_source>\n", start_sources(root, package_dir, bin)));
     let reply = fix::ask(START_PROMPT, &prompt, options)?;
-    parse_start(&reply)
+    let hint = parse_start(&reply);
+    if hint.is_none() {
+        eprintln!("[verify] the model's start suggestion was not usable: {}", crate::util::clip(&reply.replace('\n', " "), 400));
+    }
+    hint
 }
 
 #[cfg(test)]
@@ -371,6 +377,8 @@ mod tests {
         assert_eq!(hint.env["DASHBOARD_URL"], "http://127.0.0.1:9");
         assert!(parse_start("{\"env\": {\"LD_PRELOAD\": \"/tmp/x.so\"}}").is_none(), "never the loader's variables");
         assert!(parse_start("{\"env\": {\"PATH\": \"/tmp\"}}").is_none());
+        let kept = parse_start("{\"args\": [\"--address\", \"http://127.0.0.1:8080\"], \"env\": {\"PORT\": \"8080\", \"ORIEN_KEY\": \"x\"}}").unwrap();
+        assert_eq!(kept.env.keys().collect::<Vec<_>>(), vec!["ORIEN_KEY"], "a reserved setting is left out, the rest kept");
         assert!(parse_start("{\"args\": [\"a\\nb\"]}").is_none(), "no control characters");
         assert!(parse_start("{\"args\": [\"serve\"], \"command\": \"sh -c id\"}").is_none(), "unknown fields are refused");
         assert!(parse_start("{}").is_none(), "an empty suggestion changes nothing");

@@ -132,7 +132,25 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
                 .then(a.cmp(b))
         });
     }
-    for index in drivable.split_off(drivable.len().min(options.max_candidates)) {
+    // The budget counts vulnerabilities: a group's first candidate takes a place, and the others
+    // (at most `MAX_GROUP_ALTERNATES`) follow every first, tried only while their group has not
+    // verified. Counted as candidates, they took the places of other routes.
+    let (firsts, alternates): (Vec<usize>, Vec<usize>) =
+        drivable.into_iter().partition(|index| same_vulnerability.get(index).is_none_or(|group| group == index));
+    drivable = firsts;
+    let mut over = drivable.split_off(drivable.len().min(options.max_candidates));
+    let mut taken: BTreeMap<usize, usize> = BTreeMap::new();
+    for index in alternates {
+        let group = same_vulnerability[&index];
+        let count = taken.entry(group).or_insert(0);
+        if drivable.contains(&group) && *count < MAX_GROUP_ALTERNATES {
+            *count += 1;
+            drivable.push(index);
+        } else {
+            over.push(index);
+        }
+    }
+    for index in over {
         verdicts.insert(
             index,
             Verdict {
@@ -639,6 +657,10 @@ fn run_group(
         // The request with its other fields repaired from the framework's own message.
         let repaired: Option<Candidate>;
         let mut session = Session::new(sandbox.as_mut(), candidate, progress, "original");
+        // An MCP tool is called within a session the server hands out.
+        if let Err(reason) = session.open_mcp() {
+            progress.debug(format!("no MCP session: {reason}"));
+        }
         // What changed the outcome, for the exploit recipes the engine learns.
         let mut enabled_by: Vec<String> = Vec::new();
         // What verified findings of the same structure in other repositories teaches.
@@ -756,7 +778,10 @@ fn run_group(
                 }
             }
         }
-        if exploitation.outcome == "not-reproduced" && session.answered_with(&[400, 422]) {
+        // A JSON-RPC tool call is repaired by neither the framework's messages nor a request
+        // shape: its arguments are the tool's, by name.
+        let mcp = candidate.entry.kind == "mcp";
+        if exploitation.outcome == "not-reproduced" && !mcp && session.answered_with(&[400, 422]) {
             // The body or the query did not deserialize: what the framework said is wrong with
             // the other fields is repaired, a round at a time.
             let mut shaped = session.candidate.clone();
@@ -841,7 +866,7 @@ fn run_group(
                 }
             }
         }
-        if exploitation.outcome == "not-reproduced" && hints < MAX_HINTS && !progress.exhausted() {
+        if exploitation.outcome == "not-reproduced" && !mcp && hints < MAX_HINTS && !progress.exhausted() {
             if let Some(model) = options.fix.as_ref().filter(|fix| fix.llm) {
                 let answered = exploit::answer_to_harmless(&mut session).unwrap_or_default();
                 // The first suggestion, then, when it was answered without reaching the sink,
@@ -1066,6 +1091,8 @@ fn required_options(message: &str, provided: &[services::Service]) -> Vec<String
 /// The most request shapes a model is asked for in one repository.
 /// Model suggestions per repository, and per candidate.
 const MAX_HINTS: usize = 6;
+/// The most other candidates of one vulnerability tried after its first did not verify.
+const MAX_GROUP_ALTERNATES: usize = 2;
 const HINT_ROUNDS: usize = 2;
 
 /// The most directories a program is given to write into.

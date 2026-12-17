@@ -789,149 +789,16 @@ impl Sandbox for DockerSandbox {
     }
 
     fn start(&mut self, variant: &str) -> Result<(), StageError> {
-        self.ensure_networks()?;
-        // Every start runs under a name of its own: the previous container, still being
-        // removed by a busy daemon, never holds the new one's name (the teardown removes them all).
-        self.remove_app();
-        self.app_generation += 1;
-        self.port = None;
-        let mut args = vec!["run".to_string(), "-d".to_string(), "--name".to_string(), "APP-NAME".to_string()];
-        args.extend(self.labels());
-        args.extend(self.weight());
-        let tmpfs = |path: &str, size: &str, exec: bool| {
-            format!("{path}:rw,nosuid,{}size={size},uid=10001,gid=10001,mode=0755", if exec { "exec," } else { "" })
-        };
-        args.extend(
-            [
-                "--network", &self.name("net"), "--network-alias", "app", "--read-only",
-                "--tmpfs", "/tmp:rw,exec,nosuid,size=256m,mode=1777",
-                "--tmpfs", &tmpfs("/app", "768m", true),
-                "--tmpfs", &tmpfs("/spector-canary", "16m", true),
-                "--tmpfs", &tmpfs("/spector-out", "16m", false),
-                "--tmpfs", &tmpfs("/spector-sink", "8m", false),
-                "-v", &format!("{}:/src:ro", self.name("src")),
-                "-v", &format!("{}:/spector-bin:ro", self.name("bin")),
-                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-                "--pids-limit", &self.options.pids.to_string(),
-                "--memory", &self.options.memory, "--memory-swap", &self.options.memory,
-                "--cpus", &self.options.cpus, "--user", USER, "--init", "--workdir", "/app",
-                "--log-driver", "json-file", "--log-opt", "max-size=5m", "--log-opt", "max-file=1",
-                "-e", "HOME=/tmp", "-e", &format!("{SINK_LOG_ENV}=/spector-sink/hits"),
-            ]
-            .iter()
-            .map(|arg| (*arg).to_string()),
-        );
-        // `/data` is where a program packaged for containers keeps its state by convention; it
-        // is there, empty and writable, before the program asks.
-        args.push("--tmpfs".to_string());
-        args.push(tmpfs("/data", "256m", false));
-        for directory in self.writable.iter().filter(|directory| directory.as_str() != "/data") {
-            args.push("--tmpfs".to_string());
-            args.push(tmpfs(directory, "64m", false));
-        }
-        let mut environment = base_env(APP_PORT, "0.0.0.0");
-        for (key, value) in &self.target.env {
-            if !environment.iter().any(|(known, _)| known == key) {
-                environment.push((key.clone(), value.clone()));
+        match self.start_once(variant) {
+            // The container itself went away (removed on a shared host, a daemon that lost
+            // it): that says nothing of the program, and taken as its failure it cost every
+            // later candidate of the repository. Started again once.
+            Err(StageError::Start(message)) if vanished(&message) => {
+                self.notes.push("the application container went away while the program started; it was started again".to_string());
+                self.start_once(variant)
             }
+            other => other,
         }
-        services::apply(&self.services, &mut environment);
-        for (key, value) in environment {
-            args.push("-e".to_string());
-            args.push(format!("{key}={value}"));
-        }
-        args.push(self.image.clone());
-        args.extend(["sh".to_string(), "-c".to_string()]);
-        let arguments: String = self.target.args.iter().map(|arg| format!(" {}", util::shell_quote(arg))).collect();
-        args.push(format!(
-            // The container outlives the program and records how it ended, so what the
-            // program left (the sink record, its output) can be read after it died.
-            "cp -a /src/. /app/ && cd {} || exit 1; touch {STARTED_FILE}; /spector-bin/{variant}{arguments}; echo $? > {EXIT_FILE}; exec sleep infinity",
-            util::shell_quote(&self.start_dir("/app"))
-        ));
-        // The previous program's container can outlive its removal when the daemon is slow to
-        // answer: the run removes it and starts again.
-        let mut started = Err(String::new());
-        for _ in 0..2 {
-            let name = self.app_name();
-            args[3] = name.clone();
-            started = run_detached(&args, &name);
-            match &started {
-                Err(failure) if name_in_use(failure) => {
-                    // The old container still holds the name: leave it to the daemon (the
-                    // teardown removes every name used) and start under the next one.
-                    self.app_generation += 1;
-                }
-                _ => break,
-            }
-        }
-        if let Err(failure) = started {
-            return Err(StageError::Infrastructure(format!("could not start the application container: {failure}")));
-        }
-        if self.has_public_network {
-            let _ = docker(&["network", "connect", &self.name("pub"), &self.app_name()], None, QUICK);
-        }
-
-        let deadline = Instant::now() + self.options.start_timeout;
-        let mut listening: Vec<u16>;
-        // One exec per round says both whether the program ended and what listens: the
-        // daemon serves every sandbox on the host, and each call costs it.
-        let probe = format!("test -e {EXIT_FILE} && echo SPECTOR-ENDED; cat /proc/net/tcp /proc/net/tcp6 2>/dev/null; true");
-        loop {
-            let table = self.exec(&["sh", "-c", &probe], None, QUICK);
-            let ended = table.out().contains("SPECTOR-ENDED") || (!table.ok() && !self.running());
-            if ended {
-                return Err(StageError::Start(format!(
-                    "the program exited before it listened:\n{}",
-                    util::tail(&self.logs(), 40)
-                )));
-            }
-            listening = listening_ports(&table.out());
-            // The port the program was asked to use first, then any other listener. A program
-            // may also serve a health or metrics endpoint on another port, which answers `/`
-            // with 404: a port whose `/` is something else is the application's.
-            let private = crate::sandbox::loopback_ports(&table.out());
-            listening.sort_by_key(|port| (*port != APP_PORT, private.contains(port)));
-            let mut answering: Option<(u16, bool)> = None;
-            for port in &listening {
-                self.port = Some(*port);
-                // HTTP, then HTTPS when the port took the connection but did not speak HTTP.
-                let mut reply = None;
-                for tls in [false, true] {
-                    self.tls = tls;
-                    let answer = self.send(&RequestSpec::get("/"));
-                    if answer.answered() {
-                        reply = Some(answer);
-                        break;
-                    }
-                    if answer.error.as_deref().is_some_and(|error| error.contains("Failed to connect") || error.contains("Connection refused")) {
-                        break;
-                    }
-                }
-                let Some(answer) = reply else { continue };
-                if answer.status != 404 || listening.len() == 1 {
-                    return Ok(());
-                }
-                answering.get_or_insert((*port, self.tls));
-            }
-            if let Some((port, tls)) = answering {
-                self.port = Some(port);
-                self.tls = tls;
-                return Ok(());
-            }
-            self.port = None;
-            self.tls = false;
-            if Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1000));
-        }
-        let seconds = self.options.start_timeout.as_secs();
-        Err(StageError::Start(if listening.is_empty() {
-            format!("the program did not listen within {seconds} s:\n{}", util::tail(&self.logs(), 40))
-        } else {
-            format!("the program listens on port(s) {listening:?} but did not answer HTTP within {seconds} s")
-        }))
     }
 
     fn set_env(&mut self, key: &str, value: &str) {
@@ -1169,6 +1036,159 @@ impl Sandbox for DockerSandbox {
     }
 }
 
+/// Whether a start failure is the container's disappearance, not the program's exit.
+fn vanished(message: &str) -> bool {
+    message.contains("No such container")
+}
+
+impl DockerSandbox {
+    fn start_once(&mut self, variant: &str) -> Result<(), StageError> {
+        self.ensure_networks()?;
+        // Every start runs under a name of its own: the previous container, still being
+        // removed by a busy daemon, never holds the new one's name (the teardown removes them all).
+        self.remove_app();
+        self.app_generation += 1;
+        self.port = None;
+        let mut args = vec!["run".to_string(), "-d".to_string(), "--name".to_string(), "APP-NAME".to_string()];
+        args.extend(self.labels());
+        args.extend(self.weight());
+        let tmpfs = |path: &str, size: &str, exec: bool| {
+            format!("{path}:rw,nosuid,{}size={size},uid=10001,gid=10001,mode=0755", if exec { "exec," } else { "" })
+        };
+        args.extend(
+            [
+                "--network", &self.name("net"), "--network-alias", "app", "--read-only",
+                "--tmpfs", "/tmp:rw,exec,nosuid,size=256m,mode=1777",
+                "--tmpfs", &tmpfs("/app", "768m", true),
+                "--tmpfs", &tmpfs("/spector-canary", "16m", true),
+                "--tmpfs", &tmpfs("/spector-out", "16m", false),
+                "--tmpfs", &tmpfs("/spector-sink", "8m", false),
+                "-v", &format!("{}:/src:ro", self.name("src")),
+                "-v", &format!("{}:/spector-bin:ro", self.name("bin")),
+                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                "--pids-limit", &self.options.pids.to_string(),
+                "--memory", &self.options.memory, "--memory-swap", &self.options.memory,
+                "--cpus", &self.options.cpus, "--user", USER, "--init", "--workdir", "/app",
+                "--log-driver", "json-file", "--log-opt", "max-size=5m", "--log-opt", "max-file=1",
+                "-e", "HOME=/tmp", "-e", &format!("{SINK_LOG_ENV}=/spector-sink/hits"),
+            ]
+            .iter()
+            .map(|arg| (*arg).to_string()),
+        );
+        // `/data` is where a program packaged for containers keeps its state by convention; it
+        // is there, empty and writable, before the program asks.
+        args.push("--tmpfs".to_string());
+        args.push(tmpfs("/data", "256m", false));
+        for directory in self.writable.iter().filter(|directory| directory.as_str() != "/data") {
+            args.push("--tmpfs".to_string());
+            args.push(tmpfs(directory, "64m", false));
+        }
+        let mut environment = base_env(APP_PORT, "0.0.0.0");
+        for (key, value) in &self.target.env {
+            if !environment.iter().any(|(known, _)| known == key) {
+                environment.push((key.clone(), value.clone()));
+            }
+        }
+        services::apply(&self.services, &mut environment);
+        for (key, value) in environment {
+            args.push("-e".to_string());
+            args.push(format!("{key}={value}"));
+        }
+        args.push(self.image.clone());
+        args.extend(["sh".to_string(), "-c".to_string()]);
+        let arguments: String = self.target.args.iter().map(|arg| format!(" {}", util::shell_quote(arg))).collect();
+        args.push(format!(
+            // The container outlives the program and records how it ended, so what the
+            // program left (the sink record, its output) can be read after it died.
+            "cp -a /src/. /app/ && cd {} || exit 1; touch {STARTED_FILE}; /spector-bin/{variant}{arguments}; echo $? > {EXIT_FILE}; exec sleep infinity",
+            util::shell_quote(&self.start_dir("/app"))
+        ));
+        // The previous program's container can outlive its removal when the daemon is slow to
+        // answer: the run removes it and starts again.
+        let mut started = Err(String::new());
+        for _ in 0..2 {
+            let name = self.app_name();
+            args[3] = name.clone();
+            started = run_detached(&args, &name);
+            match &started {
+                Err(failure) if name_in_use(failure) => {
+                    // The old container still holds the name: leave it to the daemon (the
+                    // teardown removes every name used) and start under the next one.
+                    self.app_generation += 1;
+                }
+                _ => break,
+            }
+        }
+        if let Err(failure) = started {
+            return Err(StageError::Infrastructure(format!("could not start the application container: {failure}")));
+        }
+        if self.has_public_network {
+            let _ = docker(&["network", "connect", &self.name("pub"), &self.app_name()], None, QUICK);
+        }
+
+        let deadline = Instant::now() + self.options.start_timeout;
+        let mut listening: Vec<u16>;
+        // One exec per round says both whether the program ended and what listens: the
+        // daemon serves every sandbox on the host, and each call costs it.
+        let probe = format!("test -e {EXIT_FILE} && echo SPECTOR-ENDED; cat /proc/net/tcp /proc/net/tcp6 2>/dev/null; true");
+        loop {
+            let table = self.exec(&["sh", "-c", &probe], None, QUICK);
+            let ended = table.out().contains("SPECTOR-ENDED") || (!table.ok() && !self.running());
+            if ended {
+                return Err(StageError::Start(format!(
+                    "the program exited before it listened:\n{}",
+                    util::tail(&self.logs(), 40)
+                )));
+            }
+            listening = listening_ports(&table.out());
+            // The port the program was asked to use first, then any other listener. A program
+            // may also serve a health or metrics endpoint on another port, which answers `/`
+            // with 404: a port whose `/` is something else is the application's.
+            let private = crate::sandbox::loopback_ports(&table.out());
+            listening.sort_by_key(|port| (*port != APP_PORT, private.contains(port)));
+            let mut answering: Option<(u16, bool)> = None;
+            for port in &listening {
+                self.port = Some(*port);
+                // HTTP, then HTTPS when the port took the connection but did not speak HTTP.
+                let mut reply = None;
+                for tls in [false, true] {
+                    self.tls = tls;
+                    let answer = self.send(&RequestSpec::get("/"));
+                    if answer.answered() {
+                        reply = Some(answer);
+                        break;
+                    }
+                    if answer.error.as_deref().is_some_and(|error| error.contains("Failed to connect") || error.contains("Connection refused")) {
+                        break;
+                    }
+                }
+                let Some(answer) = reply else { continue };
+                if answer.status != 404 || listening.len() == 1 {
+                    return Ok(());
+                }
+                answering.get_or_insert((*port, self.tls));
+            }
+            if let Some((port, tls)) = answering {
+                self.port = Some(port);
+                self.tls = tls;
+                return Ok(());
+            }
+            self.port = None;
+            self.tls = false;
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1000));
+        }
+        let seconds = self.options.start_timeout.as_secs();
+        Err(StageError::Start(if listening.is_empty() {
+            format!("the program did not listen within {seconds} s:\n{}", util::tail(&self.logs(), 40))
+        } else {
+            format!("the program listens on port(s) {listening:?} but did not answer HTTP within {seconds} s")
+        }))
+    }
+}
+
 impl Drop for DockerSandbox {
     fn drop(&mut self) {
         if self.networks_ready {
@@ -1218,6 +1238,12 @@ pub fn clean(caches: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_container_that_went_away_is_not_the_program_exiting() {
+        assert!(vanished("the program exited before it listened:\nError response from daemon: No such container: rustspector-app-bcc699a07081-17"));
+        assert!(!vanished("the program exited before it listened:\nError: DASHBOARD_URL not set"));
+    }
 
     #[test]
     fn a_name_conflict_is_recognized() {
