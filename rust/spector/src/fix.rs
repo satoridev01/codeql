@@ -591,10 +591,18 @@ fn looks_like_the_file(reply: &str, pristine: &str, window: &Window) -> bool {
 /// The complete candidate file from the model's reply.
 fn candidate_text(reply: &str, pristine: &str, window: &Window) -> Result<String, String> {
     let mut body = match reply.find(FILE_OPEN) {
-        Some(open) => {
+        Some(first) => {
+            // The last complete block: a model that wrote the file, a remark, then the file
+            // again means the last one. A closing marker run into the opening one
+            // (`<<<FILE>>>`) is no close of anything.
+            let end = reply.rfind(FILE_CLOSE).filter(|end| *end > first + FILE_OPEN.len().saturating_sub(FILE_CLOSE.len())).ok_or("the model's reply has no closing file marker")?;
+            let open = reply[..end].rfind(FILE_OPEN).unwrap_or(first);
             let start = open + FILE_OPEN.len();
-            let end = reply[start..].rfind(FILE_CLOSE).ok_or("the model's reply has no closing file marker")? + start;
-            reply[start..end].trim_matches('\n').to_string()
+            if end < start {
+                return Err("the model's reply has no closing file marker".to_string());
+            }
+            let text = reply[start..end].trim_matches('\n');
+            text.strip_prefix(">>>").map(|rest| rest.trim_start_matches('\n')).unwrap_or(text).to_string()
         }
         // Some models drop the markers: they answer with one fenced block, or with the text
         // alone, which is what "the text between the markers and nothing else" can be read
@@ -886,6 +894,15 @@ mod tests {
                 assert!(!fix_recipes(info.class).is_empty(), "{} has no fix recipe", info.class);
             }
         }
+    }
+
+    #[test]
+    fn the_last_complete_file_block_of_a_reply_is_the_answer() {
+        let whole = Window { start: 0, end: 3, whole: true };
+        let twice = format!("{FILE_OPEN}\nbroken\n{FILE_CLOSE}\nWait — the closing marker must match.\n{FILE_OPEN}\n{FIXED}{FILE_CLOSE}\n");
+        assert_eq!(candidate_text(&twice, PRISTINE, &whole).unwrap(), FIXED);
+        let fused = format!("{FILE_OPEN}>>>\n{FIXED}{FILE_CLOSE}");
+        assert_eq!(candidate_text(&fused, PRISTINE, &whole).unwrap(), FIXED, "a marker run into the other");
     }
 
     #[test]

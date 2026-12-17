@@ -192,12 +192,30 @@ pub fn apply(candidate: &Candidate, hint: &Hint) -> Option<Candidate> {
 }
 
 /// The handler's code around the flow's source, for the prompt.
+/// The source around the input and the code that uses it, numbered, those two lines marked
+/// `>>`: in a file of many short handlers the model must see which one holds them, and a
+/// line number it is told of means nothing in an unnumbered excerpt.
 fn handler_text(root: &Path, candidate: &Candidate) -> String {
     let Ok(text) = std::fs::read_to_string(root.join(&candidate.source.file)) else { return String::new() };
     let lines: Vec<&str> = text.lines().collect();
-    let start = candidate.source.line.saturating_sub(15);
-    let end = (candidate.source.line + 80).min(lines.len());
-    lines.get(start..end).map(|lines| lines.join("\n")).unwrap_or_default()
+    let marked: Vec<usize> = std::iter::once(candidate.source.line)
+        .chain((candidate.sink.file == candidate.source.file).then_some(candidate.sink.line))
+        .filter(|line| *line > 0)
+        .collect();
+    let first = marked.iter().min().copied().unwrap_or(1);
+    let last = marked.iter().max().copied().unwrap_or(first);
+    let start = first.saturating_sub(41);
+    let end = (last + 40).min(lines.len());
+    (start..end)
+        .map(|index| format!("{}{:>5}| {}", if marked.contains(&(index + 1)) { ">>" } else { "  " }, index + 1, lines[index]))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The request prompt for a program in the language of `file`.
+fn system_prompt(file: &str) -> String {
+    let language = crate::language::Language::of_file(file);
+    SYSTEM_PROMPT.replacen("a route of a Rust web application", &format!("a route of a {language} web application"), 1)
 }
 
 /// Asks the model for a request shape, given what the program answered a request of the
@@ -237,8 +255,13 @@ pub fn ask(root: &Path, candidate: &Candidate, answered: &Response, earlier: Opt
             crate::util::clip(&answer.body, 800)
         ));
     }
-    prompt.push_str(&format!("\nThe handler's file around the input:\n<untrusted_source>\n{}\n</untrusted_source>\n", handler_text(root, candidate)));
-    let reply = fix::ask(SYSTEM_PROMPT, &prompt, options)?;
+    prompt.push_str(&format!(
+        "\nThe handler's file around the input, numbered; the line that reads the input ({}) and the line that uses it ({}) are marked `>>`. The route is the one whose handler contains those lines, not a route of a neighbouring handler:\n<untrusted_source>\n{}\n</untrusted_source>\n",
+        candidate.source.line,
+        candidate.sink.line,
+        handler_text(root, candidate)
+    ));
+    let reply = fix::ask(&system_prompt(&candidate.sink.file), &prompt, options)?;
     parse(&reply)
 }
 
