@@ -793,10 +793,36 @@ enum Tried {
     Refused(u16, String),
 }
 
+/// How long a 429 asks the client to wait, in seconds (`Retry-After`, or the
+/// `x-ratelimit-after` of tower-governor and its kin).
+fn retry_after(response: &crate::driver::Response) -> Option<u64> {
+    response
+        .headers
+        .iter()
+        .find(|(key, _)| ["retry-after", "x-ratelimit-after", "ratelimit-reset", "x-ratelimit-reset-after"].contains(&key.to_ascii_lowercase().as_str()))
+        .and_then(|(_, value)| value.trim().parse::<f64>().ok())
+        .map(|seconds| seconds.ceil().max(1.0) as u64)
+}
+
+/// The longest wait for a limiter the sign-in honours, and the wait when it names none.
+const MAX_LIMIT_WAIT_S: u64 = 65;
+const DEFAULT_LIMIT_WAIT_S: u64 = 15;
+
 fn tried(sandbox: &mut dyn Sandbox, spec: &RequestSpec) -> Tried {
-    let response = sandbox.send(spec);
+    let mut response = sandbox.send(spec);
     if response.status == 429 {
-        return Tried::Limited;
+        // The attacks before the sign-in may have spent a limiter's allowance: it is waited
+        // for once, as long as it asks (a minute at most), and a second 429 ends it, so a
+        // program that locks out longer is not hammered.
+        let wait = retry_after(&response).unwrap_or(DEFAULT_LIMIT_WAIT_S);
+        if wait > MAX_LIMIT_WAIT_S {
+            return Tried::Limited;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(wait));
+        response = sandbox.send(spec);
+        if response.status == 429 {
+            return Tried::Limited;
+        }
     }
     if response.status / 100 == 2 || is_redirect(response.status) {
         let session = session_of(&response);
@@ -991,6 +1017,17 @@ fn default_attempts(plan: &Plan, csrf: &Csrf) -> Vec<RequestSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_limiter_says_how_long_to_wait() {
+        let mut response = crate::driver::Response::default();
+        response.status = 429;
+        assert_eq!(retry_after(&response), None);
+        response.headers.push(("x-ratelimit-after".to_string(), "3".to_string()));
+        assert_eq!(retry_after(&response), Some(3));
+        response.headers = vec![("Retry-After".to_string(), "0.4".to_string())];
+        assert_eq!(retry_after(&response), Some(1));
+    }
 
     #[test]
     fn a_token_the_program_is_started_with_is_the_seed_token() {
