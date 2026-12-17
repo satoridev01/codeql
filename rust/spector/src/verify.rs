@@ -172,7 +172,11 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
                 let mut groups: Vec<(Launch, Vec<usize>)> = Vec::new();
                 for index in drivable {
                     let candidate = &file.candidates[index];
-                    match workspace.launch_for(root, &candidate.sink.file) {
+                    let found = match crate::language::Language::detect(root) {
+                        crate::language::Language::Go => crate::project::go_launch_for(root, &candidate.sink.file),
+                        crate::language::Language::Rust => workspace.launch_for(root, &candidate.sink.file),
+                    };
+                    match found {
                         Ok(launch) => match groups.iter_mut().find(|(known, _)| *known == launch) {
                             Some((_, members)) => members.push(index),
                             None => groups.push((launch, vec![index])),
@@ -409,7 +413,15 @@ fn run_group(
             seeds.iter().map(|(name, _)| format!("`{name}`")).collect::<Vec<_>>().join(", ")
         ));
     }
-    let target = Target { source: work.clone(), launch: launch.clone(), env: example_env, args: Vec::new(), services: wanted, workdir: None };
+    let target = Target {
+        language: crate::language::Language::detect(root),
+        source: work.clone(),
+        launch: launch.clone(),
+        env: example_env,
+        args: Vec::new(),
+        services: wanted,
+        workdir: None,
+    };
     let created: Result<Box<dyn Sandbox>, StageError> = match runtime {
         Runtime::Local => LocalSandbox::new(target, options.sandbox.clone()).map(|sandbox| Box::new(sandbox) as Box<dyn Sandbox>),
         _ => DockerSandbox::new(target, options.sandbox.clone()).map(|sandbox| Box::new(sandbox) as Box<dyn Sandbox>),

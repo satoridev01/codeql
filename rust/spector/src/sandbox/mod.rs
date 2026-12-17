@@ -91,6 +91,8 @@ impl Default for Options {
 /// What is built and started.
 #[derive(Debug, Clone)]
 pub struct Target {
+    /// The language the program is written in: which image builds and runs it.
+    pub language: crate::language::Language,
     /// The instrumented copy of the repository, on this host.
     pub source: PathBuf,
     pub launch: Launch,

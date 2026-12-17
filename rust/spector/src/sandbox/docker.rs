@@ -224,7 +224,7 @@ const SLOW: Duration = Duration::from_secs(240);
 
 impl DockerSandbox {
     pub fn new(target: Target, options: Options) -> Result<DockerSandbox, StageError> {
-        let image = ensure_base_image()?;
+        let image = ensure_language_image(target.language)?;
         let id = util::hex(&util::random_bytes(6));
         Ok(DockerSandbox {
             marker_name: format!("rustspector-marker-{id}"),
@@ -507,6 +507,68 @@ impl DockerSandbox {
     }
 
     /// Runs a cargo command in a build container.
+    /// Builds a Go program: its module's dependencies once (with the network, into the shared
+    /// module cache), then the main package offline. `go build` runs none of the project's code.
+    fn build_go(&mut self, variant: &str, started: Instant, budget: Duration) -> Result<(), StageError> {
+        let remaining = || budget.saturating_sub(started.elapsed()).max(Duration::from_secs(30));
+        if !self.fetched {
+            let fetched = self.go("go mod download", true, remaining());
+            if !fetched.ok() && !fetched.combined().contains("no dependencies") {
+                return Err(StageError::Build(format!("the dependencies could not be downloaded:\n{}", util::tail(&fetched.combined(), 30))));
+            }
+            self.fetched = true;
+        }
+        let bin = util::shell_quote(&self.target.launch.bin);
+        let script = format!(
+            "go build -trimpath -o \"/spector-bin/.{variant}.new\" {bin} && mv -f \"/spector-bin/.{variant}.new\" \"/spector-bin/{variant}\""
+        );
+        let built = self.go(&script, false, remaining());
+        if built.ok() {
+            return Ok(());
+        }
+        if built.timed_out {
+            return Err(StageError::Build(format!("the build did not finish within {} s", budget.as_secs())));
+        }
+        Err(StageError::Build(format!("the project does not compile:\n{}", crate::sandbox::build_failure(&built.combined(), built.code))))
+    }
+
+    /// Runs a Go toolchain command in the module's directory, in a build container of the Go
+    /// image: the shared module cache, the build cache in the sandbox's target volume, offline
+    /// unless `network`.
+    fn go(&self, script: &str, network: bool, timeout: Duration) -> Output {
+        let name = self.name("build");
+        let mut args = vec!["run".to_string(), "--rm".to_string(), "--name".to_string(), name.clone()];
+        args.extend(self.labels());
+        args.extend(self.weight());
+        if network {
+            args.extend(self.options.fetch_env());
+        } else {
+            args.extend(["--network".to_string(), "none".to_string(), "-e".to_string(), "GOPROXY=off".to_string()]);
+        }
+        args.extend(
+            [
+                "--user", USER, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "4096",
+                "--memory", &self.options.build_memory, "--cpus", &self.options.build_jobs.to_string(),
+                "--tmpfs", "/tmp:rw,exec,nosuid,size=2g,mode=1777",
+                "-e", "HOME=/tmp", "-e", "GOCACHE=/target/gocache", "-e", "GOFLAGS=-mod=mod -buildvcs=false",
+                "-e", "CGO_ENABLED=1",
+                "-v", &format!("{}:/src", self.name("src")),
+                "-v", &format!("{GOMOD_VOLUME}:/gomod"),
+                "-v", &format!("{}:/target", self.target_volume()),
+                "-v", &format!("{}:/spector-bin", self.name("bin")),
+                "-w", &self.package_dir("/src"),
+                &self.image, "sh", "-c", script,
+            ]
+            .iter()
+            .map(|arg| (*arg).to_string()),
+        );
+        let output = docker_owned(&args, None, timeout);
+        if output.timed_out {
+            let _ = docker(&["rm", "-f", "-v", &name], None, QUICK);
+        }
+        output
+    }
+
     fn cargo(&self, script: &str, network: bool, cargo_home_writable: bool, timeout: Duration) -> Output {
         // Named, so a build that outlives its time limit can be removed: killing the
         // `docker run` client leaves its container compiling.
@@ -747,6 +809,9 @@ impl Sandbox for DockerSandbox {
         let started = Instant::now();
         let budget = self.options.build_timeout;
         let remaining = |started: Instant| budget.saturating_sub(started.elapsed()).max(Duration::from_secs(30));
+        if self.target.language == crate::language::Language::Go {
+            return self.build_go(variant, started, budget);
+        }
         if !self.fetched {
             let locked = if self.target.launch.has_lockfile { " --locked" } else { "" };
             // The build's whole budget: a fetch may first wait for cargo's package-cache lock,

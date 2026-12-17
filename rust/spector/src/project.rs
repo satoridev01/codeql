@@ -124,6 +124,104 @@ impl Workspace {
     }
 }
 
+/// The program a Go finding runs in: the module that holds the file (the nearest `go.mod`
+/// above it) and the main package of that module most likely to be its server. `bin` is the
+/// package's path relative to the module (`./cmd/server`, `.`), `package` the module's path.
+pub fn go_launch_for(root: &Path, file: &str) -> Result<Launch, String> {
+    let mut directory = Path::new(file).parent().map(Path::to_path_buf).unwrap_or_default();
+    let module_dir = loop {
+        if root.join(&directory).join("go.mod").is_file() {
+            break directory.to_string_lossy().replace('\\', "/");
+        }
+        if !directory.pop() {
+            return Err(format!("no Go module (go.mod) contains `{file}`"));
+        }
+    };
+    let module_root = root.join(&module_dir);
+    let module_text = std::fs::read_to_string(module_root.join("go.mod")).unwrap_or_default();
+    let module_path = module_text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("module ").map(|path| path.trim().trim_matches('"').to_string()))
+        .unwrap_or_else(|| module_dir.clone());
+    let mains = go_main_packages(&module_root);
+    if mains.is_empty() {
+        return Err(format!("the Go module `{module_path}` has no main package, so there is no program to start"));
+    }
+    // The finding's own package, the one the repository's container recipe builds, then the
+    // conventional names of a server; tools, generators and examples last.
+    let own = Path::new(file).parent().and_then(|parent| parent.strip_prefix(&module_dir).ok()).map(|path| path.to_string_lossy().replace('\\', "/"));
+    let recipe = [module_root.join("Dockerfile"), root.join("Dockerfile")]
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let repository = root.file_name().map(|name| name.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let module_base = module_path.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+    let rank = |dir: &String| -> (u8, usize) {
+        let name = dir.rsplit('/').next().unwrap_or(dir).to_ascii_lowercase();
+        let built = !dir.is_empty() && (recipe.contains(&format!("./{dir}")) || recipe.contains(&format!(" {dir} ")));
+        let score = if own.as_deref() == Some(dir.as_str()) {
+            0
+        } else if built {
+            1
+        } else if dir == &format!("cmd/{repository}") || dir == &format!("cmd/{module_base}") {
+            2
+        } else if ["server", "api", "web", "app", "backend", "http", "service"].iter().any(|word| dir == &format!("cmd/{word}")) {
+            3
+        } else if dir.is_empty() || dir == "cmd" {
+            4
+        } else if ["migrate", "seed", "setup", "gen", "tool", "tools", "cli", "ctl", "client", "worker", "cron", "bench", "loadtest", "example", "examples", "mcp", "openapi"]
+            .iter()
+            .any(|word| name == *word || name.starts_with("create-"))
+        {
+            9
+        } else {
+            5
+        };
+        (score, dir.matches('/').count())
+    };
+    let chosen = mains.iter().min_by_key(|dir| rank(dir)).cloned().unwrap_or_default();
+    let bin = if chosen.is_empty() { ".".to_string() } else { format!("./{chosen}") };
+    let lock = std::fs::read(module_root.join("go.sum"));
+    let (dependency_digest, has_lockfile) = match lock {
+        Ok(bytes) => (util::sha256_hex(&bytes), true),
+        Err(_) => (util::sha256_hex(module_text.as_bytes()), false),
+    };
+    Ok(Launch { package: module_path, bin, package_dir: module_dir.clone(), workspace_dir: module_dir, dependency_digest, has_lockfile })
+}
+
+/// The directories (relative to the module, `""` for its root) of a Go module's main packages:
+/// non-test files declaring `package main` with a `func main(`, outside nested modules, vendored
+/// code and test data.
+fn go_main_packages(module_root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![module_root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let mut is_main = false;
+        for entry in std::fs::read_dir(&directory).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                let nested_module = path.join("go.mod").is_file();
+                if !name.starts_with('.') && !["vendor", "testdata", "node_modules", "_examples"].contains(&name.as_str()) && !nested_module {
+                    pending.push(path);
+                }
+            } else if name.ends_with(".go") && !name.ends_with("_test.go") && !is_main {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    let declares_main = text.lines().any(|line| line.trim() == "package main");
+                    is_main = declares_main && text.contains("func main(");
+                }
+            }
+        }
+        if is_main {
+            let relative = directory.strip_prefix(module_root).map(|path| path.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+            found.push(relative);
+        }
+    }
+    found.sort();
+    found
+}
+
 fn find_manifests(root: &Path, dir: &str, depth: usize, found: &mut Vec<String>) {
     let absolute = root.join(dir);
     if absolute.join("Cargo.toml").is_file() {
@@ -292,6 +390,31 @@ pub fn example_env(root: &Path, dir: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_go_finding_runs_in_its_modules_server_package() {
+        let root = util::temp_dir("spector-go-launch").unwrap();
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("go.mod", "module github.com/acme/notes\n\ngo 1.22\n");
+        write("go.sum", "x\n");
+        write("internal/files/files.go", "package files\n");
+        write("cmd/notes/main.go", "package main\n\nfunc main() {}\n");
+        write("cmd/migrate/main.go", "package main\n\nfunc main() {}\n");
+        write("tools/gen/main.go", "package main\n\nfunc main() {}\n");
+        let launch = go_launch_for(&root, "internal/files/files.go").unwrap();
+        assert_eq!(launch.package, "github.com/acme/notes");
+        assert_eq!(launch.bin, "./cmd/notes");
+        assert_eq!(launch.package_dir, "");
+        assert!(launch.has_lockfile);
+        let own = go_launch_for(&root, "cmd/migrate/main.go").unwrap();
+        assert_eq!(own.bin, "./cmd/migrate", "the finding's own main package comes first");
+        assert!(go_launch_for(&root, "README.md").is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn write(root: &Path, path: &str, text: &str) {
         let target = root.join(path);
