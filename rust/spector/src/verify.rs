@@ -234,6 +234,7 @@ fn planned_launch(root: &Path, language: crate::language::Language, options: &Ve
             };
             let plan = crate::build_agent::plan(root, None, model)
                 .ok_or_else(|| format!("the build agent wrote no plan the sandbox would run for this {} program", language.codeql()))?;
+            eprintln!("[verify] the build agent planned: {}", serde_json::to_string(&plan).unwrap_or_default());
             let digest = util::sha256_hex(serde_json::to_string(&plan).unwrap_or_default().as_bytes());
             let workdir = plan.relative_workdir();
             Ok(Launch {

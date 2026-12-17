@@ -527,7 +527,7 @@ impl DockerSandbox {
         // The start command, as the variant's program.
         steps.push(format!(
             "printf '#!/bin/sh\\n%s\\n' {start} > \"/spector-bin/.{variant}.new\" && chmod 755 \"/spector-bin/.{variant}.new\" && mv -f \"/spector-bin/.{variant}.new\" \"/spector-bin/{variant}\"",
-            start = util::shell_quote(&format!("exec {}", plan.start))
+            start = util::shell_quote(&start_script_body(&plan.start))
         ));
         let built = self.planned(&plan.stack, &steps.join(" && "), false, remaining());
         if built.ok() {
@@ -902,6 +902,15 @@ fn ensure_image(tag: &str, kind: &str, files: &[(&str, &str)]) -> Result<String,
         )));
     }
     Ok(tag.to_string())
+}
+
+/// The body of a planned program's start script. A single command replaces the shell
+/// (`exec`), so the program receives the container's signals itself; a compound one
+/// (`prisma db push && node index.js`, `python manage.py migrate && gunicorn …`) is run as it
+/// is: `exec` in front of it would run its first command alone.
+fn start_script_body(start: &str) -> String {
+    let compound = ["&&", "||", ";", "|", "\n", "`", "$("].iter().any(|operator| start.contains(operator));
+    if compound { start.to_string() } else { format!("exec {start}") }
 }
 
 impl Sandbox for DockerSandbox {
@@ -1483,6 +1492,14 @@ pub fn clean(caches: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_compound_start_runs_whole() {
+        assert_eq!(start_script_body("node server.js"), "exec node server.js");
+        let migrate = "mkdir -p /tmp/data && node node_modules/.bin/prisma db push --skip-generate && node index.js";
+        assert_eq!(start_script_body(migrate), migrate, "exec would run only the first command");
+        assert!(!start_script_body("python manage.py migrate; gunicorn app:app").starts_with("exec"));
+    }
 
     #[test]
     fn a_container_that_went_away_is_not_the_program_exiting() {
