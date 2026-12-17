@@ -25,6 +25,8 @@ use crate::util;
 /// A source tree larger than this is not copied into a sandbox.
 const MAX_COPY_BYTES: u64 = 200 * 1024 * 1024;
 const MAX_START_REMEDIES: usize = 3;
+/// The most starts a model suggests for one program.
+const MAX_START_HINTS: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Runtime {
@@ -425,6 +427,9 @@ fn run_group(
     let mut granted: Vec<String> = Vec::new();
     let mut configured = false;
     let mut flagged = false;
+    // Starts a model suggested, after the built-in remedies, and the last one.
+    let mut start_hints = 0;
+    let mut start_hint: Option<crate::hint::StartHint> = None;
     let mut program_args: Vec<String> = Vec::new();
     let mut hints = 0;
     // Satori's callback service names the marker when the account's token is at hand.
@@ -549,7 +554,52 @@ fn run_group(
                     continue;
                 }
             }
-            let Some((key, value)) = start_remedy(message, remedies, &provided) else { break };
+            let Some((key, value)) = start_remedy(message, remedies, &provided) else {
+                // What the built-in remedies do not recognize (a command line of its own, a
+                // setting named in prose): a model reads the program's entry point, settings
+                // code and README and suggests arguments and settings. It only suggests; the
+                // program serving, and every oracle after it, decide as for any start.
+                let Some(model) = options.fix.as_ref().filter(|fix| fix.llm && start_hints < MAX_START_HINTS) else { break };
+                start_hints += 1;
+                let Some(hint) = crate::hint::start(root, &launch.package_dir, &launch.bin, &program_args, message, start_hint.as_ref(), model)
+                else {
+                    progress.debug("start remedy: the model suggested no way to start the program");
+                    break;
+                };
+                if let Some(earlier) = &start_hint {
+                    for name in earlier.env.keys().filter(|name| !hint.env.contains_key(*name)) {
+                        sandbox.remove_env(name);
+                    }
+                }
+                for (name, value) in &hint.env {
+                    sandbox.set_env(name, value);
+                }
+                let wanted: Vec<String> = hint
+                    .directories
+                    .iter()
+                    .filter_map(|directory| acceptable_writable(directory))
+                    .filter(|directory| !granted.contains(directory))
+                    .take(MAX_WRITABLE.saturating_sub(granted.len()))
+                    .collect();
+                for directory in wanted {
+                    if sandbox.add_writable(directory.clone()) {
+                        granted.push(directory);
+                    }
+                }
+                program_args = hint.args.clone();
+                sandbox.set_args(program_args.clone());
+                let settings: Vec<&str> = hint.env.keys().map(String::as_str).collect();
+                progress.debug(format!("start remedy: as a model suggested, arguments {:?}, settings {:?}", hint.args, settings));
+                notes.push(format!(
+                    "`{}` was started as a model suggested: arguments {:?}{}",
+                    launch.bin,
+                    hint.args,
+                    if settings.is_empty() { String::new() } else { format!(", settings {}", settings.join(", ")) }
+                ));
+                start_hint = Some(hint);
+                started = sandbox.start("original");
+                continue;
+            };
             remedies += 1;
             progress.debug(format!("start remedy: setting {key} and trying again"));
             sandbox.set_env(&key, &value);
@@ -873,8 +923,8 @@ fn start_remedy(message: &str, used: usize, provided: &[services::Service]) -> O
     }
     let lower = message.to_ascii_lowercase();
     let complains = [
-        "environment variable", "env var", "must be set", "notpresent", "is not set", "missing", "is required", "must be",
-        "invalid", "expected",
+        "environment variable", "env var", "must be set", "notpresent", "not set", "missing", "is required", "must be",
+        "invalid", "expected", "not configured", "not provided",
     ]
     .iter()
     .any(|phrase| lower.contains(phrase));
@@ -1064,24 +1114,33 @@ fn writable_directories(output: &str) -> Vec<String> {
             let token = token.trim_end_matches('/');
             let last = token.rsplit('/').next().unwrap_or_default();
             let directory = if last.contains('.') { token.rsplit_once('/').map_or("", |(parent, _)| parent) } else { token };
-            let inside = |base: &&str| directory == *base || directory.starts_with(&format!("{base}/"));
-            if directory.is_empty()
-                || SYSTEM_DIRECTORIES.contains(&directory)
-                || SANDBOX_DIRECTORIES.iter().any(inside)
-                || directory.starts_with("/spector")
-                || directory.starts_with("/proc/")
-                || directory.starts_with("/sys/")
-                || directory.starts_with("/dev/")
-            {
-                continue;
-            }
-            if !found.iter().any(|known| known == directory) {
-                found.push(directory.to_string());
+            let Some(directory) = acceptable_writable(directory) else { continue };
+            if !found.contains(&directory) {
+                found.push(directory);
             }
         }
     }
     found.truncate(MAX_WRITABLE);
     found
+}
+
+/// The directory, when the sandbox may give the program an empty writable one there: an
+/// absolute plain path that is neither the system's nor the sandbox's own.
+fn acceptable_writable(directory: &str) -> Option<String> {
+    let directory = directory.trim_end_matches('/');
+    let inside = |base: &&str| directory == *base || directory.starts_with(&format!("{base}/"));
+    let plain = directory.starts_with('/')
+        && directory.len() <= 200
+        && !directory.contains("/.")
+        && !directory.contains("//")
+        && directory.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/'));
+    let refused = SYSTEM_DIRECTORIES.contains(&directory)
+        || SANDBOX_DIRECTORIES.iter().any(inside)
+        || directory.starts_with("/spector")
+        || directory.starts_with("/proc/")
+        || directory.starts_with("/sys/")
+        || directory.starts_with("/dev/");
+    (plain && !directory.is_empty() && !refused).then(|| directory.to_string())
 }
 
 const CONFIG_EXTENSIONS: &[&str] = &["toml", "yaml", "yml", "json", "ini", "conf", "cfg", "ron", "json5"];
@@ -1614,6 +1673,12 @@ mod tests {
         let (key, value) = start_remedy("environment variable not found: DATABASE_URL", 0, &[]).unwrap();
         assert_eq!((key.as_str(), value.as_str()), ("DATABASE_URL", "sqlite::memory:"));
         assert!(start_remedy("Address already in use (os error 98)", 0, &[]).is_none());
+        let (key, value) = start_remedy("Error: DASHBOARD_URL not set", 0, &[]).unwrap();
+        assert_eq!((key.as_str(), value.as_str()), ("DASHBOARD_URL", "http://127.0.0.1:9"));
+        assert_eq!(acceptable_writable("/data/workspace/").as_deref(), Some("/data/workspace"));
+        assert_eq!(acceptable_writable("/etc"), None);
+        assert_eq!(acceptable_writable("/tmp/x"), None, "the sandbox's own");
+        assert_eq!(acceptable_writable("/data/../etc"), None);
         assert!(start_remedy("API_KEY must be set", MAX_START_REMEDIES, &[]).is_none());
         assert!(start_remedy("the configuration is missing", 0, &[]).is_none());
         let (key, _) = start_remedy("ogit: config error: OSTORE_TOKEN is required (a scoped rw token)", 0, &[]).unwrap();
