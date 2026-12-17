@@ -241,25 +241,7 @@ pub fn fields_of(sources: &[(String, String)], name: &str) -> Vec<(String, Strin
 /// The program's Rust sources, when it handles tokens at all (a JWT library, `from_secret`):
 /// at most a few thousand files, outside build output and vendored code.
 pub fn token_sources(root: &std::path::Path) -> Vec<(String, String)> {
-    let mut sources = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
-    let mut total = 0usize;
-    while let Some(directory) = pending.pop() {
-        for entry in std::fs::read_dir(&directory).into_iter().flatten().flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-            if is_dir && !name.starts_with('.') && !["target", "vendor", "node_modules"].contains(&name.as_str()) {
-                pending.push(path);
-            } else if name.ends_with(".rs") && path.is_file() && sources.len() < 3000 && total < 30_000_000 {
-                if let Ok(text) = std::fs::read_to_string(&path) {
-                    total += text.len();
-                    let relative = path.strip_prefix(root).unwrap_or(&path).display().to_string();
-                    sources.push((relative, text));
-                }
-            }
-        }
-    }
+    let sources = crate::util::rust_sources(root, 3000);
     let handles_tokens = sources.iter().any(|(_, text)| text.contains("jsonwebtoken") || text.contains("from_secret(") || text.contains("jwt_simple") || text.contains("jwt::"));
     if handles_tokens { sources } else { Vec::new() }
 }

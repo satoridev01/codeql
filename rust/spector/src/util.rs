@@ -273,6 +273,31 @@ pub fn tail(text: &str, lines: usize) -> String {
 }
 
 /// Creates a fresh private directory under the system temporary directory.
+/// The repository's Rust sources, relative path and text: at most `limit` files and 30 MB,
+/// outside build output, vendored code and hidden directories.
+pub fn rust_sources(root: &Path, limit: usize) -> Vec<(String, String)> {
+    let mut sources = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    let mut total = 0usize;
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            if is_dir && !name.starts_with('.') && !["target", "vendor", "node_modules"].contains(&name.as_str()) {
+                pending.push(path);
+            } else if name.ends_with(".rs") && path.is_file() && sources.len() < limit && total < 30_000_000 {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    total += text.len();
+                    let relative = path.strip_prefix(root).unwrap_or(&path).display().to_string();
+                    sources.push((relative, text));
+                }
+            }
+        }
+    }
+    sources
+}
+
 pub fn temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
     let base = std::env::temp_dir();
     for _ in 0..16 {

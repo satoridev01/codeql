@@ -464,6 +464,8 @@ fn run_group(
         progress.debug(format!("sign-in for routes behind authentication: {}", plan.describe()));
     }
     let mut stopped_after_first = false;
+    // A token is also presented in the headers of its own the program reads one from.
+    crate::signin::learn_token_headers(root);
     // Signed tokens for a program that checks them with a secret the verifier knows.
     let forged_tokens: std::cell::OnceCell<Vec<String>> = std::cell::OnceCell::new();
     // The group whose vulnerability a candidate already verified, and that candidate.

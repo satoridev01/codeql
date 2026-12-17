@@ -88,9 +88,49 @@ pub fn token_headers() -> Vec<(String, String)> {
     headers_for_token(SEED_TOKEN)
 }
 
-/// The headers that present `token` the ways programs commonly read one.
+/// The headers that present `token` the ways programs commonly read one, and in the headers of
+/// its own the program reads a token from (`learn_token_headers`).
 pub fn headers_for_token(token: &str) -> Vec<(String, String)> {
-    vec![("Authorization".to_string(), format!("Bearer {token}")), ("X-API-Key".to_string(), token.to_string())]
+    let mut headers = vec![("Authorization".to_string(), format!("Bearer {token}")), ("X-API-Key".to_string(), token.to_string())];
+    for name in TOKEN_HEADERS.get().map(Vec::as_slice).unwrap_or_default() {
+        if !headers.iter().any(|(known, _)| known.eq_ignore_ascii_case(name)) {
+            headers.push((name.clone(), token.to_string()));
+        }
+    }
+    headers
+}
+
+/// The program's own token headers, for every session of this run.
+static TOKEN_HEADERS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Learns, once per run, the headers of its own the program reads a token from.
+pub fn learn_token_headers(root: &std::path::Path) {
+    TOKEN_HEADERS.get_or_init(|| token_header_names(&crate::util::rust_sources(root, 3000)));
+}
+
+/// Header names of the program's own that carry a credential: `x-…` literals whose name says
+/// token, key, secret or auth, where the source reads a header (`.get("x-orqella-admin-token")`,
+/// `HeaderName::from_static(..)`) or its own client sends one (`.header("X-…-Token", ..)`).
+pub fn token_header_names(sources: &[(String, String)]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (_, text) in sources {
+        for call in [".get(\"", "from_static(\"", ".header(\"", "HEADER: &str = \""] {
+            for (index, _) in text.match_indices(call) {
+                let rest = &text[index + call.len()..];
+                let Some(name) = rest.split('"').next() else { continue };
+                let lower = name.to_ascii_lowercase();
+                let shaped = lower.starts_with("x-")
+                    && lower.len() <= 60
+                    && lower.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+                let credential = ["token", "key", "secret", "auth", "password"].iter().any(|word| lower.contains(word));
+                if shaped && credential && lower != "x-api-key" && !names.contains(&lower) {
+                    names.push(lower);
+                }
+            }
+        }
+    }
+    names.truncate(4);
+    names
 }
 
 /// Credentials of another service the program connects to, never an account of its own.
@@ -699,6 +739,15 @@ fn default_attempts(plan: &Plan, csrf: &Csrf) -> Vec<RequestSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_programs_own_token_headers_are_found() {
+        let sources = vec![(
+            "src/http.rs".to_string(),
+            "let given = headers.get(\"x-orqella-admin-token\"); let mode = headers.get(\"x-orqella-app-mode\"); let f = headers.get(\"x-forwarded-for\");\nclient.post(url).header(\"X-Orqella-Peer-Token\", t);".to_string(),
+        )];
+        assert_eq!(token_header_names(&sources), vec!["x-orqella-admin-token", "x-orqella-peer-token"]);
+    }
 
     #[test]
     fn finds_the_registration_and_the_login_of_a_program() {
