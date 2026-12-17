@@ -342,6 +342,20 @@ fn candidate(
         })
         .collect();
 
+    // A body the handler parses itself into an untyped value and then reads by key
+    // (`Body(d)`, then `d["text"]` or `d.get("text")` on the trace): a JSON object with that key.
+    if let Some(plan) = input.as_mut().filter(|plan| plan.location == InputLocation::Body && plan.names.is_empty()) {
+        let key = trace.iter().find_map(|step| {
+            let text = step.step.as_str();
+            let after = text.split_once("[\"").map(|(_, rest)| rest).or_else(|| text.split_once(".get(\"").map(|(_, rest)| rest))?;
+            let name: String = after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+            (!name.is_empty() && after[name.len()..].starts_with('"')).then_some(name)
+        });
+        if let Some(key) = key {
+            plan.location = InputLocation::Json;
+            plan.names = vec![key];
+        }
+    }
     if class == "deserialization" && undrivable.is_none() {
         // Driven only where a document expands beyond its size: YAML (serde_yaml and its forks,
         // whose aliases are followed) parsed into an untyped value. serde_json bounds depth at
