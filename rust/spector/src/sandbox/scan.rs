@@ -151,10 +151,10 @@ fn bind(host: &Path, mount: &str) -> Result<String, String> {
     Ok(format!("{text}:{mount}:ro"))
 }
 
-/// The C# load: the archive, then a one-line empty `partial class Program` blanked.
+/// The C# load: the archive, then every `partial class Program` renamed.
 const CSHARP_LOAD_SCRIPT: &str = "tar -xf - -C /src || exit 1; \
-    grep -rlE --include='*.cs' '^[[:space:]]*((public|internal)[[:space:]]+)?partial[[:space:]]+class[[:space:]]+Program[[:space:]]*(\\{[[:space:]]*\\}|;)[[:space:]]*$' /src 2>/dev/null \
-    | while IFS= read -r file; do sed -i -E 's/^([[:space:]]*)((public|internal)[[:space:]]+)?partial[[:space:]]+class[[:space:]]+Program[[:space:]]*(\\{[[:space:]]*\\}|;)[[:space:]]*$/\\1/' \"$file\"; done; true";
+    grep -rlE --include='*.cs' 'partial[[:space:]]+class[[:space:]]+Program\\b' /src 2>/dev/null \
+    | while IFS= read -r file; do sed -i -E 's/\\bpartial([[:space:]]+)class([[:space:]]+)Program\\b/partial\\1class\\2ProgramSpectorScan/g' \"$file\"; done; true";
 
 /// Where the Java extractor keeps the jars it downloads for buildless extraction: in the shared
 /// dependency volume, so each jar is downloaded once for every scan on the host.
@@ -222,10 +222,10 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
     load.extend(scan.labels());
     load.extend(["--network", "none", "--user", USER, "--cap-drop", "ALL", "-v", &src, &scan.image].iter().map(|arg| (*arg).to_string()));
     if request.language == crate::language::Language::CSharp {
-        // CodeQL's C# extractor drops a file whose top-level statements sit beside a one-line
-        // `public partial class Program { }` (the declaration test factories need): every
-        // minimal-API route in it would be lost. In the scan's copy only, that one line is
-        // blanked; the line count stays, and verification builds the checkout as it is.
+        // CodeQL's C# extractor drops a file whose top-level statements sit beside a
+        // `public partial class Program` (the declaration test factories need): every
+        // minimal-API route in it would be lost. In the scan's copy only, that class is renamed,
+        // in any of its forms; the lines stay, and verification builds the checkout as it is.
         load.extend(["sh".to_string(), "-c".to_string(), CSHARP_LOAD_SCRIPT.to_string()]);
     } else {
         load.extend(["tar", "-xf", "-", "-C", "/src"].iter().map(|arg| (*arg).to_string()));

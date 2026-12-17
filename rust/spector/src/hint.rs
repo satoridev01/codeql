@@ -268,6 +268,43 @@ fn mount_context(root: &Path, candidate: &Candidate) -> String {
             lines.push(format!("{}: {}", candidate.source.file, mapping.trim()));
         }
     }
+    // A C# controller declared `partial` over several files: the route attributes above its
+    // declaration in the other files.
+    if candidate.source.file.ends_with(".cs") {
+        if let Ok(text) = std::fs::read_to_string(root.join(&candidate.source.file)) {
+            let class = text.lines().take(candidate.source.line).filter_map(|line| line.split("partial class ").nth(1)).last().map(|rest| {
+                rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<String>()
+            });
+            if let Some(class) = class.filter(|class| !class.is_empty()) {
+                let declaration = format!("partial class {class}");
+                let mut pending = vec![(root.to_path_buf(), 0usize)];
+                while let Some((directory, depth)) = pending.pop() {
+                    for entry in std::fs::read_dir(&directory).into_iter().flatten().flatten() {
+                        let path = entry.path();
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                            if depth < 6 && !name.starts_with('.') && !crate::util::is_skipped_dir(&name) && name != "bin" && name != "obj" {
+                                pending.push((path, depth + 1));
+                            }
+                            continue;
+                        }
+                        if !name.ends_with(".cs") || path == root.join(&candidate.source.file) {
+                            continue;
+                        }
+                        let Ok(other) = std::fs::read_to_string(&path) else { continue };
+                        let other_lines: Vec<&str> = other.lines().collect();
+                        if let Some(at) = other_lines.iter().position(|line| line.contains(&declaration)) {
+                            let attributes: Vec<&str> = other_lines[at.saturating_sub(6)..at].iter().map(|line| line.trim()).filter(|line| line.starts_with('[')).collect();
+                            if !attributes.is_empty() {
+                                let relative = path.strip_prefix(root).map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
+                                lines.push(format!("{relative}: {} {declaration}", attributes.join(" ")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     lines.truncate(16);
     lines.join("\n")
 }
