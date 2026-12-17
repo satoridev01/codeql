@@ -461,9 +461,7 @@ pub fn credential_script(directories: &str, started: &str) -> String {
 /// A shell script that lists, as `path<TAB>content`, the small files under `directories` newer
 /// than `started` whose names say they hold a first-start code.
 pub fn code_script(directories: &str, started: &str) -> String {
-    const SCRIPT: &str = r#"for d in DIRS; do [ -d "$d" ] && find "$d" -maxdepth 5 -type f -size -1k -newer STARTED \( -iname '*code*' -o -iname '*setup*' -o -iname '*invite*' -o -iname '*pin*' -o -iname '*otp*' \) 2>/dev/null; done | sort -u | head -8 | while read -r f; do printf '%s	%s
-' "$f" "$(head -c 200 "$f" | tr -d '
-')"; done"#;
+    const SCRIPT: &str = r#"for d in DIRS; do [ -d "$d" ] && find "$d" -maxdepth 5 -type f -size -1k -newer STARTED \( -iname '*code*' -o -iname '*setup*' -o -iname '*invite*' -o -iname '*pin*' -o -iname '*otp*' \) 2>/dev/null; done | sort -u | head -8 | while read -r f; do printf '%s\t%s\n' "$f" "$(head -c 200 "$f" | tr -d '\r\n')"; done"#;
     SCRIPT.replace("DIRS", directories).replace("STARTED", started)
 }
 
@@ -521,6 +519,23 @@ pub fn credentials_in(listing: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_the_setup_code_a_program_wrote() {
+        let root = crate::util::temp_dir("rustspector-codes").unwrap();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        let started = root.join("started");
+        std::fs::write(&started, "").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(root.join("data/setup.code"), "7G2KQ9\n").unwrap();
+        std::fs::write(root.join("data/notes.txt"), "not a code").unwrap();
+        let script = code_script(&root.join("data").display().to_string(), &started.display().to_string());
+        let output = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+        let listing = String::from_utf8_lossy(&output.stdout).to_string();
+        assert_eq!(listing.lines().count(), 1, "{listing}");
+        assert!(listing.trim_end().ends_with("data/setup.code\t7G2KQ9"), "{listing:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_failed_build_script_says_what_it_missed() {
