@@ -5,11 +5,20 @@
 
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Language {
     Rust,
     Go,
+    Java,
+    JavaScript,
+    Python,
+    Ruby,
+    CSharp,
 }
+
+/// Every language, in the order a checkout's manifests are weighed (nearest first; on a tie, the
+/// earlier wins: Rust and Go have the adapter's deterministic profiles).
+pub const ALL: &[Language] = &[Language::Rust, Language::Go, Language::Java, Language::CSharp, Language::Python, Language::Ruby, Language::JavaScript];
 
 /// Directories never searched for a project's manifests.
 const SKIPPED: &[&str] = &["target", "vendor", "node_modules", "third_party", "testdata", "examples", "example"];
@@ -20,6 +29,11 @@ impl Language {
         match self {
             Language::Rust => "rust",
             Language::Go => "go",
+            Language::Java => "java",
+            Language::JavaScript => "javascript",
+            Language::Python => "python",
+            Language::Ruby => "ruby",
+            Language::CSharp => "csharp",
         }
     }
 
@@ -28,26 +42,45 @@ impl Language {
         match self {
             Language::Rust => "codeql/rust-queries:codeql-suites/rust-security-extended.qls",
             Language::Go => "codeql/go-queries:codeql-suites/go-security-extended.qls",
+            Language::Java => "codeql/java-queries:codeql-suites/java-security-extended.qls",
+            Language::JavaScript => "codeql/javascript-queries:codeql-suites/javascript-security-extended.qls",
+            Language::Python => "codeql/python-queries:codeql-suites/python-security-extended.qls",
+            Language::Ruby => "codeql/ruby-queries:codeql-suites/ruby-security-extended.qls",
+            Language::CSharp => "codeql/csharp-queries:codeql-suites/csharp-security-extended.qls",
         }
     }
 
-    /// The manifest that marks one of the language's projects.
-    pub fn manifest(self) -> &'static str {
+    /// The manifests that mark one of the language's projects (a name starting with a dot is a
+    /// file extension).
+    pub fn manifests(self) -> &'static [&'static str] {
         match self {
-            Language::Rust => "Cargo.toml",
-            Language::Go => "go.mod",
+            Language::Rust => &["Cargo.toml"],
+            Language::Go => &["go.mod"],
+            Language::Java => &["pom.xml", "build.gradle", "build.gradle.kts"],
+            Language::JavaScript => &["package.json"],
+            Language::Python => &["pyproject.toml", "requirements.txt", "setup.py", "Pipfile"],
+            Language::Ruby => &["Gemfile"],
+            Language::CSharp => &[".csproj", ".sln"],
         }
+    }
+
+    /// Whether CodeQL extracts the language from source without building it: the scan then
+    /// needs no toolchain of the project's.
+    pub fn buildless(self) -> bool {
+        !matches!(self, Language::Rust | Language::Go)
     }
 
     /// The language of a checkout: the one whose manifest is nearest its root (Rust when both
     /// are as near, as before Go was supported), or Rust when neither is found.
     pub fn detect(root: &Path) -> Language {
-        let depth = |language: Language| manifest_depth(root, language.manifest(), 4);
-        match (depth(Language::Rust), depth(Language::Go)) {
-            (Some(rust), Some(go)) if go < rust => Language::Go,
-            (None, Some(_)) => Language::Go,
-            _ => Language::Rust,
-        }
+        ALL.iter()
+            .filter_map(|language| {
+                let depth = language.manifests().iter().filter_map(|name| manifest_depth(root, name, 4)).min()?;
+                Some((depth, ALL.iter().position(|known| known == language).unwrap_or(0), *language))
+            })
+            .min()
+            .map(|(_, _, language)| language)
+            .unwrap_or(Language::Rust)
     }
 }
 
@@ -57,7 +90,12 @@ fn manifest_depth(root: &Path, name: &str, limit: usize) -> Option<usize> {
     for depth in 0..=limit {
         let mut next = Vec::new();
         for directory in &level {
-            if directory.join(name).is_file() {
+            let present = if name.starts_with('.') {
+                std::fs::read_dir(directory).into_iter().flatten().flatten().any(|entry| entry.file_name().to_string_lossy().ends_with(name))
+            } else {
+                directory.join(name).is_file()
+            };
+            if present {
                 return Some(depth);
             }
             for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
@@ -87,6 +125,13 @@ mod tests {
         assert_eq!(Language::detect(&root), Language::Go, "a deeper Cargo.toml does not make it Rust");
         std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
         assert_eq!(Language::detect(&root), Language::Rust);
+        let java = crate::util::temp_dir("spector-language-java").unwrap();
+        std::fs::write(java.join("pom.xml"), "<project/>").unwrap();
+        std::fs::create_dir_all(java.join("frontend")).unwrap();
+        std::fs::write(java.join("frontend/package.json"), "{}").unwrap();
+        assert_eq!(Language::detect(&java), Language::Java, "the shallowest manifest decides");
+        assert!(Language::Java.buildless() && !Language::Go.buildless());
+        let _ = std::fs::remove_dir_all(&java);
         assert_eq!(Language::Go.suite(), "codeql/go-queries:codeql-suites/go-security-extended.qls");
         let _ = std::fs::remove_dir_all(&root);
     }

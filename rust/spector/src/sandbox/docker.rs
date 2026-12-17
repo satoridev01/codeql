@@ -737,6 +737,16 @@ RUN groupadd -g 10001 spector && useradd -u 10001 -g 10001 -m -d /home/spector s
 ENV GOMODCACHE=/gomod GOCACHE=/gocache GOPATH=/tmp/go GOTELEMETRY=off GOFLAGS=-buildvcs=false GOTOOLCHAIN=auto
 "#;
 
+/// The image buildless scans run in: the base image with the runtimes CodeQL's extractors for
+/// Java, JavaScript/TypeScript, Python and Ruby look for.
+const POLYGLOT_DOCKERFILE: &str = r#"FROM BASE
+USER root
+RUN apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      python3 python3-venv python3-pip default-jdk-headless maven ruby-full \
+ && rm -rf /var/lib/apt/lists/*
+"#;
+
 /// The shared Go module cache: downloads once per module version for every scan and build.
 pub const GOMOD_VOLUME: &str = "rustspector-gomod";
 
@@ -749,6 +759,13 @@ pub fn ensure_language_image(language: crate::language::Language) -> Result<Stri
             let dockerfile = GO_DOCKERFILE.replacen("BASE", &base, 1);
             let digest = util::sha256_hex(dockerfile.as_bytes());
             ensure_image(&format!("rustspector-go:{}", &digest[..12]), "go", &[("Dockerfile", &dockerfile)])
+        }
+        // CodeQL extracts these from source without building them; its extractors and their
+        // dependency resolution still want the language's runtime at hand.
+        _ => {
+            let dockerfile = POLYGLOT_DOCKERFILE.replacen("BASE", &base, 1);
+            let digest = util::sha256_hex(dockerfile.as_bytes());
+            ensure_image(&format!("rustspector-poly:{}", &digest[..12]), "polyglot", &[("Dockerfile", &dockerfile)])
         }
     }
 }

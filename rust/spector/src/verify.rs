@@ -175,6 +175,10 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
                     let found = match crate::language::Language::detect(root) {
                         crate::language::Language::Go => crate::project::go_launch_for(root, &candidate.sink.file),
                         crate::language::Language::Rust => workspace.launch_for(root, &candidate.sink.file),
+                        other => Err(format!(
+                            "no build recipe for {} programs yet: the sandbox cannot build and start this one",
+                            other.codeql()
+                        )),
                     };
                     match found {
                         Ok(launch) => match groups.iter_mut().find(|(known, _)| *known == launch) {

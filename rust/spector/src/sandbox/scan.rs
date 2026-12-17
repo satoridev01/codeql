@@ -225,7 +225,10 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
     // extracted without its dependencies. The manifests are taken shallowest first, and one a
     // workspace fetched already is not fetched again: every fetch takes cargo's package-cache
     // lock, which all the scans and builds on the host share.
-    let fetch_script = if go {
+    let fetch_script = if request.language.buildless() {
+        // Extracted from source: nothing to download, no project code to run.
+        format!("echo \"{FETCH_SUMMARY} manifests=0 failed=0\" >&2; true")
+    } else if go {
         // Each module, shallowest first: its dependencies (and a newer Go the module asks for,
         // `GOTOOLCHAIN=auto`) into the shared module cache. A module that does not resolve is
         // extracted without its dependencies.
@@ -289,9 +292,10 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
     let cargo_ro = if go { format!("{GOMOD_VOLUME}:/gomod") } else { format!("{CARGO_VOLUME}:/cargo-home:ro") };
     let extract_script = format!(
         "export CARGO_NET_OFFLINE=true GOPROXY=off GOFLAGS='-mod=mod -buildvcs=false'; \
-         exec {DIST_MOUNT}/codeql database create /work/db --language={language} --overwrite \
+         exec {DIST_MOUNT}/codeql database create /work/db --language={language}{mode} --overwrite \
          --threads={threads} --ram={ram} --source-root /src",
         language = request.language.codeql(),
+        mode = if request.language.buildless() { " --build-mode=none" } else { "" },
         threads = request.threads,
         ram = request.ram_mb,
     );
