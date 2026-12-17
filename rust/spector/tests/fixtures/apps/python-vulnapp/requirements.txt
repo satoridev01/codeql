@@ -10,3 +10,7 @@ urllib3==2.8.0
 idna==3.20
 certifi==2026.11.20
 charset-normalizer==3.5.3
+lxml==6.2.1
+PyYAML==6.0.4
+pymongo==4.20.2
+dnspython==2.9.2

@@ -467,7 +467,7 @@ mod tests {
     fn the_test_apps_are_marked_at_every_sink() {
         let apps = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/apps");
         let cases: &[(&str, &[usize], Lang)] = &[
-            ("python-vulnapp/app.py", &[66, 79, 99, 119, 143, 157], Lang::Python),
+            ("python-vulnapp/app.py", &[69, 88, 101, 121, 141, 165, 179, 209, 218, 235, 274, 293, 302, 334, 359, 367, 387, 407, 471, 487, 497, 516, 537, 556], Lang::Python),
             ("js-vulnapp/server.js", &[60, 78, 104, 119, 136], Lang::JavaScript),
             ("java-vulnapp/src/main/java/com/example/vulnapp/VulnController.java", &[68, 88, 98, 124], Lang::Java),
         ];
