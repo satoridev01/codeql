@@ -620,7 +620,7 @@ fn run_group_steps(
     let switches = crate::switches::find(root, &launch.workspace_dir);
     // The exploit recipes learned from earlier verifications, read once per program.
     let learned_book = crate::learned::book();
-    let signin_plan = crate::signin::plan(&crate::routes::Project::load(root)).map(|mut plan| {
+    let signin_plan = crate::signin::plan(&crate::routes::Project::load(root)).or_else(|| crate::signin::devise_plan(root)).map(|mut plan| {
         plan.seeded = !accounts.is_empty();
         plan.defaults = crate::signin::source_credentials(&crate::util::rust_sources(root, 3000));
         plan

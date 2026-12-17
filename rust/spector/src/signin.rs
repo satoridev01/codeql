@@ -21,6 +21,9 @@ pub struct Step {
     pub fields: Vec<Field>,
     /// The handler parses its body itself: the fields are a guess.
     pub untyped: bool,
+    /// The page that holds the step's form, and so its anti-CSRF token, when it is not the
+    /// step's own path (Devise registers at `POST /users` from `/users/sign_up`).
+    pub page: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -343,16 +346,48 @@ fn step(project: &Project, route: &Route) -> Option<Step> {
             json: true,
             fields: vec![field("username"), field("email"), field("password")],
             untyped: true,
+            page: None,
         });
     };
     if !body.fields.iter().any(|field| credential(&field.name) == Some("password")) {
         return None;
     }
-    Some(Step { method: "POST".to_string(), path: route.path.clone(), json: body.extractor == Extractor::Json, fields: body.fields.clone(), untyped: false })
+    Some(Step { method: "POST".to_string(), path: route.path.clone(), json: body.extractor == Extractor::Json, fields: body.fields.clone(), untyped: false, page: None })
 }
 
 /// The program's registration and login, when its source has a login route that reads a
 /// password from its body.
+/// A Rails program's Devise sign-in, from `devise_for :users` in its route table: registration
+/// at `POST /users` (its form at `/users/sign_up`) and sign-in at `POST /users/sign_in`, with
+/// the scope's nested fields and Rails' form token.
+pub fn devise_plan(root: &std::path::Path) -> Option<Plan> {
+    let routes = std::fs::read_to_string(root.join("config/routes.rb")).ok()?;
+    let resource = routes.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("devise_for")?.trim_start().strip_prefix(':')?;
+        let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        (!name.is_empty()).then_some(name)
+    })?;
+    let scope = resource.strip_suffix('s').unwrap_or(&resource).to_string();
+    let field = |name: &str| Field { name: format!("{scope}[{name}]"), ty: "String".to_string(), optional: false };
+    let login = Step {
+        method: "POST".to_string(),
+        path: format!("/{resource}/sign_in"),
+        json: false,
+        fields: vec![field("email"), field("password")],
+        untyped: false,
+        page: None,
+    };
+    let register = Step {
+        method: "POST".to_string(),
+        path: format!("/{resource}"),
+        json: false,
+        fields: vec![field("email"), field("password"), field("password_confirmation")],
+        untyped: false,
+        page: Some(format!("/{resource}/sign_up")),
+    };
+    Some(Plan { register: Some(register), setup: None, login, seeded: false, defaults: Vec::new() })
+}
+
 pub fn plan(project: &Project) -> Option<Plan> {
     let routes = project.routes();
     let login = routes.iter().filter(|route| is_login(&route.path)).find_map(|route| step(project, route))?;
@@ -451,7 +486,7 @@ pub fn csrf_of(response: &crate::driver::Response) -> Csrf {
 
 /// The form page of a step, asked first for the anti-CSRF token its POST needs.
 fn fetch_csrf(sandbox: &mut dyn Sandbox, step: &Step) -> Csrf {
-    csrf_of(&sandbox.send(&RequestSpec::get(step.path.clone())))
+    csrf_of(&sandbox.send(&RequestSpec::get(step.page.clone().unwrap_or_else(|| step.path.clone()))))
 }
 
 /// `session` (a sign-in's headers) with the anti-CSRF cookies and token the program handed
@@ -1019,6 +1054,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_rails_program_signs_in_through_devise() {
+        let root = crate::util::temp_dir("spector-devise").unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(root.join("config/routes.rb"), "Rails.application.routes.draw do\n  devise_for :users\n  get 'download', to: 'downloads#show'\nend\n").unwrap();
+        let plan = devise_plan(&root).unwrap();
+        assert_eq!(plan.login.path, "/users/sign_in");
+        assert_eq!(plan.login.fields.iter().map(|field| field.name.as_str()).collect::<Vec<_>>(), vec!["user[email]", "user[password]"]);
+        let register = plan.register.unwrap();
+        assert_eq!((register.path.as_str(), register.page.as_deref()), ("/users", Some("/users/sign_up")));
+        assert_eq!(credential("user[password_confirmation]"), Some("password"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_limiter_says_how_long_to_wait() {
         let mut response = crate::driver::Response::default();
         response.status = 429;
@@ -1113,7 +1162,7 @@ mod tests {
         assert_eq!(csrf.token.as_deref(), Some("t0k3n-AAAAAAAA"));
         assert_eq!(csrf.field.as_deref(), Some("csrf"));
         let field = |name: &str| Field { name: name.to_string(), ty: "String".to_string(), optional: false };
-        let login = Step { method: "POST".into(), path: "/login".into(), json: false, fields: vec![field("csrf"), field("login"), field("password")], untyped: false };
+        let login = Step { method: "POST".into(), path: "/login".into(), json: false, fields: vec![field("csrf"), field("login"), field("password")], untyped: false, page: None };
         let account = Account { username: "u1".into(), email: "u1@example.com".into(), password: "pw".into() };
         let spec = request_with(&login, &account, false, &csrf);
         assert!(spec.body.as_deref().unwrap().contains("csrf=t0k3n-AAAAAAAA"), "{:?}", spec.body);
@@ -1137,7 +1186,7 @@ mod tests {
     #[test]
     fn the_first_run_defaults_are_tried_last_and_few() {
         let field = |name: &str| Field { name: name.to_string(), ty: "String".to_string(), optional: false };
-        let login = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("login"), field("password")], untyped: false };
+        let login = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("login"), field("password")], untyped: false, page: None };
         let attempts = default_attempts(&Plan { register: None, setup: None, login, seeded: false, defaults: Vec::new() }, &Csrf::default());
         assert!(attempts.len() <= 12, "{}", attempts.len());
         let bodies: Vec<serde_json::Value> = attempts.iter().map(|spec| serde_json::from_str(spec.body.as_deref().unwrap()).unwrap()).collect();
@@ -1145,7 +1194,7 @@ mod tests {
         assert!(bodies.iter().any(|body| body["password"] == "123456" && body["login"] == "admin@example.com"));
         assert!(bodies.iter().any(|body| body["password"] == ""));
         // A `username` field takes no email: one request per password.
-        let named = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("username"), field("password")], untyped: false };
+        let named = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("username"), field("password")], untyped: false, page: None };
         assert_eq!(default_attempts(&Plan { register: None, setup: None, login: named, seeded: false, defaults: Vec::new() }, &Csrf::default()).len(), DEFAULT_PASSWORDS.len());
     }
 
