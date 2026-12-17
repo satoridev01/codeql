@@ -33,12 +33,12 @@ DRIVEN_CLASSES = frozenset({"path-traversal", "command-injection", "sql-injectio
                             "code-injection", "url-redirection", "header-injection", "stack-trace-exposure",
                             "cors-misconfiguration", "template-injection", "xxe", "xpath-injection", "jwt-unverified",
                             "redos", "regex-injection", "nosql-injection", "resource-exhaustion",
-                            "insecure-cookie"})
+                            "insecure-cookie", "debug-exposure"})
 #: Entry kinds the adapter drives: an HTTP route, an MCP tool at its endpoint, the program itself
 #: for a hard-coded key or default password (no route of their own), and a request a model
 #: recovers before the attack, in a language whose routes the adapter does not read itself.
 ROUTED_ENTRIES = frozenset({"http", "mcp"})
-UNROUTED_ENTRIES = frozenset({"credential", "default-password", "request"})
+UNROUTED_ENTRIES = frozenset({"credential", "default-password", "request", "exposure"})
 SEVERITIES = ("low", "medium", "high", "critical")
 PROGRESS_MARKER = "@@SPECTOR_PROGRESS@@"
 #: How long a review waits for a model that reports a usage limit, and how often it asks again.

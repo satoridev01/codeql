@@ -289,6 +289,15 @@
       "not_when": "a script of the page must read the cookie by design and it carries no credential",
       "change": "Set the cookie with Secure, HttpOnly and SameSite=Lax (or Strict) where it is set, or in the framework's session settings.",
       "example": "response.set_cookie('sessionid', value, secure=True, httponly=True, samesite='Lax')\n"
+    },
+    {
+      "id": "debug-off-management-private",
+      "class": "debug-exposure",
+      "language": "Python",
+      "when": "a debugger, management endpoints, directory browsing or the project root is served to anyone",
+      "not_when": "the program only ever runs on a developer's machine",
+      "change": "Turn the debugger off unless an explicit development setting enables it, expose only the management endpoints needed and behind authentication or on a private port, disable directory browsing, and serve a dedicated public directory.",
+      "example": "import os\n\nif __name__ == '__main__':\n    app.run(debug=os.environ.get('FLASK_DEBUG') == '1')\n"
     }
   ]
 }

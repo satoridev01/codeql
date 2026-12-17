@@ -480,7 +480,8 @@ fn run_group_steps(
                     | crate::classes::Family::Cors
                     | crate::classes::Family::Redos
                     | crate::classes::Family::Exhaustion
-                    | crate::classes::Family::CookieFlags)
+                    | crate::classes::Family::CookieFlags
+                    | crate::classes::Family::Exposure)
             );
             match instrumented.failed.iter().find(|(id, _)| id == fingerprint).filter(|_| !keyed) {
                 Some((_, reason)) => {

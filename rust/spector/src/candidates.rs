@@ -430,6 +430,13 @@ fn candidate(
             plan.names = vec![key];
         }
     }
+    // A program that serves its debugger, management endpoints or own files to anyone: the
+    // program itself, asked for them, is the entry.
+    if info.class == "debug-exposure" && sink_location.in_source_root {
+        entry = Entry { kind: "exposure".to_string(), method: Some("GET".to_string()), route: Some("/".to_string()), ..Entry::default() };
+        input = None;
+        undrivable = None;
+    }
     // Rust's formats: the expansion attack applies only to untyped YAML. Other languages' loaders
     // (pickle, PyYAML, node-serialize) run code, which their own payloads show.
     if class == "deserialization" && undrivable.is_none() && sink_location.file.ends_with(".rs") {

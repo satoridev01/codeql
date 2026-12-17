@@ -63,6 +63,9 @@ pub enum Family {
     /// A cookie the response sets without an attribute that protects it (`Secure`,
     /// `HttpOnly`), or with `SameSite=None`.
     CookieFlags,
+    /// A debugger, management endpoints, a directory listing or the project's own files the
+    /// program serves to anyone.
+    Exposure,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -239,6 +242,17 @@ pub const CATALOG: &[ClassInfo] = &[
         description: "A count, a size, a nesting depth or an entity expansion taken from the request drives the work the program does, so one request keeps it busy or ends it for everyone.",
         remediation: "Bound every count, size and depth taken from a request before it drives a loop, an allocation or a parse, and refuse documents with entity expansion or excessive nesting.",
         cvss_impact: "VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
+        rule: "rust/debug-exposure",
+        class: "debug-exposure",
+        cwe: "CWE-215",
+        severity: Severity::High,
+        name: "Debug or management interface exposed",
+        drive: Drive::Driven(Family::Exposure),
+        description: "The program serves to anyone what is meant for its developers or operators: an interactive debugger, management endpoints that read its settings and change its behaviour, a listing of its directories, or the project's own files.",
+        remediation: "Turn the debugger off outside development, expose management endpoints only on a private port or behind authentication and only those needed, disable directory browsing, and serve a dedicated public directory rather than the project's root.",
+        cvss_impact: "VC:H/VI:L/VA:N/SC:N/SI:N/SA:N",
     },
     ClassInfo {
         rule: "rust/sql-injection",
@@ -560,6 +574,11 @@ const RULE_ALIASES: &[(&str, &str)] = &[
     ("web/cookie-httponly-not-set", "insecure-cookie"),
     ("sensitive-cookie-not-httponly", "insecure-cookie"),
     ("samesite-none-cookie", "insecure-cookie"),
+    ("flask-debug", "debug-exposure"),
+    ("spring-boot-exposed-actuators", "debug-exposure"),
+    ("spring-boot-exposed-actuators-config", "debug-exposure"),
+    ("web/directory-browse-enabled", "debug-exposure"),
+    ("exposure-of-private-files", "debug-exposure"),
 ];
 
 pub fn by_class(class: &str) -> Option<&'static ClassInfo> {
