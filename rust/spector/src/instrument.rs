@@ -40,6 +40,91 @@ pub fn marker(id: &str) -> String {
 
 /// Places a marker for every site. A site that cannot be placed is listed in `failed` and
 /// the others are still instrumented.
+/// The import a Go file needs for its markers, under a name no program uses.
+const GO_IMPORT: &str = "import spectoros \"os\"";
+
+/// The Go statement that records one execution of sink `id`: appends it to the sink log.
+fn go_marker(id: &str) -> String {
+    format!(
+        "func() {{ if f, e := spectoros.OpenFile(spectoros.Getenv(\"{SINK_LOG_ENV}\"), spectoros.O_APPEND|spectoros.O_CREATE|spectoros.O_WRONLY, 0o666); e == nil {{ _, _ = f.WriteString(\"{id}\\n\"); _ = f.Close() }} }}()"
+    )
+}
+
+/// Instruments a Go file: before the statement that holds each sink, a marker of its own; the
+/// `os` import they need, under its own name, once. A sink whose statement cannot be found
+/// for sure (at package level, in an `else if` or a `case` clause) is left with the reason:
+/// the build checks the rest.
+pub fn instrument_go(source: &str, sites: &[SinkSite]) -> Instrumented {
+    let mut result = Instrumented { text: source.to_string(), ..Instrumented::default() };
+    let mut lines: Vec<String> = source.lines().map(str::to_string).collect();
+    let Some(package_line) = lines.iter().position(|line| line.trim_start().starts_with("package ")) else {
+        result.failed = sites.iter().map(|site| (site.id.clone(), "the file declares no Go package".to_string())).collect();
+        return result;
+    };
+    // The brace depth at the start of each line, strings and comments set aside roughly.
+    let mut depth_at = Vec::with_capacity(lines.len());
+    let mut depth: i32 = 0;
+    for line in &lines {
+        depth_at.push(depth);
+        let code = line.split("//").next().unwrap_or_default();
+        let mut quoted: Option<char> = None;
+        for character in code.chars() {
+            match (quoted, character) {
+                (Some(open), close) if close == open => quoted = None,
+                (Some(_), _) => {}
+                (None, '"' | '`' | '\'') => quoted = Some(character),
+                (None, '{') => depth += 1,
+                (None, '}') => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    let continues = |line: &str| {
+        let code = line.split("//").next().unwrap_or_default().trim_end();
+        [",", "(", "+", "-", "*", "/", "&&", "||", ".", "=", ":="].iter().any(|end| code.ends_with(end))
+    };
+    let mut insertions: Vec<(usize, String)> = Vec::new();
+    for site in sites {
+        let Some(mut index) = site.line.checked_sub(1).filter(|index| *index < lines.len()) else {
+            result.failed.push((site.id.clone(), "the sink's line is outside the file".to_string()));
+            continue;
+        };
+        while index > 0 && continues(&lines[index - 1]) {
+            index -= 1;
+        }
+        let statement = lines[index].trim_start();
+        let reason = if depth_at[index] <= 0 {
+            Some("the sink is not inside a function body")
+        } else if statement.starts_with('}') {
+            Some("the sink is in the condition of an `else if`")
+        } else if statement.starts_with("case ") || statement.starts_with("default:") {
+            Some("the sink is in a `case` clause's label")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            result.failed.push((site.id.clone(), reason.to_string()));
+            continue;
+        }
+        let indent: String = lines[index].chars().take_while(|character| character.is_whitespace()).collect();
+        insertions.push((index, format!("{indent}{}", go_marker(&site.id))));
+        result.placed.push(site.id.clone());
+    }
+    // From the bottom up, so earlier line numbers stay right; the import last, at the top.
+    insertions.sort_by(|a, b| b.0.cmp(&a.0));
+    for (index, marker) in insertions {
+        lines.insert(index, marker);
+    }
+    if !result.placed.is_empty() {
+        lines.insert(package_line + 1, GO_IMPORT.to_string());
+    }
+    result.text = lines.join("\n");
+    if source.ends_with('\n') {
+        result.text.push('\n');
+    }
+    result
+}
+
 pub fn instrument(source: &str, sites: &[SinkSite]) -> Instrumented {
     let mut result = Instrumented { text: source.to_string(), ..Instrumented::default() };
     let file = match syn::parse_file(source) {
@@ -141,6 +226,24 @@ impl<'ast> Visit<'ast> for Finder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_go_sink_gets_a_marker_before_its_statement() {
+        let source = "package main\n\nimport (\n\t\"os\"\n)\n\nvar top = os.Getenv(\"X\")\n\nfunc read(name string) {\n\tdata, _ := os.ReadFile(\n\t\t\"public/\" + name,\n\t)\n\t_ = data\n\tif x := 1; x > 0 {\n\t} else if os.Remove(name) == nil {\n\t}\n}\n";
+        let sites = vec![
+            SinkSite { line: 11, col: 3, id: "fp-read".into() },
+            SinkSite { line: 7, col: 11, id: "fp-top".into() },
+            SinkSite { line: 15, col: 12, id: "fp-else".into() },
+        ];
+        let instrumented = instrument_go(source, &sites);
+        assert_eq!(instrumented.placed, vec!["fp-read"]);
+        assert_eq!(instrumented.failed.len(), 2, "{:?}", instrumented.failed);
+        let lines: Vec<&str> = instrumented.text.lines().collect();
+        assert_eq!(lines[1], "import spectoros \"os\"");
+        let marker = lines.iter().position(|line| line.contains("fp-read")).unwrap();
+        assert!(lines[marker + 1].contains("data, _ := os.ReadFile("), "{}", instrumented.text);
+        assert!(lines[marker].starts_with('\t'));
+    }
 
     fn site(line: usize, col: usize, id: &str) -> SinkSite {
         SinkSite { line, col, id: id.to_string() }

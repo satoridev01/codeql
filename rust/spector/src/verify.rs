@@ -357,7 +357,8 @@ fn run_group(
                 SinkSite { line: candidate.sink.line, col: candidate.sink.col, id: candidate.fingerprint.clone() }
             })
             .collect();
-        let instrumented = instrument::instrument(&pristine, &sites);
+        let instrumented =
+            if path.ends_with(".go") { instrument::instrument_go(&pristine, &sites) } else { instrument::instrument(&pristine, &sites) };
         for index in indexes {
             let fingerprint = &file.candidates[*index].fingerprint;
             // A hard-coded key's attack is bound by the key itself (only the flagged literal makes
