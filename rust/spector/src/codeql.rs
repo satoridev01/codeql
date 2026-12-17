@@ -145,7 +145,20 @@ impl Queries {
         if options.language != crate::language::Language::Rust {
             // Another language: the bundle's own security suite for it, precompiled, with the
             // adapter's facts where it has them (Go); the Rust facts and models do not apply.
-            let suite = options.suite.clone().unwrap_or_else(|| options.language.suite().to_string());
+            // A query pack built from this fork for the language (`build-packs.sh`: Java, with the
+            // branch's changes to its library) takes the place of the bundle's.
+            let built = options.packs.as_ref().filter(|_| options.suite.is_none()).and_then(|packs| {
+                let pack = built_pack(packs, &format!("codeql/{}-queries", options.language.codeql())).ok()?;
+                let suite = pack.join(format!("codeql-suites/{}-security-extended.qls", options.language.codeql()));
+                suite.is_file().then(|| (packs.clone(), suite))
+            });
+            let suite = match &built {
+                Some((packs, suite)) => {
+                    search.push(packs.clone());
+                    suite.to_string_lossy().into_owned()
+                }
+                None => options.suite.clone().unwrap_or_else(|| options.language.suite().to_string()),
+            };
             let facts = (options.language == crate::language::Language::Go).then(|| own_packs.join("go-facts"));
             let extra = if options.suite.is_none() { options.language.extra_queries().iter().map(|query| query.to_string()).collect() } else { Vec::new() };
             return Ok(Queries { suite, extra, facts, search });

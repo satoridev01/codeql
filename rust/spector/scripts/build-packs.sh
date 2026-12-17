@@ -4,6 +4,7 @@
 #   <out>/codeql/rust-queries/<version>/         the Rust queries of this checkout, with its
 #                                                QL library (the branch's changes included)
 #   <out>/satori/rust-spector-facts/<version>/   the adapter's fact queries, on the same library
+#   <out>/codeql/java-queries/<version>/         the Java queries, when the checkout has java/ql
 #
 # Use them with `rustspector scan --packs <out>` (or RUSTSPECTOR_PACKS). A scan in the
 # sandbox needs them: its containers have no writable place to keep a compilation.
@@ -29,6 +30,13 @@ mkdir -p "$staging/out" "$staging/facts"
 cp "$here/../ql/facts/"* "$staging/facts/"
 
 (cd "$root" && "$codeql" pack create --threads="$threads" --output="$staging/out" -- rust/ql/src)
+# Java's queries too, when the checkout holds them: the branch changes Java's library (a log
+# message's prefix no longer sanitizes what follows it), which the bundle's precompiled queries
+# do not have.
+if [ -f "$root/java/ql/src/qlpack.yml" ]; then
+  (cd "$root" && "$codeql" pack create --threads="$threads" --output="$staging/out" -- java/ql/src)
+  ls "$staging"/out/codeql/java-queries/*/codeql-suites/java-security-extended.qls >/dev/null
+fi
 "$codeql" pack create --threads="$threads" --output="$staging/out" --additional-packs="$root" -- "$staging/facts"
 
 ls "$staging"/out/codeql/rust-queries/*/codeql-suites/rust-security-extended.qls >/dev/null

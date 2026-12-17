@@ -161,6 +161,9 @@ private predicate mayFollowInterestingPrefix(InterestingPrefix prefix, Expr foll
     FormattingCall formatCall, FormatString formatString, int prefixOffset, int laterOffset,
     int sanitizedArg
   |
+    // A log message is no string a program fetches or redirects to: what follows its prefix
+    // stays as tainted as it was (`LOGGER.info("GET /x?url={}", url)` then `new URL(url)`).
+    not formatCall.getCallee() instanceof LoggerFormatMethod and
     formatString = unique(FormatString fs | fs = formatCall.getAFormatString()) and
     (
       // An interesting prefix argument comes before this:
