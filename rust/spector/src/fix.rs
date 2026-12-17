@@ -771,10 +771,7 @@ fn propose_recipe(stage: &Path, candidate: &Candidate, diff: &str, options: &Fix
         eprintln!("[verify] recipe proposal: the model gave no answer");
         return;
     };
-    let parsed = match (reply.find('{'), reply.rfind('}')) {
-        (Some(start), Some(end)) if start < end => serde_json::from_str::<serde_json::Value>(&reply[start..=end]).ok(),
-        _ => None,
-    };
+    let parsed = crate::util::last_json::<serde_json::Value>(&reply);
     let Some(serde_json::Value::Object(mut recipe)) = parsed else {
         eprintln!("[verify] recipe proposal dropped: the reply is not one JSON object");
         return;

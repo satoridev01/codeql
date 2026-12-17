@@ -256,6 +256,47 @@ pub fn shell_quote(value: &str) -> String {
 }
 
 /// Cuts `text` to at most `limit` characters on a character boundary.
+/// The JSON objects written at the top level of a model's reply, in order: a reply may hold a
+/// plan, a remark ("Wait — …") and a corrected plan, and its first `{` to its last `}` then
+/// spans all three. Strings (and the braces in them) are skipped.
+pub fn json_objects(text: &str) -> Vec<&str> {
+    let mut objects = Vec::new();
+    let (mut depth, mut start, mut in_string, mut escaped) = (0usize, 0usize, false, false);
+    for (index, character) in text.char_indices() {
+        if in_string {
+            match character {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match character {
+            '"' if depth > 0 => in_string = true,
+            '{' => {
+                if depth == 0 {
+                    start = index;
+                }
+                depth += 1;
+            }
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    objects.push(&text[start..=index]);
+                }
+            }
+            _ => {}
+        }
+    }
+    objects
+}
+
+/// The last JSON object of a reply that reads as `T`: the model's final answer.
+pub fn last_json<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {
+    json_objects(text).into_iter().rev().find_map(|object| serde_json::from_str(object).ok())
+}
+
 pub fn clip(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.to_string();

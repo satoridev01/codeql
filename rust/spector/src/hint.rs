@@ -88,9 +88,7 @@ impl Hint {
 }
 
 pub fn parse(reply: &str) -> Option<Hint> {
-    let start = reply.find('{')?;
-    let end = reply.rfind('}')?;
-    let hint: Hint = serde_json::from_str(reply.get(start..=end)?).ok()?;
+    let hint: Hint = crate::util::last_json(reply)?;
     if let Some(method) = &hint.method {
         if !["GET", "POST", "PUT", "PATCH", "DELETE"].contains(&method.as_str()) {
             return None;
@@ -292,9 +290,7 @@ fn plain(text: &str, limit: usize) -> bool {
 
 /// The start suggestion, when its every part is of the shape the verifier accepts.
 pub fn parse_start(reply: &str) -> Option<StartHint> {
-    let start = reply.find('{')?;
-    let end = reply.rfind('}')?;
-    let mut hint: StartHint = serde_json::from_str(reply.get(start..=end)?).ok()?;
+    let mut hint: StartHint = crate::util::last_json(reply)?;
     let variable = |name: &String| {
         !name.is_empty()
             && name.len() <= 64

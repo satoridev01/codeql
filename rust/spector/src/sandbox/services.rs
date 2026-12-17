@@ -342,8 +342,13 @@ pub fn apply(services: &[Service], environment: &mut Vec<(String, String)>) {
     }
     for service in services {
         for (key, value) in service.variables() {
-            if !environment.iter().any(|(known, _)| known == key) {
-                environment.push((key.to_string(), value));
+            match environment.iter_mut().find(|(known, _)| known == key) {
+                // A provided service's own settings are the sandbox's, whatever the project's
+                // example or a build agent's plan set them to (`PG_HOST=127.0.0.1`). A
+                // `DATABASE_URL` of another scheme (a SQLite file) is the program's choice.
+                Some((_, existing)) if key != "DATABASE_URL" => *existing = value,
+                Some(_) => {}
+                None => environment.push((key.to_string(), value)),
             }
         }
     }
