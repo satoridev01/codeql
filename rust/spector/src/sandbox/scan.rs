@@ -243,6 +243,7 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
     // At most half of the scan's time: on a slow link the downloads are most of it, and
     // what was not downloaded only costs precision.
     let fetch_limit = remaining(60).min(request.timeout / 2);
+    let phase = Instant::now();
     let fetched = scan.container(&Step {
         name: "fetch",
         network: true,
@@ -269,6 +270,9 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
         threads = request.threads,
         ram = request.ram_mb,
     );
+    // How long each phase took, for deciding where a scan's time goes.
+    eprintln!("[scan] fetch took {} s", phase.elapsed().as_secs());
+    let phase = Instant::now();
     let extracted = scan.container(&Step {
         name: "extract",
         network: false,
@@ -298,6 +302,8 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
          {DIST_MOUNT}/codeql database analyze /work/db \"$@\" --output /work/results.sarif >&2 || exit 1; \
          cat /work/results.sarif"
     );
+    eprintln!("[scan] extract took {} s", phase.elapsed().as_secs());
+    let phase = Instant::now();
     let analyzed = scan.container(&Step {
         name: "analyze",
         network: false,
@@ -308,6 +314,7 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
         args: &request.analyze,
         timeout: remaining(120),
     });
+    eprintln!("[scan] analyze took {} s", phase.elapsed().as_secs());
     if !analyzed.ok() {
         let why = if analyzed.timed_out { " within the time limit" } else { "" };
         return Err(format!("CodeQL could not run the queries{why}:\n{}", util::tail(&analyzed.err(), 40)));
