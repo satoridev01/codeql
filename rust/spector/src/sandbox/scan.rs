@@ -151,6 +151,11 @@ fn bind(host: &Path, mount: &str) -> Result<String, String> {
     Ok(format!("{text}:{mount}:ro"))
 }
 
+/// Where the Java extractor keeps the jars it downloads for buildless extraction: in the shared
+/// dependency volume, so each jar is downloaded once for every scan on the host.
+const JAVA_DEPENDENCY_DIR_ENV: &str = "CODEQL_EXTRACTOR_JAVA_OPTION_BUILDLESS_DEPENDENCY_DIR";
+const JAVA_DEPENDENCY_DIR: &str = "/cargo-home/codeql-java-dependencies";
+
 /// Builds the database and runs the queries in containers. Returns the SARIF log's text and
 /// notes about what the analysis lacked.
 pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
@@ -287,11 +292,23 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
     }
 
     // The database: the project's build scripts and procedural macros run here, offline.
+    // Java is extracted from source too, but its types come from the dependencies' jars, which
+    // its extractor downloads itself (from the build files' coordinates): without them a
+    // Spring handler's `@RequestParam` is no source and no flow starts. It runs with the
+    // network, into a jar cache kept in the shared dependency volume; it compiles nothing.
+    let java = request.language == crate::language::Language::Java;
     let memory = format!("{}m", (request.ram_mb + 6144).max(8192));
     // Go's extractor builds the module: its cache is mounted where Go reads it.
-    let cargo_ro = if go { format!("{GOMOD_VOLUME}:/gomod") } else { format!("{CARGO_VOLUME}:/cargo-home:ro") };
+    let cargo_ro = if go {
+        format!("{GOMOD_VOLUME}:/gomod")
+    } else if java {
+        format!("{CARGO_VOLUME}:/cargo-home")
+    } else {
+        format!("{CARGO_VOLUME}:/cargo-home:ro")
+    };
+    let java_env = if java { format!("export {JAVA_DEPENDENCY_DIR_ENV}={JAVA_DEPENDENCY_DIR}; ") } else { String::new() };
     let extract_script = format!(
-        "export CARGO_NET_OFFLINE=true GOPROXY=off GOFLAGS='-mod=mod -buildvcs=false'; \
+        "export CARGO_NET_OFFLINE=true GOPROXY=off GOFLAGS='-mod=mod -buildvcs=false'; {java_env}\
          exec {DIST_MOUNT}/codeql database create /work/db --language={language}{mode} --overwrite \
          --threads={threads} --ram={ram} --source-root /src",
         language = request.language.codeql(),
@@ -304,7 +321,7 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
     let phase = Instant::now();
     let extracted = scan.container(&Step {
         name: "extract",
-        network: false,
+        network: java,
         memory: &memory,
         cpus: request.threads,
         mounts: &[src, cargo_ro, work.clone(), dist.clone()],
