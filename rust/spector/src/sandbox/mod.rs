@@ -435,11 +435,42 @@ pub fn build_failure(output: &str, exit_code: Option<i32>) -> String {
         if !killed {
             text.push_str(&format!("the build ended with status {} and no compiler error\n", exit_code.map_or("unknown".to_string(), |code| code.to_string())));
         }
-        text.push_str(&crate::util::tail(output, 25));
+        // The lines that say what failed, wherever they are (a tool's banner or an update notice
+        // can fill the end: `sh: 1: nest: not found` was above a box of Prisma's), then the end.
+        let telling = telling_lines(&lines, 8);
+        if !telling.is_empty() {
+            text.push_str(&telling.join("\n"));
+            text.push_str("\n…\n");
+        }
+        text.push_str(&crate::util::tail(output, if telling.is_empty() { 25 } else { 12 }));
     } else {
         text.push_str(&blocks.join("\n"));
     }
     text
+}
+
+/// Up to `limit` lines of a tool's output that say what failed: a command not found, npm's
+/// `ERR!`, an error, an exception, a missing file or module; in their order, without repeats.
+fn telling_lines<'a>(lines: &[&'a str], limit: usize) -> Vec<&'a str> {
+    let mut found: Vec<&str> = Vec::new();
+    for line in lines {
+        let lower = line.to_ascii_lowercase();
+        let tells = lower.contains("not found")
+            || lower.contains("err!")
+            || lower.contains("error")
+            || lower.contains("exception")
+            || lower.contains("cannot find")
+            || lower.contains("no such file")
+            || lower.contains("traceback")
+            || lower.contains("permission denied");
+        if tells && !line.trim().is_empty() && line.len() < 400 && !found.contains(line) {
+            found.push(line);
+            if found.len() >= limit {
+                break;
+            }
+        }
+    }
+    found
 }
 
 /// Ports with a listening TCP socket, from `/proc/net/tcp` and `/proc/net/tcp6`. Docker's
@@ -634,6 +665,13 @@ pub fn credentials_in(listing: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failure_says_what_was_not_found_above_a_tool_banner() {
+        let output = "> nest build\n\nsh: 1: nest: not found\n┌──────────┐\n│  Update available 5.22.0 -> 8.0.0  │\n".to_string() + &"│ line │\n".repeat(30);
+        let text = super::build_failure(&output, Some(127));
+        assert!(text.contains("status 127") && text.find("nest: not found").unwrap() < text.find("Update available").unwrap_or(usize::MAX), "{text}");
+    }
+
     use super::*;
 
     #[test]
