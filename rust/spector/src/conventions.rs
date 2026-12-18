@@ -38,8 +38,13 @@ pub fn plan(root: &Path, language: Language, files: &[String]) -> Option<BuildPl
     Some(plan)
 }
 
+/// Directories whose code is not the deployed program: its examples, samples, tests and docs.
+const NOT_THE_PROGRAM: &[&str] =
+    &["examples", "example", "_examples", "samples", "sample", "demo", "demos", "test", "tests", "testdata", "__tests__", "spec", "docs", "benchmarks", "fixtures"];
+
 /// The directory of the program: the nearest one above the findings' first file that holds one
-/// of the stack's manifests, else the repository root.
+/// of the stack's manifests, else the repository root. A file under an example, sample, test or
+/// docs directory does not say where the program is.
 fn program_directory(root: &Path, manifests: &[&str], files: &[String]) -> String {
     let holds = |directory: &Path| {
         manifests.iter().any(|name| {
@@ -51,6 +56,9 @@ fn program_directory(root: &Path, manifests: &[&str], files: &[String]) -> Strin
         })
     };
     for file in files {
+        if Path::new(file).components().any(|part| NOT_THE_PROGRAM.contains(&part.as_os_str().to_string_lossy().as_ref())) {
+            continue;
+        }
         let mut directory = Path::new(file).parent().map(Path::to_path_buf).unwrap_or_default();
         loop {
             if holds(&root.join(&directory)) {
@@ -467,6 +475,16 @@ mod tests {
         write(&flask_root, "requirements.txt", "flask\n");
         write(&flask_root, "app.py", "from flask import Flask\napp = Flask(__name__)\n");
         assert!(plan(&flask_root, Language::Python, &["app.py".to_string()]).unwrap().start.contains("flask --app app:app run"));
+
+        // A finding in an example does not make the example the program.
+        let example_root = crate::util::temp_dir("spector-conventions-example").unwrap();
+        write(&example_root, "requirements.txt", "fastapi\n");
+        write(&example_root, "app.py", "from fastapi import FastAPI\napp = FastAPI()\n");
+        write(&example_root, "examples/demo-server/requirements.txt", "flask\n");
+        write(&example_root, "examples/demo-server/server.py", "from flask import Flask\napp = Flask(__name__)\n");
+        let main = plan(&example_root, Language::Python, &["examples/demo-server/server.py".to_string()]).unwrap();
+        assert_eq!((main.workdir.as_str(), main.start.contains("uvicorn app:app")), (".", true), "{}", main.start);
+        let _ = std::fs::remove_dir_all(example_root);
 
         // An application factory: the server calls it (no module-level app to name).
         let factory_root = crate::util::temp_dir("spector-conventions-factory").unwrap();
