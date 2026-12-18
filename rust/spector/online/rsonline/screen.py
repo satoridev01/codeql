@@ -69,6 +69,148 @@ _DELIBERATE_NAME = re.compile(
     r"pentest[-_]?lab|hack[-_]?me)(?:$|[-_.])", re.I)
 
 
+#: The other languages: their sources, directories of no deployed code, the APIs of each family
+#: (named loosely, as for Rust) and what shows that a file serves requests. A file holding a
+#: family's API within a few lines after a handler's mark is the closest these get to Rust's
+#: `direct` (a handler's parameter reaching the API).
+@dataclass(frozen=True)
+class Dialect:
+    extensions: Tuple[str, ...]
+    skipped: frozenset
+    families: Dict[str, "re.Pattern[str]"]
+    handler: "re.Pattern[str]"
+
+
+_COMMON_SKIPPED = frozenset({"node_modules", "vendor", "test", "tests", "spec", "__tests__", "testdata", "examples",
+                             "docs", "dist", "build", "third_party", "third-party", "migrations", "fixtures"})
+
+DIALECTS: Dict[str, Dialect] = {
+    "go": Dialect(
+        (".go",), _COMMON_SKIPPED,
+        {
+            "path": re.compile(r"\bos\.(?:Open|OpenFile|ReadFile|WriteFile|Create|Remove|RemoveAll|Mkdir|MkdirAll|Rename)\(|"
+                               r"\bioutil\.(?:ReadFile|WriteFile)\(|\bhttp\.ServeFile\(|\.(?:File|Attachment|SendFile)\("),
+            "command": re.compile(r"\bexec\.Command(?:Context)?\("),
+            "sql": re.compile(r"\.(?:Query|QueryRow|Exec|QueryContext|ExecContext|QueryRowContext|Raw)\(\s*(?:ctx,\s*)?(?:fmt\.Sprintf|\"[^\"]*\"\s*\+)"),
+            "ssrf": re.compile(r"\bhttp\.(?:Get|Post|Head|NewRequest|NewRequestWithContext)\(|\bresty\.|\.R\(\)\.(?:Get|Post)\("),
+            "xss": re.compile(r"\btemplate\.HTML\(|\bw\.Write\(\[\]byte\(|\bfmt\.Fprintf\(\s*w\s*,|\.(?:HTML|Data)\(\s*(?:http\.)?\w+,"),
+        },
+        re.compile(r"\bhttp\.HandleFunc\(|\.HandleFunc\(|\*gin\.Context\b|\becho\.Context\b|\*fiber\.Ctx\b|"
+                   r"\bhttp\.ResponseWriter\b|\.(?:GET|POST|PUT|DELETE|PATCH|Get|Post|Put|Delete|Patch)\(\s*\"/")),
+    "javascript": Dialect(
+        (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx"), _COMMON_SKIPPED | {"public", "static", "coverage", ".next", "out"},
+        {
+            "path": re.compile(r"\bfs(?:/promises)?\.(?:readFile|readFileSync|writeFile|writeFileSync|createReadStream|createWriteStream|"
+                               r"unlink|unlinkSync|readdir|readdirSync|rm|rmSync|mkdir|mkdirSync|appendFile|rename)\b|"
+                               r"\bres\.(?:sendFile|download)\(|\b(?:readFile|writeFile|unlink|readdir)\s*\("),
+            "command": re.compile(r"\bchild_process\b|\b(?:exec|execSync|spawn|spawnSync|execFile|execFileSync)\s*\("),
+            "sql": re.compile(r"\.(?:query|execute|raw|run|all|get)\(\s*(?:`[^`]*\$\{|[\"'][^\"']*[\"']\s*\+)|\$queryRawUnsafe|\$executeRawUnsafe|"
+                              r"\bsequelize\.query\(|\bknex\.raw\("),
+            "ssrf": re.compile(r"\bfetch\s*\(|\baxios(?:\.(?:get|post|put|request|head))?\s*\(|\bgot(?:\.\w+)?\s*\(|"
+                               r"\bhttps?\.(?:get|request)\s*\(|\bneedle\s*\(|\bsuperagent\b|\bundici\b"),
+            "xss": re.compile(r"\bres\.(?:send|write|end)\(\s*(?:`[^`]*\$\{|[\"'][^\"']*<[^\"']*[\"']\s*\+)|\.innerHTML\s*=|dangerouslySetInnerHTML"),
+            "code": re.compile(r"\beval\s*\(|\bnew\s+Function\s*\(|\bvm\.(?:runIn\w*|Script)\b|\bunserialize\s*\(|\bejs\.render\("),
+            "nosql": re.compile(r"\.(?:find|findOne|updateOne|deleteOne|aggregate)\(\s*(?:req\.|\{[^}]*req\.)|\$where"),
+            "redirect": re.compile(r"\bres\.redirect\(\s*req\."),
+        },
+        re.compile(r"\b(?:app|router|server|api|routes?)\.(?:get|post|put|delete|patch|all|use|route)\s*\(|"
+                   r"\bfastify\.(?:get|post|put|delete|route)\b|@(?:Get|Post|Put|Delete|Patch|Controller)\s*\(|"
+                   r"\bexport\s+(?:async\s+)?function\s+(?:GET|POST|PUT|DELETE|PATCH)\b|\breq\.(?:query|body|params)\b|"
+                   r"\bctx\.(?:query|request|params)\b"),
+    ),
+    "python": Dialect(
+        (".py",), _COMMON_SKIPPED | {"venv", ".venv", "env", "site-packages", "__pycache__", "notebooks"},
+        {
+            "path": re.compile(r"\bopen\s*\(|\bsend_file\s*\(|\bsend_from_directory\s*\(|\bFileResponse\s*\(|"
+                               r"\bos\.(?:remove|unlink|makedirs|listdir|rename)\s*\(|\bshutil\.\w+\s*\(|\.(?:read_text|write_text|read_bytes|write_bytes|unlink)\s*\("),
+            "command": re.compile(r"\bsubprocess\.\w+\s*\(|\bos\.(?:system|popen)\s*\(|\bcreate_subprocess_(?:shell|exec)\b"),
+            "sql": re.compile(r"\.(?:execute|executemany|executescript|raw)\s*\(\s*(?:f[\"']|[\"'][^\"']*[\"']\s*(?:%|\+|\.format))|"
+                              r"\btext\s*\(\s*f[\"']"),
+            "ssrf": re.compile(r"\brequests\.(?:get|post|put|head|request|Session)\b|\bhttpx\.|\burllib\.request\b|\burlopen\s*\(|"
+                               r"\baiohttp\.ClientSession\b"),
+            "xss": re.compile(r"\brender_template_string\s*\(|\bMarkup\s*\(|\bmark_safe\s*\(|\bHTMLResponse\s*\(\s*(?:f[\"']|content\s*=\s*f)|"
+                              r"\bHttpResponse\s*\(\s*f[\"']|\|\s*safe\b"),
+            "code": re.compile(r"\beval\s*\(|\bexec\s*\(|\bpickle\.loads?\s*\(|\byaml\.(?:load|unsafe_load)\s*\(|\bjsonpickle\.decode\b"),
+            "redirect": re.compile(r"\bredirect\s*\(\s*request\.|\bRedirectResponse\s*\(\s*(?:url\s*=\s*)?\w+\s*\)"),
+        },
+        re.compile(r"@\w+(?:\.\w+)*\.(?:route|get|post|put|delete|patch|api_route|websocket)\s*\(|"
+                   r"\brequest\.(?:args|form|json|files|values|GET|POST|query_params|data)\b|\bAPIRouter\s*\(|\bBlueprint\s*\(|"
+                   r"\bdef\s+\w+\s*\(\s*(?:self\s*,\s*)?request\b|@api_view\b|\burlpatterns\b"),
+    ),
+    "java": Dialect(
+        (".java",), _COMMON_SKIPPED | {"target", "generated", "out", ".gradle", ".mvn"},
+        {
+            "path": re.compile(r"\bnew\s+File(?:InputStream|OutputStream|Reader|Writer)?\s*\(|\bFiles\.(?:read\w*|write\w*|new\w+|delete\w*|copy|move|lines|list)\s*\(|"
+                               r"\bPaths?\.(?:get|of)\s*\("),
+            "command": re.compile(r"\bRuntime\.getRuntime\(\)\.exec\b|\bnew\s+ProcessBuilder\b"),
+            "sql": re.compile(r"\bcreateStatement\s*\(|\.execute(?:Query|Update)?\s*\(\s*(?:\"[^\"]*\"\s*\+|\w+\s*\+|String\.format)|"
+                              r"\bcreate(?:Native)?Query\s*\(\s*(?:\"[^\"]*\"\s*\+|\w+\s*\+)|\bjdbcTemplate\.\w+\s*\(\s*\"[^\"]*\"\s*\+"),
+            "ssrf": re.compile(r"\bnew\s+URL\s*\(|\bRestTemplate\b|\bWebClient\b|\bHttpClient\b|\.openConnection\s*\(|\bOkHttpClient\b"),
+            "xss": re.compile(r"\bgetWriter\(\)\.(?:print|println|write)\s*\(|\bResponseEntity\.ok\(\)\.contentType\(\s*MediaType\.TEXT_HTML"),
+            "code": re.compile(r"\bScriptEngine\b|\bSpelExpressionParser\b|\bparseExpression\s*\(|\bObjectInputStream\b|\bXStream\b|"
+                               r"\bGroovyShell\b|\bOgnl\.|\bMVEL\.|\bJexl"),
+            "xxe": re.compile(r"\bDocumentBuilderFactory\b|\bSAXParserFactory\b|\bXMLInputFactory\b|\bSAXReader\b|\bSAXBuilder\b"),
+            "redirect": re.compile(r"\bsendRedirect\s*\(|\"redirect:\"\s*\+"),
+        },
+        re.compile(r"@(?:Get|Post|Put|Delete|Patch|Request)Mapping\b|@RestController\b|@Controller\b|\bHttpServletRequest\b|"
+                   r"@(?:GET|POST|PUT|DELETE|Path)\b|@RequestParam\b|@PathVariable\b|@RequestBody\b"),
+    ),
+    "ruby": Dialect(
+        (".rb",), _COMMON_SKIPPED | {"db", "spec", "test", "log", "tmp", "public"},
+        {
+            "path": re.compile(r"\bFile\.(?:read|open|write|delete|binread|readlines|unlink)\b|\bIO\.read\b|\bsend_file\b|\bFileUtils\.\w+|\bDir\.(?:glob|entries|mkdir)\b"),
+            "command": re.compile(r"`[^`\n]*#\{|\bsystem\s*\(|\bexec\s*\(|%x[\(\{\[]|\bOpen3\.\w+|\bIO\.popen\b|\bspawn\s*\("),
+            "sql": re.compile(r"\.(?:where|order|select|group|having|joins|pluck|find_by_sql|exists\?)\s*\(\s*\"[^\"]*#\{|\.execute\s*\(\s*\"[^\"]*#\{|"
+                              r"\bfind_by_sql\b|\.order\s*\(\s*params"),
+            "ssrf": re.compile(r"\bNet::HTTP\b|\bopen-uri\b|\bURI\.open\b|\bHTTParty\b|\bFaraday\b|\bRestClient\b|\bHTTP\.(?:get|post)\b"),
+            "xss": re.compile(r"\.html_safe\b|\braw\s*\(|\brender\s+(?:inline|html):"),
+            "code": re.compile(r"\beval\s*\(|\binstance_eval\b|\bMarshal\.load\b|\bYAML\.(?:load|unsafe_load)\b|\.constantize\b|\.send\s*\(\s*params|\bERB\.new\b"),
+            "redirect": re.compile(r"\bredirect_to\s+params\b|\bredirect_to\s*\(\s*params"),
+        },
+        re.compile(r"\bparams\[|\bclass\s+\w+\s*<\s*(?:ApplicationController|ActionController::\w+|Sinatra::Base|Grape::API)|"
+                   r"^\s*(?:get|post|put|patch|delete)\s+['\"]/", re.M),
+    ),
+    "csharp": Dialect(
+        (".cs",), _COMMON_SKIPPED | {"bin", "obj", "wwwroot", "Migrations"},
+        {
+            "path": re.compile(r"\bFile\.(?:ReadAll\w*|WriteAll\w*|Open\w*|Delete|Copy|Move|Create|AppendAll\w*)\s*\(|\bnew\s+FileStream\s*\(|"
+                               r"\bPhysicalFile\s*\(|\bDirectory\.(?:Delete|GetFiles|CreateDirectory)\s*\("),
+            "command": re.compile(r"\bProcess\.Start\s*\(|\bProcessStartInfo\b"),
+            "sql": re.compile(r"\bnew\s+Sql(?:ite)?Command\s*\(|\bFromSqlRaw\b|\bExecuteSqlRaw\b|\.ExecuteReader\s*\(|\.ExecuteNonQuery\s*\(|"
+                              r"\.(?:Query|Execute)(?:<\w+>)?\s*\(\s*(?:\$\"|\"[^\"]*\"\s*\+)"),
+            "ssrf": re.compile(r"\bHttpClient\b|\bWebClient\b|\bHttpWebRequest\b|\.Get(?:String)?Async\s*\("),
+            "xss": re.compile(r"\bHtml\.Raw\s*\(|\bContent\s*\([^;]*text/html|\bnew\s+HtmlString\s*\("),
+            "code": re.compile(r"\bBinaryFormatter\b|\bTypeNameHandling\.(?:All|Auto|Objects)\b|\bJavaScriptSerializer\b|\bCSharpScript\b|\bLosFormatter\b"),
+            "xxe": re.compile(r"\bXmlDocument\b|\bXmlReaderSettings\b|DtdProcessing\.Parse"),
+            "redirect": re.compile(r"\bRedirect\s*\(\s*(?:returnUrl|url|redirect\w*)\s*\)"),
+        },
+        re.compile(r"\[Http(?:Get|Post|Put|Delete|Patch)\b|\bControllerBase\b|\bController\b\s*\{|\.Map(?:Get|Post|Put|Delete|Patch)\s*\(|"
+                   r"\[From(?:Query|Body|Route|Form)\]|\[Route\s*\(|\bHttpContext\b"),
+    ),
+}
+
+#: Lines after a handler's mark in which a family's API counts as reached by it.
+_HANDLER_REACH_LINES = 40
+
+#: A statement assembled from pieces in any of these languages (an f-string, a template, an
+#: interpolation, a concatenation), wherever it is executed afterwards.
+_STATEMENT = r"\s*(?:SELECT\s{body}{{0,200}}?\bFROM\b|INSERT\s+INTO\b|UPDATE\s+\w+\s+SET\b|DELETE\s+FROM\b)"
+_SQL_ASSEMBLED = re.compile(
+    "|".join(
+        quote + _STATEMENT.format(body=body) + body + "{0,300}?" + end
+        for quote, body, end in (
+            (r"\"", r"[^\"\n]", r"(?:\$?\{|#\{|\"\s*(?:\+|%\s*[\(\w]|\.format\s*\())"),
+            (r"'", r"[^'\n]", r"(?:\{|'\s*(?:\+|%\s*[\(\w]|\.format\s*\())"),
+            (r"`", r"[^`]", r"\$\{"),
+        )
+    ),
+    re.I)
+
+
+def _names(dialect: "Dialect", family: str, text: str) -> bool:
+    return bool(dialect.families[family].search(text) or (family == "sql" and _SQL_ASSEMBLED.search(text)))
+
+
 @dataclass
 class Screen:
     files: int = 0
@@ -158,7 +300,12 @@ def handler_bodies(text: str) -> List[str]:
     return bodies
 
 
-def screen(root: Path) -> Screen:
+def screen(root: Path, language: str = "rust") -> Screen:
+    """What the tree of `root` shows, read in `language` (the adapter's name, or GitHub's)."""
+    key = {"c#": "csharp", "typescript": "javascript"}.get(language.lower(), language.lower())
+    dialect = DIALECTS.get(key)
+    if dialect is not None:
+        return _screen_dialect(root, dialect)
     result = Screen()
     near: set = set()
     direct: set = set()
@@ -184,6 +331,54 @@ def screen(root: Path) -> Screen:
                 direct.update(family for family in named if FAMILIES[family].search(body))
         result.sql_format += bool(SQL_FORMAT.search(text))
         result.shell_string += bool(SHELL_STRING.search(text))
+    result.with_handlers = tuple(sorted(near))
+    result.direct = tuple(sorted(direct))
+    return result
+
+
+def _dialect_files(root: Path, dialect: Dialect) -> List[Path]:
+    found: List[Path] = []
+    for directory, names, files in os.walk(str(root)):
+        names[:] = sorted(name for name in names if name not in dialect.skipped and not name.startswith("."))
+        for name in sorted(files):
+            if name.endswith(dialect.extensions) and not name.endswith((".min.js", ".d.ts", ".test.js", ".test.ts", ".spec.ts", ".spec.js", "_test.go")):
+                found.append(Path(directory) / name)
+                if len(found) >= MAX_FILES:
+                    return found
+    return found
+
+
+def _screen_dialect(root: Path, dialect: Dialect) -> Screen:
+    """The screen of another language. A program that serves requests counts as one to start:
+    the build conventions and the model start it, not a `main` file."""
+    result = Screen()
+    near: set = set()
+    direct: set = set()
+    for path in _dialect_files(root, dialect):
+        try:
+            if path.is_symlink() or path.stat().st_size > MAX_FILE_BYTES:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        result.files += 1
+        marks = [match.start() for match in dialect.handler.finditer(text)]
+        serves = bool(marks)
+        result.handler_files += serves
+        named = [family for family in dialect.families if _names(dialect, family, text)]
+        for family in named:
+            result.families[family] = result.families.get(family, 0) + 1
+            if serves:
+                near.add(family)
+        if serves and named:
+            lines = text.split("\n")
+            starts = sorted({text.count("\n", 0, mark) for mark in marks[:200]})
+            for first in starts:
+                window = "\n".join(lines[first:first + _HANDLER_REACH_LINES])
+                direct.update(family for family in named if _names(dialect, family, window))
+                if len(direct) == len(named):
+                    break
+    result.binaries = result.handler_files
     result.with_handlers = tuple(sorted(near))
     result.direct = tuple(sorted(direct))
     return result

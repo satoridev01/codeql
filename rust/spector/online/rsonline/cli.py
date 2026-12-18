@@ -52,8 +52,9 @@ def parser() -> argparse.ArgumentParser:
     found = p.add_argument_group("discovery")
     found.add_argument("--since", default="24h", help="repositories pushed since this long ago (24h, 7d) or since an ISO-8601 time (default %(default)s)")
     found.add_argument("--until", default=None, help="repositories pushed before this ISO-8601 time")
-    found.add_argument("--language", default="Rust", help=argparse.SUPPRESS)
-    found.add_argument("--terms", default="axum,actix", help="words searched first, in the name, description, readme and topics (default %(default)s; empty for none)")
+    found.add_argument("--language", default="Rust",
+                       help="languages searched, comma-separated, walked in turn: Rust, Go, Java, C#, Ruby, Python, JavaScript, TypeScript (default %(default)s)")
+    found.add_argument("--terms", default=None, help="words searched first, in the name, description, readme and topics (default: each language's web frameworks, such as axum,actix for Rust; empty for none)")
     found.add_argument("--licenses", default="mit,apache-2.0,gpl-3.0,agpl-3.0,bsd-3-clause,mpl-2.0,unlicense",
                        help="license keywords searched one by one (default %(default)s); empty searches every repository and drops the unlicensed after downloading them")
     found.add_argument("--no-sweep", action="store_true", help="only the targeted searches: do not walk every Rust repository afterwards")
@@ -115,7 +116,8 @@ def parser() -> argparse.ArgumentParser:
 
 
 def options_from(args: argparse.Namespace) -> Options:
-    terms = tuple(word.strip().lower() for word in (args.terms or "").replace(",", " ").split() if word.strip())
+    terms = None if args.terms is None else tuple(word.strip().lower() for word in args.terms.replace(",", " ").split() if word.strip())
+    searched = languages.parse(args.language)
     licenses = tuple(word.strip().lower() for word in (args.licenses or "").replace(",", " ").split() if word.strip())
     if args.satori_sync and args.no_peer_review:
         raise ValueError("--satori-sync needs the peer review: nothing unreviewed is published")
@@ -127,9 +129,10 @@ def options_from(args: argparse.Namespace) -> Options:
         util.parse_timestamp(args.until)
     # A word GitHub's search would misread, or a line of the file that names no repository,
     # is refused here and not after the pass has started.
-    for term in terms or ("",):
-        for license in licenses or ("",):
-            discover.build_query(terms=term, license=license)
+    for language in searched:
+        for term in (terms if terms is not None else languages.TERMS.get(language, ())) or ("",):
+            for license in licenses or ("",):
+                discover.build_query(language=language, terms=term, license=license)
     if args.repos:
         with open(args.repos, "r", encoding="utf-8") as handle:
             if not discover.parse_repos_lines(handle):

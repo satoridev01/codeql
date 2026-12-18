@@ -1,0 +1,123 @@
+"""A pass that searches several languages: names, turns, quotas and the screen of each."""
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from rsonline import controller as controller_module, languages, screen, status  # noqa: E402
+from rsonline.controller import Controller  # noqa: E402
+from rsonline.pipeline import Options  # noqa: E402
+
+
+def item(name, language):
+    return {"full_name": name, "stargazers_count": 3, "size": 100, "language": language, "fork": False, "archived": False,
+            "pushed_at": "2026-12-17T00:00:00Z", "forks_count": 0, "default_branch": "main",
+            "license": {"key": "mit", "spdx_id": "MIT"}, "description": None, "topics": []}
+
+
+class Searches:
+    """Answers every search with `per_window` repositories of the searched language."""
+
+    def __init__(self, per_window):
+        self.per_window = per_window
+        self.queries = []
+
+    def search_repositories(self, query, page=1, per_page=100, sort=None):
+        self.queries.append(query)
+        language = query.split("language:", 1)[1].split(" ", 1)[0].strip('"')
+        start = len(self.queries) * 1000
+        if len(self.queries) == 1 and self.per_window:
+            # More than a search can reach: the window is split in two halves.
+            return {"total_count": 5000, "items": []}
+        return {"total_count": self.per_window,
+                "items": [item("o/%s-%d" % (language.lower(), start + index), language) for index in range(self.per_window)]}
+
+
+class Names(unittest.TestCase):
+    def test_the_list_is_read_in_order_and_each_name_maps_to_the_adapter(self):
+        self.assertEqual(languages.parse("rust, Go,csharp,ts,go"), ("Rust", "Go", "C#", "TypeScript"))
+        with self.assertRaises(ValueError):
+            languages.parse("Rust,COBOL")
+        self.assertEqual([languages.engine(name) for name in ("C#", "TypeScript", "Rust")], ["csharp", "javascript", "rust"])
+        # GitHub's language when the pass searches it, else the pass's first.
+        self.assertEqual(languages.of("Go", ("Rust", "Go")), "Go")
+        self.assertEqual(languages.of("HTML", ("JavaScript", "Python")), "JavaScript")
+        self.assertEqual(languages.of(None, ("Rust",)), "Rust")
+
+    def test_each_language_searches_its_own_frameworks_unless_words_are_given(self):
+        options = Options(scanner="x", out=Path(tempfile.mkdtemp()), language="Rust,Python")
+        self.assertEqual(options.terms_for("Rust"), ("axum", "actix"))
+        self.assertEqual(options.terms_for("Python"), ("fastapi", "flask", "django"))
+        self.assertEqual(Options(scanner="x", out=Path("."), language="Go", terms=("api",)).terms_for("Go"), ("api",))
+
+
+class Turns(unittest.TestCase):
+    def controller(self, **changes):
+        base = dict(scanner="x", out=Path(tempfile.mkdtemp()) / "state", skip_preflight=True, min_free_gb=0.0,
+                    licenses=("mit",), since="1h")
+        base.update(changes)
+        made = Controller(Options(**base), say=lambda line: None, client=Searches(0))
+        made.store.acquire()
+        self.addCleanup(made.store.release)
+        return made
+
+    def test_every_step_goes_through_the_languages_in_turn(self):
+        phases = self.controller(language="Rust,Go")._phases()
+        self.assertEqual(phases, [("axum", "mit", "Rust"), ("actix", "mit", "Rust"), ("gin", "mit", "Go"),
+                                  ("echo", "mit", "Go"), ("fiber", "mit", "Go"), ("", "mit", "Rust"), ("", "mit", "Go")])
+
+    def test_a_walk_of_a_pass_of_several_languages_stops_at_its_quota_and_hands_its_window_whole(self):
+        one = self.controller(language="Rust,Go", terms=())
+        one.client = Searches(controller_module.WALK_QUOTA + 15)
+        offered = []
+        one.pipeline = object()
+        one._offer = lambda batch, record=True: offered.extend(batch)
+        handed = one._walk("", "mit", "Go")
+        # The first window is handed whole, then the walk stops for the next search's turn.
+        self.assertEqual(handed, controller_module.WALK_QUOTA + 15)
+        self.assertEqual(len(one.client.queries), 2)       # the split, then the newer half only
+        self.assertTrue(one._quota_cut)
+        self.assertTrue(all(candidate.language == "Go" for candidate in offered))
+        windows = [event for event in status.read_events(one.options.out) if event["type"] == "discovery_window"]
+        self.assertEqual([event.get("language") for event in windows], ["Go"])
+        alone = self.controller(language="Rust", terms=())
+        alone.client = Searches(controller_module.WALK_QUOTA + 15)
+        alone.pipeline = object()
+        alone._offer = lambda batch, record=True: None
+        alone._walk("", "mit", "Rust")
+        self.assertFalse(alone._quota_cut)
+
+
+class Screens(unittest.TestCase):
+    def tree(self, files):
+        directory = Path(tempfile.mkdtemp())
+        for name, text in files.items():
+            path = directory / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        return directory
+
+    def test_a_handler_reaching_a_sink_api_ranks_in_every_language(self):
+        flask = screen.screen(self.tree({"app.py": "@app.route('/ping')\ndef ping():\n    host = request.args['host']\n"
+                                                    "    return subprocess.check_output('ping ' + host, shell=True)\n"}), "python")
+        self.assertEqual((flask.direct, screen.skip_reason(flask)), (("command",), None))
+        express = screen.screen(self.tree({"server.js": "app.get('/file', (req, res) => {\n  res.sendFile(req.query.name);\n});\n"}), "javascript")
+        self.assertEqual(express.direct, ("path",))
+        gin = screen.screen(self.tree({"main.go": "func run(c *gin.Context) {\n\tout, _ := exec.Command(\"sh\", \"-c\", c.Query(\"cmd\")).Output()\n}\n"}), "go")
+        self.assertEqual(gin.direct, ("command",))
+        spring = screen.screen(self.tree({"src/main/java/A.java": "@RestController\nclass A {\n  @GetMapping(\"/f\")\n  String f(@RequestParam String n) throws Exception {\n"
+                                                                  "    return Files.readString(Paths.get(n));\n  }\n}\n"}), "java")
+        self.assertEqual(spring.direct, ("path",))
+        self.assertGreater(spring.score, 0)
+
+    def test_code_that_serves_no_request_has_no_program_to_drive(self):
+        library = screen.screen(self.tree({"index.js": "module.exports = (p) => require('fs').readFileSync(p);\n"}), "javascript")
+        self.assertEqual(screen.skip_reason(library), "library")
+        tests_only = screen.screen(self.tree({"tests/test_app.py": "@app.route('/x')\ndef x():\n    open(request.args['f'])\n"}), "python")
+        self.assertEqual(screen.skip_reason(tests_only), "empty")
+
+
+if __name__ == "__main__":
+    unittest.main()

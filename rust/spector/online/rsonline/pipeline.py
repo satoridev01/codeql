@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import contacts as contacts_module
-from . import github, peer_review, prefilter, recipes, resources, satori, screen, state, util
+from . import github, languages, peer_review, prefilter, recipes, resources, satori, screen, state, util
 from .claude import ClaudeCLI
 from .discover import RepoCandidate
 
@@ -53,12 +53,14 @@ SHOWN_PROGRESS = frozenset({"runtime_started", "runtime_finished", "candidate_st
 class Options:
     scanner: str
     out: Path
+    #: The languages searched, comma-separated (`Rust,Go,Python`); a repository is analyzed in
+    #: GitHub's language of it when the pass searches that one, else in the first.
     language: str = "Rust"
     since: str = "24h"
     until: Optional[str] = None
     #: Targeted searches walked before the general sweep (a word looked for in the name,
-    #: description, readme and topics).
-    terms: Tuple[str, ...] = ("axum", "actix")
+    #: description, readme and topics); `None` takes each language's own (`languages.TERMS`).
+    terms: Optional[Tuple[str, ...]] = None
     sweep: bool = True
     #: License keywords searched one by one; empty asks for every repository and drops the
     #: unlicensed ones after downloading them.
@@ -114,9 +116,17 @@ class Options:
     drain_minutes: float = 15.0
     skip_preflight: bool = False
 
+    @property
+    def languages(self) -> Tuple[str, ...]:
+        return languages.parse(self.language)
+
+    def terms_for(self, language: str) -> Tuple[str, ...]:
+        return self.terms if self.terms is not None else languages.TERMS.get(language, ())
+
     def summary(self) -> Dict[str, Any]:
         return {
-            "since": self.since, "language": self.language, "terms": list(self.terms), "sweep": self.sweep,
+            "since": self.since, "language": self.language,
+            "terms": sorted({term for language in self.languages for term in self.terms_for(language)}), "sweep": self.sweep,
             "licenses": list(self.licenses), "max_slots": 8,
             "slots": {"static": self.static_slots, "verify": self.verify_slots},
             "peer_review": self.peer_review, "satori_sync": self.satori_sync, "satori_profile": self.satori_profile,
@@ -130,6 +140,8 @@ class Options:
 class Job:
     candidate: RepoCandidate
     slug: str = ""
+    #: GitHub's name of the language the repository is analyzed in.
+    language: str = "Rust"
     label: str = ""
     started: float = field(default_factory=time.monotonic)
     checkout: Optional[Path] = None
@@ -265,7 +277,8 @@ class Pipeline:
     def new_job(self, candidate: RepoCandidate) -> Job:
         slug = state.repo_dirname(candidate.full_name)
         digest = hashlib.sha256(("%s %s" % (self.store.run_id, candidate.full_name)).encode("utf-8")).hexdigest()[:12]
-        return Job(candidate=candidate, slug=slug, label=self.label_prefix + digest)
+        return Job(candidate=candidate, slug=slug, label=self.label_prefix + digest,
+                   language=languages.of(candidate.language, self.options.languages))
 
     def callback_token(self) -> str:
         """The Satori account token for registering callbacks, read once from the CLI's
@@ -406,7 +419,8 @@ class Pipeline:
         if self.reported is not None and not self.options.analyze_reported and self.reported.contains(job.name):
             self.skip(job, "discovery", "already-reported")
             return False
-        if self.client is None:
+        if self.client is None or job.language != "Rust":
+            # Cargo files say nothing of another language.
             return True
         try:
             job.manifests = prefilter.probe_remote(self.client, candidate)
@@ -414,7 +428,7 @@ class Pipeline:
             self.log("warning", "GitHub's budget is spent (%.0f s); %s is left for a later pass" % (limited.wait, job.name))
             self.emit("repo_skipped", repository=job.name, stage="precheck", reason="rate-limited")
             return False
-        reason = prefilter.skip_reason(job.manifests, self.options.language)
+        reason = prefilter.skip_reason(job.manifests, job.language)
         if reason:
             self.skip(job, "precheck", reason, detail=",".join(job.manifests.frameworks) or None)
             return False
@@ -445,7 +459,7 @@ class Pipeline:
             self.skip(job, "clone", "oversized", detail="%d KiB" % cloned.size_kb)
             return False
         job.manifests = prefilter.probe_checkout(destination)
-        reason = prefilter.skip_reason(job.manifests, self.options.language)
+        reason = prefilter.skip_reason(job.manifests, job.language)
         if reason:
             self.skip(job, "clone", reason, detail=",".join(job.manifests.frameworks) or None)
             return False
@@ -454,9 +468,8 @@ class Pipeline:
             if deliberate:
                 self.skip(job, "clone", "intentionally-vulnerable", detail=deliberate)
                 return False
-        job.screened = screen.screen(destination)
-        # The screen reads Rust sources; another language's scan decides by its candidates.
-        reason = screen.skip_reason(job.screened) if self.options.language.lower() == "rust" else None
+        job.screened = screen.screen(destination, languages.engine(job.language))
+        reason = screen.skip_reason(job.screened)
         if reason:
             self.skip(job, "clone", reason)
             return False
@@ -473,7 +486,7 @@ class Pipeline:
         # Repositories with classes that verify more often in this pass's history come first.
         learned = recipes.family_yield(sorted(job.screened.families), self.class_yields()) * 200
         job.priority = job.screened.score * 10 + (job.candidate.web_hint or 0) * 2 + min(stars, 50) / 50.0 + learned
-        self.emit("repo_queued", repository=job.name, frameworks=list(job.manifests.supported), stars=stars,
+        self.emit("repo_queued", repository=job.name, language=job.language, frameworks=list(job.manifests.supported), stars=stars,
                   size_kb=cloned.size_kb, pushed_at=job.candidate.pushed_at, license=job.candidate.license,
                   score=job.screened.score, families=sorted(job.screened.families), direct=list(job.screened.direct),
                   databases=list(job.manifests.databases))
@@ -501,7 +514,7 @@ class Pipeline:
         self.emit("stage_started", repository=job.name, stage="static", lane="static")
         job.candidates_path = self.store.run_path("reports", "%s.candidates.json" % job.slug)
         report = self.store.run_path("reports", "%s.static.json" % job.slug)
-        argv = [options.scanner, "scan", str(job.checkout), "--language", options.language.lower(), "--scan-runtime", "docker", "--allow-incomplete",
+        argv = [options.scanner, "scan", str(job.checkout), "--language", languages.engine(job.language), "--scan-runtime", "docker", "--allow-incomplete",
                 "--out", str(job.candidates_path), "--format", "json", "--output", str(report),
                 "--min-severity", options.min_severity, "--threads", str(options.static_threads),
                 "--ram", str(options.static_ram_mb), "--scan-timeout", str(options.static_timeout)]
@@ -573,7 +586,7 @@ class Pipeline:
     # -- verify -----------------------------------------------------------------------
     def _verify_argv(self, job: Job, spector: Path, report: Path, only: Sequence[str]) -> List[str]:
         options = self.options
-        argv = [options.scanner, "verify", str(job.checkout), "--language", options.language.lower(), "--candidates", str(job.candidates_path),
+        argv = [options.scanner, "verify", str(job.checkout), "--language", languages.engine(job.language), "--candidates", str(job.candidates_path),
                 "--out", str(spector), "--strict", "--runtime", "docker",
                 "--max-candidates", str(options.max_candidates), "--build-timeout", str(options.build_timeout),
                 "--start-timeout", str(options.start_timeout), "--format", "json", "--output", str(report),

@@ -23,9 +23,9 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import VERSION, discover, github, preflight, resources, satori, state, status, util
+from . import VERSION, discover, github, languages, preflight, resources, satori, state, status, util
 from .claude import ClaudeCLI
 from .pipeline import Job, Options, Pipeline
 
@@ -39,6 +39,8 @@ LANE_THREADS = 8
 RESOURCE_PERIOD_S = 15.0
 #: Wait between two walks of discovery once the window is covered.
 REWALK_S = 600.0
+#: Candidates one walk hands over in a pass of several languages before the next search's turn.
+WALK_QUOTA = 60
 
 
 def scanner_build(scanner: str) -> str:
@@ -87,6 +89,7 @@ class Controller:
         self.verify_gate = resources.Gate(options.verify_slots)
         self.pool = resources.Pool(options.pool)
         self.fresh: "queue.Queue[discover.RepoCandidate]" = queue.Queue(maxsize=400)
+        self._quota_cut = False
         self.to_clone: "queue.Queue[Job]" = queue.Queue(maxsize=40)
         self.to_verify: "queue.Queue[Job]" = queue.Queue()
         self.to_review: "queue.Queue[Job]" = queue.Queue()
@@ -185,13 +188,17 @@ class Controller:
             self.store.emit("log", level="info", message="%d repositories an earlier pass did not settle are taken up again" % len(left))
             self._offer(discover.order_candidates(left), record=False)
 
-    def _walk(self, terms: str, license: str = "") -> int:
-        """One walk of the window for one search. Returns how many candidates it handed over."""
+    def _walk(self, terms: str, license: str = "", language: str = "Rust") -> int:
+        """One walk of the window for one search. Returns how many candidates it handed over.
+
+        A pass of several languages hands at most `WALK_QUOTA` per walk (the window being
+        walked is handed whole, so none is lost) and the next search goes on: every language
+        gets its turn, and the coverage takes each walk up where it stopped."""
         assert self.client is not None and self.pipeline is not None
         options = self.options
         since = util.parse_since(options.since)
         until = util.parse_timestamp(options.until) if options.until else None
-        found = discover.DiscoveryOptions(language=options.language, since=since, until=until, min_stars=options.min_stars,
+        found = discover.DiscoveryOptions(language=language, since=since, until=until, min_stars=options.min_stars,
                                           max_size_kb=options.max_size_kb, limit=options.limit, terms=terms,
                                           license=license)
         handed = [0]
@@ -205,14 +212,24 @@ class Controller:
 
         def on_window(a: Any, b: Any, total: int, kept: int) -> None:
             self.store.emit("discovery_window", since=util.github_time(a), until=util.github_time(b), total=total,
-                            kept=kept, terms=terms or None, license=license or None)
+                            kept=kept, terms=terms or None, license=license or None,
+                            language=language if len(options.languages) > 1 else None)
 
         coverage = None
-        name = "-".join(part for part in (terms, license) if part)
+        # Rust keeps the names its coverage had before passes searched several languages.
+        name = "-".join(part for part in (languages.slug(language) if language != "Rust" else "", terms, license) if part)
         path = self.store.path("discovery-%s.json" % name) if name else self.store.path(state.DISCOVERY_NAME)
         if not options.limit:
             coverage = discover.Coverage.load(path, discover.discovery_query(found), since)
-        discover.discover(self.client, found, should_stop=self.stopping, on_batch=on_batch, coverage=coverage,
+        shared = len(options.languages) > 1 and not options.once
+
+        def should_stop() -> bool:
+            if shared and handed[0] >= WALK_QUOTA:
+                self._quota_cut = True
+                return True
+            return self.stopping()
+
+        discover.discover(self.client, found, should_stop=should_stop, on_batch=on_batch, coverage=coverage,
                           on_covered=(lambda walked: walked.save(path)) if coverage is not None else None,
                           on_window=on_window, on_reject=on_reject)
         return handed[0]
@@ -238,17 +255,29 @@ class Controller:
                 continue
             self._offer([candidate])
 
+    def _phases(self) -> List[Tuple[str, str, str]]:
+        """The searches of one round, as (words, license, language): the targeted words under
+        the two most used licenses first, then under the others, then every repository; the
+        order in which a walk is likely to find a service. Each step goes through the
+        languages in turn."""
+        options = self.options
+        searched = options.languages
+        licenses = list(options.licenses) or [""]
+
+        def words(language: str) -> List[str]:
+            return [term for term in options.terms_for(language) if term]
+
+        phases = [(term, license, language) for license in licenses[:2] for language in searched for term in words(language)]
+        phases += [(term, license, language) for license in licenses[2:] for language in searched for term in words(language)]
+        if options.sweep:
+            phases += [("", license, language) for license in licenses for language in searched]
+        return phases
+
     def _discovery_loop(self) -> None:
         assert self.pipeline is not None
         options = self.options
-        # The targeted words under the two most used licenses first, then under the others,
-        # then every Rust repository: the order in which a walk is likely to find a service.
-        searched = [term for term in options.terms if term]
-        licenses = list(options.licenses) or [""]
-        phases = [(term, license) for license in licenses[:2] for term in searched]
-        phases += [(term, license) for license in licenses[2:] for term in searched]
-        if options.sweep:
-            phases += [("", license) for license in licenses]
+        searched = options.languages
+        phases = self._phases()
         try:
             if not (options.repos_file or options.repos):
                 self._discovering = "what an earlier pass left"
@@ -258,12 +287,14 @@ class Controller:
                 if options.repos_file or options.repos:
                     self._named()
                 else:
-                    for terms, license in phases:
+                    self._quota_cut = False
+                    for terms, license, language in phases:
                         if self.stopping():
                             break
-                        self._discovering = "%s %s" % (terms or "every repository", license or "any license")
+                        self._discovering = "%s%s %s" % ("" if len(searched) == 1 else language + ": ", terms or "every repository",
+                                                         license or "any license")
                         try:
-                            handed += self._walk(terms, license)
+                            handed += self._walk(terms, license, language)
                         except github.RateLimited as limited:
                             self.pipeline.log("warning", "discovery waits %.0f s for GitHub's search budget" % limited.wait)
                             self._stopping.wait(min(max(limited.wait, 30.0), 900.0))
@@ -272,6 +303,11 @@ class Controller:
                             self._stopping.wait(60.0)
                 if options.once or options.repos_file or options.repos or options.limit:
                     break
+                if self._quota_cut:
+                    # A walk stopped at its quota: the round goes on where it stopped, and what
+                    # is queued is not offered twice.
+                    self._stopping.wait(5.0)
+                    continue
                 self._discovering = "waiting for new pushes"
                 with self._seen_lock:
                     # A repository pushed again is offered again by a later walk.
