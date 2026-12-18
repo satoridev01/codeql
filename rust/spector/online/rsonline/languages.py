@@ -7,7 +7,9 @@ search is analyzed in the pass's first language, as before passes searched sever
 """
 from __future__ import annotations
 
-from typing import Dict, Optional, Tuple
+import os
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 #: GitHub's name -> the adapter's (`--language` of `codeql-spector`).
 ENGINE: Dict[str, str] = {
@@ -75,3 +77,36 @@ def engine(name: str) -> str:
 def slug(name: str) -> str:
     """A name for files: `c-sharp`, `typescript`."""
     return {"C#": "c-sharp"}.get(name, name.lower())
+
+
+#: The manifests that say a tree holds a program of a language (a server's, not a page's).
+MANIFESTS: Dict[str, Tuple[str, ...]] = {
+    "Rust": ("Cargo.toml",),
+    "Go": ("go.mod",),
+    "Java": ("pom.xml", "build.gradle", "build.gradle.kts"),
+    "C#": (".csproj",),
+    "Ruby": ("Gemfile",),
+    "Python": ("manage.py", "requirements.txt", "pyproject.toml", "Pipfile", "setup.py"),
+    "JavaScript": ("package.json",),
+    "TypeScript": ("tsconfig.json",),
+}
+_NOT_THE_SERVER = frozenset({".git", "node_modules", "vendor", "static", "public", "wwwroot", "dist", "build", "target",
+                             "docs", "test", "tests", "examples", "example", "samples", "sample", "fixtures"})
+
+
+def checkout_languages(root: Path, searched: Tuple[str, ...], max_depth: int = 3) -> List[str]:
+    """The searched languages whose manifests the checkout holds, in the pass's order: what a
+    repository may be analyzed in when GitHub's language (its largest, often a page's: HTML,
+    SCSS, JavaScript) is not its server's. Bounded in depth; output, vendored, static and test
+    directories say nothing of the program."""
+    found = set()
+    root = Path(root)
+    for directory, names, files in os.walk(str(root)):
+        depth = len(Path(directory).relative_to(root).parts)
+        names[:] = [name for name in names if name.lower() not in _NOT_THE_SERVER and not name.startswith(".")] if depth < max_depth else []
+        for language, manifests in MANIFESTS.items():
+            if language in found or language not in searched:
+                continue
+            if any(name in files or (name.startswith(".") and any(file.endswith(name) for file in files)) for name in manifests):
+                found.add(language)
+    return [language for language in searched if language in found]

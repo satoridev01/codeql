@@ -650,6 +650,11 @@ class Pipeline:
             self.skip(job, "clone", "oversized", detail="%d KiB" % cloned.size_kb)
             return False
         job.manifests = prefilter.probe_checkout(destination)
+        detected = self._checkout_language(job, destination)
+        if detected != job.language:
+            self.log("info", "%s: analyzed in %s, the language of its program (GitHub reports %s)"
+                     % (job.name, detected, job.candidate.language or "none"))
+            job.language = detected
         reason = prefilter.skip_reason(job.manifests, job.language)
         if reason:
             self.skip(job, "clone", reason, detail=",".join(job.manifests.frameworks) or None)
@@ -684,6 +689,22 @@ class Pipeline:
                   score=job.screened.score, families=sorted(job.screened.families), direct=list(job.screened.direct),
                   databases=list(job.manifests.databases))
         return True
+
+    def _checkout_language(self, job: Job, destination: Path) -> str:
+        """The language the checkout's program is in: GitHub's when the pass searches it and the
+        screen finds a program in it, else the first other searched language whose manifests the
+        tree holds and whose screen does (pygoat is "HTML" on GitHub, AspGoat "JavaScript");
+        GitHub's, or the pass's first, when none does."""
+        searched = tuple(self.options.languages)
+        reported = languages.canonical(job.candidate.language)
+        order = [job.language] if reported in searched else []
+        order += [language for language in languages.checkout_languages(destination, searched) if language not in order]
+        for language in order:
+            if prefilter.skip_reason(job.manifests, language):
+                continue
+            if screen.skip_reason(screen.screen(destination, languages.engine(language))) is None:
+                return language
+        return job.language
 
     # -- static -----------------------------------------------------------------------
     def sarif_cache(self, job: Job) -> Optional[Path]:

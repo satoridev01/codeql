@@ -311,3 +311,45 @@ class RankBeforeClone(unittest.TestCase):
         pipeline.named.add("o/named")
         pipeline.pool_floor = lambda: 100.0
         self.assertTrue(pipeline.precheck(job("o/named")), "a named repository is always cloned")
+
+
+class CheckoutLanguages(unittest.TestCase):
+    """The language a repository's program is in, when GitHub's is a page's."""
+
+    def tree(self, files):
+        directory = Path(tempfile.mkdtemp())
+        for name, text in files.items():
+            path = directory / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        return directory
+
+    def checkout_language(self, root, reported, searched=("Rust", "Go", "Java", "C#", "Ruby", "Python", "TypeScript", "JavaScript")):
+        from types import SimpleNamespace
+        from rsonline import pipeline, prefilter
+        stub = SimpleNamespace(options=SimpleNamespace(languages=searched))
+        job = SimpleNamespace(language=languages.of(reported, searched), candidate=SimpleNamespace(language=reported),
+                              manifests=prefilter.probe_checkout(root))
+        return pipeline.Pipeline._checkout_language(stub, job, root)
+
+    def test_a_django_app_github_calls_html_is_python(self):
+        root = self.tree({"manage.py": "from django.core.management import execute_from_command_line\nexecute_from_command_line()\n",
+                          "requirements.txt": "Django==4.2\n",
+                          "introduction/views.py": "def cmd_lab(request):\n    out = subprocess.check_output('nslookup ' + request.POST['domain'], shell=True)\n",
+                          "introduction/static/js/app.js": "$(function(){})\n" * 50})
+        self.assertEqual(languages.checkout_languages(root, ("Rust", "Python", "JavaScript")), ["Python"])
+        self.assertEqual(self.checkout_language(root, "HTML"), "Python")
+
+    def test_an_aspnet_app_github_calls_javascript_is_csharp(self):
+        root = self.tree({"AspGoat.csproj": "<Project Sdk=\"Microsoft.NET.Sdk.Web\"></Project>\n",
+                          "Program.cs": "var builder = WebApplication.CreateBuilder(args);\nvar app = builder.Build();\napp.Run();\n",
+                          "Controllers/FilesController.cs": "public class FilesController : Controller {\n  [HttpGet]\n  public IActionResult Get(string name) {\n"
+                                                            "    return Content(System.IO.File.ReadAllText(name));\n  }\n}\n",
+                          "wwwroot/lib/jquery/jquery.js": "function x(){}\n" * 100})
+        self.assertEqual(self.checkout_language(root, "JavaScript"), "C#")
+
+    def test_a_language_github_reports_and_the_screen_accepts_stays(self):
+        root = self.tree({"package.json": "{\"dependencies\": {\"express\": \"4\"}}",
+                          "server.js": "app.get('/file', (req, res) => {\n  res.sendFile(req.query.name);\n});\napp.listen(8080);\n",
+                          "tools/requirements.txt": "requests\n"})
+        self.assertEqual(self.checkout_language(root, "JavaScript"), "JavaScript")
