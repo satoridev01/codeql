@@ -12,6 +12,9 @@ export PYTHONUNBUFFERED=1
 # The host's downloads share the download proxy's budget (SPECTOR_DOWNLOAD_KBPS, 300 KB/s): three
 # at once share it, so a short clone or fetch does not wait behind a long dependency download.
 export SPECTOR_DOWNLOADS=${SPECTOR_DOWNLOADS:-3}
+# The host's container slots: 18, of which 6 for the work a model drives (two of its sandboxes
+# at once: with 2, every model-planned build waited for one, up to 8 minutes).
+export SPECTOR_CONTAINERS=${SPECTOR_CONTAINERS:-18} SPECTOR_AI_CONTAINERS=${SPECTOR_AI_CONTAINERS:-6}
 export RUSTSPECTOR_CODEQL=$HOME/rustspector/codeql/codeql
 unset GITHUB_TOKEN GH_TOKEN GITHUB_TOKENS
 cd $D
