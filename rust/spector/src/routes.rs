@@ -463,11 +463,13 @@ impl Index {
     }
 
     /// The function a path names: preferably one whose innermost module, file or `impl` type
-    /// is the path's qualifier, then one below a module of that name, then one in the
-    /// referring file, then the first by (file, position). With `strict`, a qualifier that
-    /// matches nothing resolves to nothing.
+    /// is the path's qualifier, then one below a module of that name; among those, one of the
+    /// referring file's crate (a workspace's crates each have their `routes::router`), then
+    /// one in the referring file, then the first by (file, position). With `strict`, a
+    /// qualifier that matches nothing resolves to nothing.
     fn resolve(&self, target: &FnRef, from: usize, strict: bool) -> Option<usize> {
         let candidates = self.by_name.get(&target.name)?.iter();
+        let home = self.files.get(from).map(|file| crate_root(file));
         let ranked = candidates.filter_map(|&id| {
             let entry = self.fns.get(id)?;
             let rank = match &target.qualifier {
@@ -477,7 +479,8 @@ impl Index {
                 _ => 2,
             };
             let file = self.files.get(entry.file)?;
-            Some(((rank, entry.file != from, file, entry.start), id))
+            let elsewhere = home != Some(crate_root(file));
+            Some(((rank, elsewhere, entry.file != from, file, entry.start), id))
         });
         ranked.min().map(|(_, id)| id)
     }
@@ -1025,8 +1028,12 @@ impl<'ast> Visit<'ast> for Walker<'ast> {
 
     fn visit_expr_call(&mut self, node: &'ast ExprCall) {
         // Routes declared in the body of a called function inherit the prefix of the call.
+        // A method router (`get(handler)`, `routing::post(handler)`) is the framework's, not a
+        // call of the program's function of that name (a handler `post`, a store's `get`).
         if let Expr::Path(func) = &*node.func {
-            self.edge(Use::Call, &func.path);
+            if !is_method_router(&func.path) {
+                self.edge(Use::Call, &func.path);
+            }
         }
         visit::visit_expr_call(self, node);
     }
@@ -1106,6 +1113,15 @@ fn method_router(router: &Expr) -> Option<(Framework, Vec<(String, &Expr)>)> {
     let routed = calls.filter_map(|(name, handler)| Some((axum_method(&name)?, handler?)));
     let found: Vec<_> = routed.collect();
     (!found.is_empty()).then_some((Framework::Axum, found))
+}
+
+/// Whether a called path is a framework's method router: `get`, `post` .. `any`, `on`, bare or
+/// under `routing`, `method_routing`, `axum` or `web`.
+fn is_method_router(path: &syn::Path) -> bool {
+    let mut segments = path.segments.iter().rev().map(|segment| segment.ident.unraw().to_string());
+    let name = segments.next().unwrap_or_default();
+    let qualifier = segments.next();
+    axum_method(&name).is_some() && qualifier.as_deref().is_none_or(|qualifier| ["routing", "method_routing", "axum", "web"].contains(&qualifier))
 }
 
 fn axum_method(name: &str) -> Option<String> {
@@ -1374,6 +1390,15 @@ fn normalize_path(name: &str) -> String {
 }
 
 /// Module names a file's path stands for: "src/api/users.rs" -> ["src", "api", "users"].
+/// The directory of the crate a source file belongs to: what precedes its last `src/`
+/// (`crates/offsave/` for `crates/offsave/src/routes.rs`, empty for `src/main.rs`).
+fn crate_root(file: &str) -> &str {
+    if file.starts_with("src/") {
+        return "";
+    }
+    file.rfind("/src/").map_or("", |at| &file[..at + 1])
+}
+
 fn file_modules(name: &str) -> Vec<String> {
     let parts = name.strip_suffix(".rs").unwrap_or(name).split('/');
     let named = parts.filter(|part| !["mod", "main", "lib"].contains(part));
@@ -2160,6 +2185,75 @@ async fn index() {}
                 "GET /top -> x",
             ]
         );
+    }
+
+    #[test]
+    fn a_handler_that_builds_the_router_again_does_not_nest_it_twice() {
+        // BenTheCyberOne/Copperhound: the MCP handler `mcp::post` serves the API in-process
+        // through `crate::router()`, and `post(..)` is also axum's method router. Read as a call
+        // of `mcp::post`, it closed a loop back to `router` under `/api/v1` and `/api/v2`, and
+        // every route of `router` came out as `/api/v1/api/v1/..` and `/api/v2/api/v1/..`.
+        let lib = r#"
+use axum::{routing::{get, post}, Router};
+pub fn router() -> Router {
+    let authed = Router::new()
+        .route("/me", get(users::me))
+        .route("/mcp", post(mcp::post).get(mcp::not_allowed))
+        .route("/posture/diff", get(analysis::posture_diff));
+    let api = Router::new().route("/login", post(api::login)).merge(authed);
+    let v2 = Router::new().route("/login", post(compat::login));
+    Router::new().nest("/api/v1", api).nest("/api/v2", v2)
+}
+pub async fn serve() { let app = router(); }
+"#;
+        let mcp = r#"
+pub async fn post() -> Response { run_tool().await }
+pub async fn not_allowed() {}
+async fn run_tool() -> Response { forward().await }
+async fn forward() -> Response { let app = crate::router(); app.oneshot(request).await }
+"#;
+        let others = "pub async fn me() {}\npub async fn posture_diff() {}\npub async fn login() {}\n";
+        let project = project(&[
+            ("crates/server/src/lib.rs", lib),
+            ("crates/server/src/mcp.rs", mcp),
+            ("crates/server/src/users.rs", others),
+            ("crates/server/src/analysis.rs", others),
+            ("crates/server/src/api.rs", others),
+            ("crates/server/src/compat.rs", others),
+        ]);
+        let paths: Vec<String> = project.routes().iter().map(|route| format!("{} {}", route.method, route.path)).collect();
+        assert!(paths.contains(&"GET /api/v1/posture/diff".to_string()), "{paths:?}");
+        assert!(paths.contains(&"POST /api/v1/mcp".to_string()), "{paths:?}");
+        assert!(paths.contains(&"POST /api/v2/login".to_string()), "{paths:?}");
+        assert!(!paths.iter().any(|path| path.contains("/api/v1/api/") || path.contains("/api/v2/api/")), "{paths:?}");
+    }
+
+    #[test]
+    fn a_module_path_resolves_in_its_own_crate_first() {
+        // 3pino/pino-works-server: two crates of the workspace each call `routes::router()`
+        // under `.nest("/api", ..)`. Resolved by file name, offsave's call reached disnans'
+        // router, whose routes came out as `/api/api/plugins/..` and offsave's without `/api`.
+        let disnans_routes = r#"
+pub fn router(state: SharedState) -> Router {
+    let api = Router::new().route("/plugins/{id}/files/{name}", get(plugins::file));
+    Router::new().nest("/api", api).with_state(state)
+}
+"#;
+        let disnans_lib = "pub fn build(state: SharedState) -> Router { routes::router(state.clone()) }\n";
+        let offsave_routes = "pub fn router() -> Router<SharedState> { Router::new().route(\"/friends\", get(list_friends)) }\nasync fn list_friends() {}\n";
+        let offsave_lib = "pub fn app(state: SharedState) -> Router { let api = routes::router(); Router::new().nest(\"/api\", api).with_state(state) }\n";
+        let project = project(&[
+            ("crates/disnans/src/routes/mod.rs", disnans_routes),
+            ("crates/disnans/src/routes/plugins.rs", "pub async fn file() {}\n"),
+            ("crates/disnans/src/lib.rs", disnans_lib),
+            ("crates/offsave/src/routes.rs", offsave_routes),
+            ("crates/offsave/src/lib.rs", offsave_lib),
+        ]);
+        let paths: Vec<String> = project.routes().iter().map(|route| format!("{} {}", route.method, route.path)).collect();
+        assert_eq!(paths, ["GET /api/plugins/{id}/files/{name}", "GET /api/friends"]);
+        assert_eq!(crate_root("crates/offsave/src/routes.rs"), "crates/offsave/");
+        assert_eq!(crate_root("src/main.rs"), "");
+        assert_eq!(crate_root("server/src/api/mod.rs"), "server/");
     }
 
     #[test]
