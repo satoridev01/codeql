@@ -177,11 +177,20 @@ fn placeholder(value: &str, env: &[(String, String)], seeds: &mut Vec<(String, S
     }
 }
 
+/// Whether a role list names the program's administrator (`ADMIN`, `ROLE_ADMIN`, `Administrator`).
+fn admin_role(roles: &str) -> bool {
+    roles.split(',').map(|role| role.trim().trim_matches(['"', '\'', ' ']).to_ascii_uppercase()).any(|role| {
+        let role = role.strip_prefix("ROLE_").unwrap_or(&role);
+        ["ADMIN", "ADMINISTRATOR", "SUPERUSER", "SUPER_ADMIN"].contains(&role)
+    })
+}
+
 /// The users a Spring Security configuration writes in its source (`User.withUsername("admin")
-/// .password("{noop}secret")`, `.password(encoder.encode("secret"))`), as (username, password);
-/// never one whose password is stored as a hash.
-pub fn spring_source_users(sources: &[(String, String)]) -> Vec<(String, String)> {
-    let mut users: Vec<(String, String)> = Vec::new();
+/// .password("{noop}secret")`, `.password(encoder.encode("secret"))`), as (username, password,
+/// whether its `.roles(..)` or `.authorities(..)` make it an administrator); never one whose
+/// password is stored as a hash.
+pub fn spring_source_users(sources: &[(String, String)]) -> Vec<(String, String, bool)> {
+    let mut users: Vec<(String, String, bool)> = Vec::new();
     for (path, text) in sources {
         let name = path.rsplit('/').next().unwrap_or_default();
         if path.contains("/test/") || name.ends_with("Test.java") || name.ends_with("Tests.java") || name.ends_with("Test.kt") {
@@ -205,8 +214,11 @@ pub fn spring_source_users(sources: &[(String, String)]) -> Vec<(String, String)
                 let Some(password) = password else { continue };
                 let password = password.strip_prefix("{noop}").unwrap_or(&password).to_string();
                 let hashed = password.starts_with('{') || password.starts_with("$2");
-                if !hashed && !username.is_empty() && !password.is_empty() && !users.iter().any(|(known, _)| *known == username) {
-                    users.push((username, password));
+                let admin = [".roles(", ".authorities("].iter().any(|call| {
+                    window.find(call).is_some_and(|at| window[at + call.len()..].split(')').next().is_some_and(admin_role))
+                });
+                if !hashed && !username.is_empty() && !password.is_empty() && !users.iter().any(|(known, _, _)| *known == username) {
+                    users.push((username, password, admin));
                 }
             }
         }
@@ -243,18 +255,21 @@ fn spring(root: &Path, program_dir: &str, env: &[(String, String)]) -> Option<(P
     let mut seeds = Vec::new();
     let username = setting("spring.security.user.name").map(|value| placeholder(&value, env, &mut seeds, &own_name)).filter(|name| !name.is_empty()).unwrap_or_else(|| "user".to_string());
     let password = setting("spring.security.user.password").map(|value| placeholder(&value, env, &mut seeds, &own_password)).filter(|password| !password.is_empty());
+    // The user Spring Boot configures has the roles its settings give it (none by default).
+    let admin = setting("spring.security.user.roles").is_some_and(|roles| admin_role(&roles));
     let mut accounts = vec![match password {
-        Some(password) => Known { username: Some(username), password: Secret::Given(password), by_email: false, operator: "spring-configured-user".to_string(), provision: None },
+        Some(password) => Known { username: Some(username), password: Secret::Given(password), by_email: false, operator: "spring-configured-user".to_string(), provision: None, admin },
         None => Known {
             username: Some(username),
             password: Secret::Logged(SPRING_GENERATED_PASSWORD.to_string()),
             by_email: false,
             operator: "spring-default-user".to_string(),
             provision: None,
+            admin,
         },
     }];
-    for (username, password) in spring_source_users(&sources) {
-        accounts.push(Known { username: Some(username), password: Secret::Given(password), by_email: false, operator: "spring-configured-user".to_string(), provision: None });
+    for (username, password, admin) in spring_source_users(&sources) {
+        accounts.push(Known { username: Some(username), password: Secret::Given(password), by_email: false, operator: "spring-configured-user".to_string(), provision: None, admin });
     }
     // The form login as the source configures it, else Spring Security's defaults.
     let context = setting("server.servlet.context-path").filter(|path| path.starts_with('/')).unwrap_or_default();
@@ -437,6 +452,7 @@ fn django(root: &Path, program_dir: &str) -> Option<Plan> {
         by_email,
         operator: "django-superuser".to_string(),
         provision: Some(Provision { dir, required }),
+        admin: true,
     };
     Some(Plan { login, also: steps, accounts: vec![superuser], token, framework: "django".to_string(), ..Plan::default() })
 }
@@ -599,6 +615,7 @@ mod tests {
         assert_eq!(plan.accounts[0].password, Secret::Given(seeds[0].1.clone()));
         assert_eq!(plan.accounts[1].username.as_deref(), Some("boss"));
         assert_eq!(plan.accounts[1].password, Secret::Given("hunter22".to_string()));
+        assert!(plan.accounts[1].admin && !plan.accounts[0].admin, "an administrator by the role its builder gives it");
         assert_eq!(plan.accounts.len(), 2, "a hashed password is not a usable one");
         assert_eq!((plan.login.path.as_str(), plan.login.page.as_deref()), ("/app/auth", Some("/app/signin")));
         assert_eq!(plan.login.fields[0].name, "email");
@@ -621,7 +638,17 @@ mod tests {
             "src/main/java/a/Config.java".to_string(),
             "return new InMemoryUserDetailsManager(User.builder().username(\"alice\").password(passwordEncoder().encode(\"wonder1and\")).roles(\"USER\").build());".to_string(),
         )];
-        assert_eq!(spring_source_users(&sources), vec![("alice".to_string(), "wonder1and".to_string())]);
+        assert_eq!(spring_source_users(&sources), vec![("alice".to_string(), "wonder1and".to_string(), false)]);
+        // An administrator's role makes the account one by construction; another role does not.
+        let roles = vec![(
+            "src/main/java/a/Config.java".to_string(),
+            "UserDetails boss = User.withUsername(\"boss\").password(\"{noop}hunter22\").roles(\"USER\", \"ADMIN\").build();\nUserDetails ops = User.withUsername(\"ops\").password(\"{noop}hunter33\").authorities(\"ROLE_OPERATOR\").build();".to_string(),
+        )];
+        assert_eq!(
+            spring_source_users(&roles),
+            vec![("boss".to_string(), "hunter22".to_string(), true), ("ops".to_string(), "hunter33".to_string(), false)]
+        );
+        assert!(admin_role("ROLE_ADMIN") && admin_role("USER,ADMIN") && !admin_role("USER") && !admin_role("ADMINS_VIEWER"));
         let tests = vec![("src/test/java/a/ConfigTest.java".to_string(), "User.withUsername(\"t\").password(\"{noop}x\").build();".to_string())];
         assert!(spring_source_users(&tests).is_empty());
     }
@@ -647,6 +674,7 @@ mod tests {
         assert!(superuser.by_email);
         assert_eq!(superuser.provision, Some(Provision { dir: "backend".to_string(), required: vec!["team".to_string()] }));
         assert_eq!(superuser.password, Secret::Run);
+        assert!(superuser.admin, "a superuser has every permission: no role to promote it to");
         assert!(plan.describe().starts_with("manage.py createsuperuser, POST /ops-admin/login/"), "{}", plan.describe());
         // Without Django's authentication application there is no account to create.
         write(&root, "backend/mysite/settings.py", "INSTALLED_APPS = ['django.contrib.staticfiles']\n");

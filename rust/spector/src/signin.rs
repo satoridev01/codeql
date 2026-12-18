@@ -200,6 +200,9 @@ pub struct Known {
     pub operator: String,
     /// How the account is created in the program, before each sign-in.
     pub provision: Option<Provision>,
+    /// The account is the program's administrator by construction (a Django superuser, a user
+    /// the configuration gives an administrator's role): there is no role to promote it to.
+    pub admin: bool,
 }
 
 /// Where a known account's password comes from.
@@ -241,6 +244,8 @@ pub struct Signed {
     pub headers: Vec<(String, String)>,
     pub privileges: Privilege,
     pub operator: String,
+    /// The account is an administrator by construction (`Known::admin`).
+    pub admin: bool,
     /// How it was opened, for the request book.
     pub flow: Flow,
 }
@@ -1123,7 +1128,7 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<Signed, String>
     flow.operator = plan.operator().to_string();
     flow.framework = plan.framework.clone();
     flow.session = session_names(&headers);
-    Ok(Signed { headers, privileges, operator: plan.operator().to_string(), flow })
+    Ok(Signed { headers, privileges, operator: plan.operator().to_string(), admin: false, flow })
 }
 
 /// What the source says that limits the plan, for a reason.
@@ -1190,7 +1195,7 @@ fn known_accounts(sandbox: &mut dyn Sandbox, plan: &Plan, answers: &mut Vec<Stri
             csrf,
             ..Flow::default()
         };
-        let signed = |headers: Vec<(String, String)>, flow: Flow| Signed { headers, privileges: Privilege::High, operator: known.operator.clone(), flow };
+        let signed = |headers: Vec<(String, String)>, flow: Flow| Signed { headers, privileges: Privilege::High, operator: known.operator.clone(), admin: known.admin, flow };
         let token_path = plan.token.as_ref().map(|token| token.path.as_str());
         let token_step = plan.token.as_ref().map(|token| FlowStep {
             method: "POST".to_string(),
@@ -2390,7 +2395,7 @@ mod tests {
             ("POST", "/api/token-auth/") => page(200, &[], r#"{"token":"9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b"}"#),
             _ => page(404, &[], ""),
         });
-        let superuser = Known { username: None, password: Secret::Run, by_email: false, operator: "django-superuser".into(), provision: Some(Provision { dir: String::new(), required: Vec::new() }) };
+        let superuser = Known { username: None, password: Secret::Run, by_email: false, operator: "django-superuser".into(), provision: Some(Provision { dir: String::new(), required: Vec::new() }), admin: true };
         let plan = Plan {
             login: Step {
                 method: "POST".into(),
@@ -2578,7 +2583,7 @@ mod tests {
 
     #[test]
     fn a_learned_flow_puts_its_account_and_login_first_and_adds_nothing() {
-        let known = |operator: &str| Known { username: None, password: Secret::Run, by_email: false, operator: operator.into(), provision: None };
+        let known = |operator: &str| Known { username: None, password: Secret::Run, by_email: false, operator: operator.into(), provision: None, admin: false };
         let step = |path: &str| Step { method: "POST".into(), path: path.into(), ..Step::default() };
         let mut plan = Plan { login: step("/admin/login/"), also: vec![step("/accounts/login/")], accounts: vec![known("spring-default-user"), known("django-superuser")], ..Plan::default() };
         let flow = Flow {

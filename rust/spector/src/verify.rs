@@ -1314,14 +1314,12 @@ fn run_group_steps(
             if exploitation.outcome == "not-reproduced" && !keyless && session.auth.is_empty() && session.answered_with(&[401, 403]) {
                 let presented = match way {
                     "seeded-token" if !tokens.is_empty() => {
-                        session.auth = crate::signin::token_headers();
-                        session.privileges = Some(crate::signin::Privilege::High);
+                        session.present(crate::signin::token_headers(), crate::signin::Privilege::High, way);
                         true
                     }
                     "written-token" => match session.sandbox.created_credentials().into_iter().next() {
                         Some((_, token)) => {
-                            session.auth = crate::signin::headers_for_token(&token);
-                            session.privileges = Some(crate::signin::Privilege::High);
+                            session.present(crate::signin::headers_for_token(&token), crate::signin::Privilege::High, way);
                             session.written_token = true;
                             true
                         }
@@ -1333,7 +1331,6 @@ fn run_group_steps(
                 if presented {
                     token_tried = Some(way);
                     progress.debug(format!("answered 401/403: presenting first what an earlier run's session was opened with ({way})"));
-                    let refused = refusals(&session);
                     let (retried, retried_hit) = exploit::verify(&mut session);
                     tried_by.push(way.to_string());
                     tried_by.push("learned-signin".to_string());
@@ -1341,10 +1338,9 @@ fn run_group_steps(
                         enabled_by.push(way.to_string());
                         enabled_by.push("learned-signin".to_string());
                         worked.signed_in(Some(&token_flow(way, &signin_framework, &session.auth)));
-                    } else if refusals(&session) > refused {
-                        session.auth.clear();
-                        session.privileges = None;
-                        session.written_token = false;
+                    } else if session.refusals() > 0 {
+                        // The token was refused: the refusal is answered as without the book.
+                        session.anonymous();
                     }
                     exploitation = retried;
                     hit = retried_hit;
@@ -1377,8 +1373,7 @@ fn run_group_steps(
                 // The program guards its API with an access token from its settings: the
                 // seeded one, presented the common ways.
                 progress.debug("answered 401/403: presenting the seeded access token and trying again");
-                session.auth = crate::signin::token_headers();
-                session.privileges = Some(crate::signin::Privilege::High);
+                session.present(crate::signin::token_headers(), crate::signin::Privilege::High, "seeded-token");
                 signed = true;
                 via = "seeded-token".to_string();
             }
@@ -1387,8 +1382,7 @@ fn run_group_steps(
                 // clients (`daemon.token`, `admin.token`): what an operator of the host reads.
                 if let Some((path, token)) = session.sandbox.created_credentials().into_iter().next() {
                     progress.debug(format!("answered 401/403: presenting the token the program wrote to {path} and trying again"));
-                    session.auth = crate::signin::headers_for_token(&token);
-                    session.privileges = Some(crate::signin::Privilege::High);
+                    session.present(crate::signin::headers_for_token(&token), crate::signin::Privilege::High, "written-token");
                     session.written_token = true;
                     signed = true;
                     via = "written-token".to_string();
@@ -1414,7 +1408,7 @@ fn run_group_steps(
             if via == "seeded-token" && exploitation.outcome == "not-reproduced" && session.answered_with(&[401, 403]) {
                 if let Some((path, token)) = session.sandbox.created_credentials().into_iter().next() {
                     progress.debug(format!("the seeded token was refused: presenting the token the program wrote to {path} and trying again"));
-                    session.auth = crate::signin::headers_for_token(&token);
+                    session.present(crate::signin::headers_for_token(&token), crate::signin::Privilege::High, "written-token");
                     session.written_token = true;
                     let (retried, retried_hit) = exploit::verify(&mut session);
                     tried_by.push("written-token".to_string());
@@ -1443,10 +1437,19 @@ fn run_group_steps(
             exploitation = retried;
             hit = retried_hit;
         }
-        if exploitation.outcome == "not-reproduced" && !keyless && !session.auth.is_empty() && session.answered_with(&[403]) {
-            // Signed in and still refused: roles are rows an administrator writes. The account is
-            // given an administrator's role in the program's own database, as an operator would;
-            // what is verified then needs high privileges, and its CVSS says so.
+        // Signed in and still refused: roles are rows an administrator writes. The account is
+        // given an administrator's role in the program's own database, as an operator would;
+        // what is verified then needs high privileges, and its CVSS says so. Only the session's
+        // own requests count (an anonymous request's 403 says nothing of the account's role), and
+        // an account that is an administrator by construction (a Django superuser) has no role to
+        // be given.
+        if exploitation.outcome == "not-reproduced" && !keyless && !session.auth.is_empty() && session.answered_with(&[403]) && session.admin {
+            progress.debug(format!(
+                "answered 403 to a signed-in account that is the program's administrator by construction ({}): no promotion",
+                session.signed_by.as_deref().unwrap_or("sign-in")
+            ));
+        }
+        if exploitation.outcome == "not-reproduced" && !keyless && !session.auth.is_empty() && session.answered_with(&[403]) && !session.admin {
             match session.promote() {
                 Ok(changes) => {
                     progress.debug(format!("answered 403 to a signed-in account: {}; trying again", changes.join("; ")));
@@ -1883,11 +1886,6 @@ fn token_flow(operator: &str, framework: &str, headers: &[(String, String)]) -> 
     }
 }
 
-/// The requests answered 401 or 403 so far in `session`.
-fn refusals(session: &Session) -> usize {
-    [401, 403].iter().map(|status| session.statuses.get(status).copied().unwrap_or(0)).sum()
-}
-
 /// Presents a token signed with a secret the verifier knows, for a program that checks signed
 /// tokens (JWT): one it gave a setting, or one the source hard-codes. A token of the program's
 /// own claims shape, signed with it, is a session like one sign-in opens; it is kept only when
@@ -1896,11 +1894,15 @@ fn forged_session(session: &mut Session, root: &Path, forged: &std::cell::OnceCe
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or(0);
     let settings = session.sandbox.settings();
     let tokens = forged.get_or_init(|| crate::jwt::tokens(root, &settings, now)).clone();
+    // The acceptance check is no request of the attack: what it was answered is not counted.
+    let counts = session.counts.clone();
     for token in tokens {
         let earlier = std::mem::replace(&mut session.auth, crate::jwt::headers(&token));
         let accepted = exploit::answer_to_harmless(session).is_some_and(|answer| answer.answered() && !matches!(answer.status, 401 | 403));
+        session.counts = counts.clone();
         if accepted {
-            session.privileges = Some(crate::signin::Privilege::Low);
+            let headers = std::mem::take(&mut session.auth);
+            session.present(headers, crate::signin::Privilege::Low, "forged-token");
             return true;
         }
         session.auth = earlier;
