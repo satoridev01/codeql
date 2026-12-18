@@ -13,7 +13,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::codeql::EXTRACTOR_TOOLCHAIN;
-use crate::sandbox::docker::{docker, docker_owned, ensure_language_image, CARGO_VOLUME, GOMOD_VOLUME, LABEL, QUICK, USER};
+use crate::sandbox::docker::{cache_volume, docker, docker_owned, ensure_language_image, CARGO_VOLUME, GOMOD_VOLUME, LABEL, PREFIX, QUICK, USER};
 use crate::util;
 
 /// Where the host directories appear in the containers.
@@ -73,7 +73,7 @@ struct Scan {
 
 impl Scan {
     fn name(&self, kind: &str) -> String {
-        format!("rustspector-scan{kind}-{}", self.id)
+        format!("{PREFIX}scan{kind}-{}", self.id)
     }
 
     fn labels(&self) -> Vec<String> {
@@ -166,8 +166,9 @@ const JAVA_DEPENDENCY_DIR: &str = "/cargo-home/codeql-java-dependencies";
 pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
     let go = request.language == crate::language::Language::Go;
     let image = ensure_language_image(request.language).map_err(|error| error.message().to_string())?;
-    // The dependency cache the language's downloads go to, shared by every scan and build.
-    let cache_volume = if go { GOMOD_VOLUME } else { CARGO_VOLUME };
+    // The dependency cache the language's downloads go to, shared by every scan and build (made
+    // sure of before the scan's clock starts: its first use on a host may copy it from its old name).
+    let cache = cache_volume(if go { GOMOD_VOLUME } else { CARGO_VOLUME }, &image, true)?;
     let defaults = crate::sandbox::Options::default();
     // A database of a repository under the size limit stays well under 8 GB.
     crate::sandbox::sweep_ram_dirs(Duration::from_secs(6 * 3600), &image);
@@ -184,17 +185,13 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
     let started = Instant::now();
     let remaining = |floor: u64| request.timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(floor));
 
-    let volumes: Vec<String> = [scan.name("-src"), scan.name("-work"), cache_volume.to_string()]
+    let volumes: Vec<String> = [scan.name("-src"), scan.name("-work")]
         .into_iter()
         .filter(|volume| !(scan.ram_work.is_some() && *volume == scan.name("-work")))
         .collect();
     for volume in volumes {
         let mut create = vec!["volume".to_string(), "create".to_string()];
-        if volume == cache_volume {
-            create.extend(["--label".to_string(), format!("{LABEL}.cache=1")]);
-        } else {
-            create.extend(scan.labels());
-        }
+        create.extend(scan.labels());
         create.push(volume);
         let created = docker_owned(&create, None, QUICK);
         if !created.ok() {
@@ -279,7 +276,7 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
          echo \"{FETCH_SUMMARY} manifests=$(($(wc -l < /tmp/manifests))) failed=$(($(wc -l < /tmp/failed)))\" >&2; \
          head -n 3 /tmp/failed >&2; true"
     ) };
-    let cargo_rw = if go { format!("{GOMOD_VOLUME}:/gomod") } else { format!("{CARGO_VOLUME}:/cargo-home") };
+    let cargo_rw = if go { format!("{cache}:/gomod") } else { format!("{cache}:/cargo-home") };
     // At most half of the scan's time: on a slow link the downloads are most of it, and
     // what was not downloaded only costs precision.
     let fetch_limit = remaining(60).min(request.timeout / 2);
@@ -314,11 +311,11 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
     let memory = format!("{}m", (request.ram_mb + 6144).max(8192));
     // Go's extractor builds the module: its cache is mounted where Go reads it.
     let cargo_ro = if go {
-        format!("{GOMOD_VOLUME}:/gomod")
+        format!("{cache}:/gomod")
     } else if online_extract {
-        format!("{CARGO_VOLUME}:/cargo-home")
+        format!("{cache}:/cargo-home")
     } else {
-        format!("{CARGO_VOLUME}:/cargo-home:ro")
+        format!("{cache}:/cargo-home:ro")
     };
     let java_env = if java {
         format!("export {JAVA_DEPENDENCY_DIR_ENV}={JAVA_DEPENDENCY_DIR}; ")
@@ -446,7 +443,7 @@ mod tests {
             fetch_env: Vec::new(),
             ram_work: None,
         };
-        assert_eq!(scan.name("-src"), "rustspector-scan-src-abc123");
+        assert_eq!(scan.name("-src"), "codeql-scan-src-abc123");
         assert!(scan.labels().contains(&"ci.satori.spector.verify-run=pass_1".to_string()));
         // Nothing was created: dropping it only issues removals that find nothing.
         std::mem::forget(scan);

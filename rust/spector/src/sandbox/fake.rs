@@ -29,7 +29,7 @@ pub struct Fake {
 
 impl Fake {
     pub fn new(fingerprint: &str, handler: Handler) -> Fake {
-        let root = crate::util::temp_dir("rustspector-fake").expect("a temporary directory");
+        let root = crate::util::temp_dir("codeql-spector-fake").expect("a temporary directory");
         for directory in ["canary", "out", "app"] {
             std::fs::create_dir_all(root.join(directory)).expect("the sandbox layout");
         }

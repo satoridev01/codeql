@@ -48,7 +48,7 @@ impl LocalSandbox {
                 return Err(StageError::Infrastructure(format!("the local runtime needs `{program}` on PATH")));
             }
         }
-        let work = util::temp_dir("rustspector-local")
+        let work = util::temp_dir("codeql-spector-local")
             .map_err(|error| StageError::Infrastructure(format!("could not create a work directory: {error}")))?;
         for directory in ["app", "canary", "out", "sink", "bin", "home"] {
             std::fs::create_dir_all(work.join(directory))

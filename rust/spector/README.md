@@ -231,9 +231,15 @@ Environment, as the adapter contract names it:
 | `LLM_API_KEY`, `LLM_BASE_URL` | Endpoint for the fix model (any Anthropic-compatible one) |
 | `RUSTSPECTOR_CODEQL`, `RUSTSPECTOR_CACHE` | A CLI to use; where downloads and caches go |
 
-`codeql-spector clean` removes what a crashed run left in Docker; `clean --caches` also removes
-the dependency caches and the base image. Do not run it while another `codeql-spector` works on
-the same host: it removes that one's containers too.
+Every container, image, network and volume the adapter makes is named `codeql-…`
+(`codeql-app-<run>`, `codeql-base:<hash>`, the caches `codeql-cargo-v1`, `codeql-gomod`,
+`codeql-deps-<stack>`, `codeql-target-<digest>`). They were named `rustspector-…` before: a cache
+of the old name is copied once, on the host and without the network, to the new name the first
+time a run needs it, and the old volume is left for an operator to remove.
+
+`codeql-spector clean` removes what a crashed run left in Docker, under either name; `clean
+--caches` also removes the dependency caches and the base image. Do not run it while another
+`codeql-spector` works on the same host: it removes that one's containers too.
 
 ### Scanning code nobody has reviewed
 

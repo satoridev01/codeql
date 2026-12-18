@@ -8,6 +8,7 @@
 pub mod docker;
 #[cfg(test)]
 pub mod fake;
+pub mod host;
 pub mod local;
 pub mod scan;
 pub mod services;

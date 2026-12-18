@@ -65,7 +65,13 @@ const BROWSER_SCRIPT: &str = "cat > /tmp/page.html && exec timeout 45 chromium -
     --disable-dev-shm-usage --no-first-run --no-default-browser-check --disable-extensions --disable-sync \
     --user-data-dir=/tmp/profile --virtual-time-budget=3000 --dump-dom file:///tmp/page.html 2>/dev/null";
 pub(super) const USER: &str = "10001:10001";
-pub(super) const CARGO_VOLUME: &str = "rustspector-cargo-v1";
+/// What the name of every container, image, network and volume of the adapter starts with.
+pub(super) const PREFIX: &str = "codeql-";
+/// What they started with before the adapter was named `codeql-spector`: its cache volumes are
+/// copied once to the new names (`cache_volume`), and `clean` removes what a crashed run left
+/// under either.
+const LEGACY_PREFIX: &str = "rustspector-";
+pub(super) const CARGO_VOLUME: &str = "codeql-cargo-v1";
 pub(super) const LABEL: &str = "ci.satori.rustspector";
 const APP_PORT: u16 = 8080;
 /// Where the program's exit status is written when it ends.
@@ -230,7 +236,7 @@ impl DockerSandbox {
         };
         let id = util::hex(&util::random_bytes(6));
         Ok(DockerSandbox {
-            marker_name: format!("rustspector-marker-{id}"),
+            marker_name: format!("{PREFIX}marker-{id}"),
             id,
             image,
             target,
@@ -317,7 +323,7 @@ impl DockerSandbox {
     }
 
     fn name(&self, kind: &str) -> String {
-        format!("rustspector-{kind}-{}", self.id)
+        format!("{PREFIX}{kind}-{}", self.id)
     }
 
     /// The application container's name. A daemon slow to remove the previous one can hold
@@ -334,7 +340,7 @@ impl DockerSandbox {
             return dir.clone();
         }
         if self.options.cache {
-            format!("rustspector-target-{}", &self.target.launch.dependency_digest[..16])
+            cached(&self.cached_target_name())
         } else {
             self.name("target")
         }
@@ -370,7 +376,32 @@ impl DockerSandbox {
         }
     }
 
+    /// The name of the target volume kept for the next run of the same dependency set.
+    fn cached_target_name(&self) -> String {
+        format!("{PREFIX}target-{}", &self.target.launch.dependency_digest[..16])
+    }
+
+    /// Makes sure of the cache volumes the program's build mounts (`cache_volume`), before any
+    /// of its clocks starts: the first use of one on a host may copy it from its old name.
+    fn ensure_caches(&mut self) -> Result<(), StageError> {
+        let mut caches = vec![(CARGO_VOLUME.to_string(), true)];
+        if self.target.language == crate::language::Language::Go {
+            caches.push((GOMOD_VOLUME.to_string(), true));
+        }
+        if let Some(plan) = &self.target.launch.plan {
+            caches.push((format!("{PREFIX}deps-{}", plan.stack), false));
+        }
+        if self.options.cache && self.ram_target.is_none() {
+            caches.push((self.cached_target_name(), true));
+        }
+        for (volume, create) in caches {
+            cache_volume(&volume, &self.image, create).map_err(StageError::Infrastructure)?;
+        }
+        Ok(())
+    }
+
     fn ensure_networks(&mut self) -> Result<(), StageError> {
+        self.ensure_caches()?;
         if self.networks_ready {
             return Ok(());
         }
@@ -404,18 +435,14 @@ impl DockerSandbox {
         if !self.options.cache && self.ram_target.is_none() {
             self.ram_target = crate::sandbox::ram_dir(&format!("target-{}", self.id), 10);
         }
-        let mut volumes = vec![self.name("src"), self.name("bin"), CARGO_VOLUME.to_string()];
-        if self.ram_target.is_none() {
+        // The caches, which outlive the run and carry no run label, are made sure of already.
+        let mut volumes = vec![self.name("src"), self.name("bin")];
+        if self.ram_target.is_none() && !self.options.cache {
             volumes.push(self.target_volume());
         }
         for volume in volumes {
             let mut args = vec!["volume".to_string(), "create".to_string()];
-            // The two caches outlive the run; they carry no run label.
-            if volume.ends_with(&self.id) {
-                args.extend(self.labels());
-            } else {
-                args.extend(["--label".to_string(), format!("{LABEL}.cache=1")]);
-            }
+            args.extend(self.labels());
             args.push(volume);
             let created = docker_owned(&args, None, QUICK);
             if !created.ok() {
@@ -550,7 +577,7 @@ impl DockerSandbox {
         } else {
             args.extend(["--network".to_string(), "none".to_string()]);
         }
-        let deps = format!("rustspector-deps-{stack}:/deps");
+        let deps = format!("{}:/deps", cached(&format!("{PREFIX}deps-{stack}")));
         // The plan's own settings, for its fetch and build commands too.
         for (key, value) in self.target.launch.plan.iter().flat_map(|plan| plan.env.iter()) {
             args.extend(["-e".to_string(), format!("{key}={value}")]);
@@ -629,7 +656,7 @@ impl DockerSandbox {
                 "-e", "HOME=/tmp", "-e", "GOCACHE=/target/gocache", "-e", "GOFLAGS=-mod=mod -buildvcs=false",
                 "-e", "CGO_ENABLED=1",
                 "-v", &format!("{}:/src", self.name("src")),
-                "-v", &format!("{GOMOD_VOLUME}:/gomod"),
+                "-v", &format!("{}:/gomod", cached(GOMOD_VOLUME)),
                 "-v", &format!("{}:/target", self.target_volume()),
                 "-v", &format!("{}:/spector-bin", self.name("bin")),
                 "-w", &self.package_dir("/src"),
@@ -657,11 +684,8 @@ impl DockerSandbox {
         } else {
             args.extend(["--network".to_string(), "none".to_string()]);
         }
-        let cargo_mount = if cargo_home_writable {
-            format!("{CARGO_VOLUME}:/cargo-home")
-        } else {
-            format!("{CARGO_VOLUME}:/cargo-home:ro")
-        };
+        let cargo_volume = cached(CARGO_VOLUME);
+        let cargo_mount = if cargo_home_writable { format!("{cargo_volume}:/cargo-home") } else { format!("{cargo_volume}:/cargo-home:ro") };
         args.extend(
             [
                 "--user", USER, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "4096",
@@ -849,11 +873,123 @@ pub fn ensure_stack_image(stack: &str, image: &str) -> Result<String, StageError
     let base = ensure_base_image()?;
     let dockerfile = STACK_DOCKERFILE.replacen("BASE", &base, 1).replacen("STACK", image, 1);
     let digest = util::sha256_hex(dockerfile.as_bytes());
-    ensure_image(&format!("rustspector-stack-{stack}:{}", &digest[..12]), "stack", &[("Dockerfile", &dockerfile)])
+    ensure_image(&format!("{PREFIX}stack-{stack}:{}", &digest[..12]), "stack", &[("Dockerfile", &dockerfile)])
 }
 
 /// The shared Go module cache: downloads once per module version for every scan and build.
-pub const GOMOD_VOLUME: &str = "rustspector-gomod";
+pub const GOMOD_VOLUME: &str = "codeql-gomod";
+
+/// The cache volumes this process made sure of (`cache_volume`): the name each one is used under.
+static CACHE_VOLUMES: std::sync::Mutex<std::collections::BTreeMap<String, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The volume the cache `name` is used under: `name`, once `cache_volume` made sure of it.
+pub(super) fn cached(name: &str) -> String {
+    CACHE_VOLUMES.lock().ok().and_then(|known| known.get(name).cloned()).unwrap_or_else(|| name.to_string())
+}
+
+/// The same name under the adapter's old prefix, for a name under its own.
+fn legacy_name(name: &str) -> Option<String> {
+    name.strip_prefix(PREFIX).map(|rest| format!("{LEGACY_PREFIX}{rest}"))
+}
+
+/// Whether the volume exists; `None` when the daemon did not say.
+fn volume_exists(name: &str) -> Option<bool> {
+    let inspected = docker(&["volume", "inspect", "--format", "{{.Name}}", name], None, QUICK);
+    if inspected.ok() {
+        return Some(true);
+    }
+    inspected.combined().to_ascii_lowercase().contains("no such volume").then_some(false)
+}
+
+fn create_cache_volume(name: &str) -> Result<(), String> {
+    let created = docker(&["volume", "create", "--label", &format!("{LABEL}.cache=1"), name], None, QUICK);
+    created.ok().then_some(()).ok_or_else(|| format!("could not create a sandbox volume: {}", created.combined()))
+}
+
+/// Makes sure of the cache volume `name` (one that outlives the runs: downloads, compiled
+/// dependencies) and returns the volume to mount for it. With `create` it is created when missing;
+/// without, Docker creates it at its first mount, filled from the image (its owner among it).
+///
+/// The adapter's caches were named `rustspector-…`: a new name must not mean downloading every
+/// crate and module again over a slow link. When the volume does not exist and the old one does,
+/// the old one is copied into it on this host, once, by a container with no network; the old one
+/// is left for an operator to remove. One process copies while the others wait (a host-wide lock
+/// per volume); a copy that was cut short is done again, and one that fails leaves the old volume
+/// in use until the next process tries.
+pub(super) fn cache_volume(name: &str, image: &str, create: bool) -> Result<String, String> {
+    if let Some(known) = CACHE_VOLUMES.lock().ok().and_then(|known| known.get(name).cloned()) {
+        return Ok(known);
+    }
+    let resolved = resolve_cache_volume(name, image, create)?;
+    if let Ok(mut known) = CACHE_VOLUMES.lock() {
+        known.insert(name.to_string(), resolved.clone());
+    }
+    Ok(resolved)
+}
+
+fn resolve_cache_volume(name: &str, image: &str, create: bool) -> Result<String, String> {
+    let Some(legacy) = legacy_name(name) else { return Ok(name.to_string()) };
+    let directory = crate::sandbox::host::dir().join("volumes");
+    let lock = crate::sandbox::host::open(&directory.join(format!("{name}.lock"))).ok();
+    if let Some(file) = &lock {
+        if !crate::sandbox::host::try_lock(file).unwrap_or(true) {
+            eprintln!("[cache] waiting while another process copies the volume {legacy} to {name}");
+            let _ = crate::sandbox::host::lock(file);
+        }
+    }
+    // Left behind by a process that died while it copied.
+    let copying = directory.join(format!("{name}.copying"));
+    let interrupted = copying.exists();
+    match volume_exists(name) {
+        Some(true) if !interrupted => return Ok(name.to_string()),
+        // A daemon that does not answer: what follows would not either.
+        None => return Ok(name.to_string()),
+        _ => {}
+    }
+    if volume_exists(&legacy) != Some(true) || lock.is_none() {
+        // Nothing to copy (or no way to keep two processes from copying at once).
+        if volume_exists(&legacy) == Some(true) {
+            return Ok(legacy);
+        }
+        let _ = std::fs::remove_file(&copying);
+        if create {
+            create_cache_volume(name)?;
+        }
+        return Ok(name.to_string());
+    }
+    eprintln!("[cache] copying the volume {legacy} to {name} on this host (once; the old one is kept)");
+    let started = Instant::now();
+    if std::fs::write(&copying, std::process::id().to_string()).is_err() {
+        return Ok(legacy);
+    }
+    // A copy cut short is finished over what it left: every file is written again.
+    let container = format!("{PREFIX}copy-{}", &util::sha256_hex(name.as_bytes())[..12]);
+    let _ = docker(&["rm", "-f", "-v", &container], None, QUICK);
+    create_cache_volume(name)?;
+    let copied = docker(
+        &[
+            "run", "--rm", "--name", &container, "--label", &format!("{LABEL}.copy=1"), "--network", "none", "--user", "0:0",
+            "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER", "--cap-add", "FSETID",
+            "--security-opt", "no-new-privileges", "-v", &format!("{legacy}:/from:ro"), "-v", &format!("{name}:/to"), image, "sh", "-c",
+            // The volume's own directory keeps its owner and mode: the sandbox user writes there.
+            "cp -a /from/. /to/ && chown \"$(stat -c %u:%g /from)\" /to && chmod \"$(stat -c %a /from)\" /to",
+        ],
+        None,
+        Duration::from_secs(4 * 3600),
+    );
+    if copied.ok() {
+        let _ = std::fs::remove_file(&copying);
+        eprintln!("[cache] copied the volume {legacy} to {name} in {} s", started.elapsed().as_secs());
+        return Ok(name.to_string());
+    }
+    eprintln!("[cache] the volume {legacy} could not be copied to {name}; the old one is used: {}", util::clip(&copied.combined(), 300));
+    let _ = docker(&["rm", "-f", "-v", &container], None, QUICK);
+    // Removed, the next process copies it afresh; otherwise it copies over what is there.
+    if docker(&["volume", "rm", "-f", name], None, QUICK).ok() {
+        let _ = std::fs::remove_file(&copying);
+    }
+    Ok(legacy)
+}
 
 /// The image a language's scans and programs run in.
 pub fn ensure_language_image(language: crate::language::Language) -> Result<String, StageError> {
@@ -863,34 +999,34 @@ pub fn ensure_language_image(language: crate::language::Language) -> Result<Stri
         crate::language::Language::Go => {
             let dockerfile = GO_DOCKERFILE.replacen("BASE", &base, 1);
             let digest = util::sha256_hex(dockerfile.as_bytes());
-            ensure_image(&format!("rustspector-go:{}", &digest[..12]), "go", &[("Dockerfile", &dockerfile)])
+            ensure_image(&format!("{PREFIX}go:{}", &digest[..12]), "go", &[("Dockerfile", &dockerfile)])
         }
         // CodeQL extracts these from source without building them; its extractors and their
         // dependency resolution still want the language's runtime at hand.
         _ => {
             let dockerfile = POLYGLOT_DOCKERFILE.replacen("BASE", &base, 1);
             let digest = util::sha256_hex(dockerfile.as_bytes());
-            ensure_image(&format!("rustspector-poly:{}", &digest[..12]), "polyglot", &[("Dockerfile", &dockerfile)])
+            ensure_image(&format!("{PREFIX}poly:{}", &digest[..12]), "polyglot", &[("Dockerfile", &dockerfile)])
         }
     }
 }
 
 pub fn ensure_base_image() -> Result<String, StageError> {
     let digest = util::sha256_hex(format!("{DOCKERFILE}\0{MARKER_SOURCE}").as_bytes());
-    ensure_image(&format!("rustspector-base:{}", &digest[..12]), "base", &[("Dockerfile", DOCKERFILE), ("marker.rs", MARKER_SOURCE)])
+    ensure_image(&format!("{PREFIX}base:{}", &digest[..12]), "base", &[("Dockerfile", DOCKERFILE), ("marker.rs", MARKER_SOURCE)])
 }
 
 /// Builds the browser image once per content of its Dockerfile.
 pub fn ensure_browser_image() -> Result<String, StageError> {
     let digest = util::sha256_hex(BROWSER_DOCKERFILE.as_bytes());
-    ensure_image(&format!("rustspector-browser:{}", &digest[..12]), "browser", &[("Dockerfile", BROWSER_DOCKERFILE)])
+    ensure_image(&format!("{PREFIX}browser:{}", &digest[..12]), "browser", &[("Dockerfile", BROWSER_DOCKERFILE)])
 }
 
 fn ensure_image(tag: &str, kind: &str, files: &[(&str, &str)]) -> Result<String, StageError> {
     if docker(&["image", "inspect", "--format", "{{.Id}}", tag], None, QUICK).ok() {
         return Ok(tag.to_string());
     }
-    let context = util::temp_dir("rustspector-image")
+    let context = util::temp_dir("codeql-spector-image")
         .map_err(|error| StageError::Infrastructure(format!("could not create the image build directory: {error}")))?;
     // The Dockerfile lives inside the context: `-f -` and paths outside it are unreliable
     // under Docker Desktop.
@@ -1507,38 +1643,85 @@ impl Drop for DockerSandbox {
     }
 }
 
-/// Removes everything this adapter left in Docker: run resources that survived a crash and,
-/// with `caches`, the dependency caches and the base image.
+/// What a run names its containers, networks and volumes after: `<prefix><kind>-<id>`.
+const RUN_KINDS: &[&str] = &[
+    "app", "marker", "build", "browser", "files", "svc-postgres", "svc-mysql", "svc-redis", "svc-mongo", "copy", "net", "pub", "src",
+    "bin", "target", "scan-fetch", "scan-extract", "scan-analyze", "scan-load", "scan-src", "scan-work",
+];
+
+/// `name` without the adapter's prefix, its own or its old one.
+fn unprefixed(name: &str) -> Option<&str> {
+    name.strip_prefix(PREFIX).or_else(|| name.strip_prefix(LEGACY_PREFIX))
+}
+
+fn lower_hex(text: &str, digits: usize) -> bool {
+    text.len() == digits && text.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Whether a container, network or volume is one a run of this adapter made, under its name or
+/// its old one: a kind of its own and the run's id (twelve hex digits), a container moved to a
+/// fresh name followed by `-<n>`. Anything else that starts the same is someone else's.
+fn run_resource(name: &str) -> bool {
+    let Some(rest) = unprefixed(name) else { return false };
+    RUN_KINDS.iter().any(|kind| {
+        rest.strip_prefix(kind).and_then(|rest| rest.strip_prefix('-')).is_some_and(|id| match id.split_once('-') {
+            Some((id, generation)) => lower_hex(id, 12) && !generation.is_empty() && generation.bytes().all(|byte| byte.is_ascii_digit()),
+            None => lower_hex(id, 12),
+        })
+    })
+}
+
+/// Whether a volume is one of the adapter's caches, under its name or its old one.
+fn cache_resource(name: &str) -> bool {
+    let Some(rest) = unprefixed(name) else { return false };
+    rest == "cargo-v1"
+        || rest == "gomod"
+        || rest.strip_prefix("deps-").is_some_and(|stack| crate::build_agent::STACKS.iter().any(|(known, _)| *known == stack))
+        || rest.strip_prefix("target-").is_some_and(|digest| lower_hex(digest, 16))
+}
+
+/// Removes everything this adapter left in Docker, under its name or its old one: run resources
+/// that survived a crash and, with `caches`, the dependency caches and the base image.
 pub fn clean(caches: bool) -> Vec<String> {
     let mut removed = Vec::new();
-    let list = |kind: &[&str], filter: &str| -> Vec<String> {
-        let mut args: Vec<&str> = kind.to_vec();
-        args.extend(["--filter", filter, "--format", "{{.Names}}"]);
-        docker(&args, None, QUICK).out().lines().map(str::to_string).filter(|name| !name.is_empty()).collect()
+    // Docker's name filter matches anywhere in the name: what it lists is checked again.
+    let list = |kind: &[&str], format: &str| -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for prefix in [PREFIX, LEGACY_PREFIX] {
+            let mut args: Vec<&str> = kind.to_vec();
+            let filter = format!("name={prefix}");
+            args.extend(["--filter", &filter, "--format", format]);
+            for name in docker(&args, None, QUICK).out().lines().map(str::trim) {
+                if !name.is_empty() && !names.iter().any(|known| known == name) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+        names
     };
-    for name in list(&["ps", "-a"], "name=rustspector-") {
+    for name in list(&["ps", "-a"], "{{.Names}}").into_iter().filter(|name| run_resource(name)) {
         if docker(&["rm", "-f", "-v", &name], None, QUICK).ok() {
             removed.push(format!("container {name}"));
         }
     }
-    let networks = docker(&["network", "ls", "--filter", "name=rustspector-", "--format", "{{.Name}}"], None, QUICK);
-    for name in networks.out().lines().filter(|name| !name.is_empty()) {
-        if docker(&["network", "rm", name], None, QUICK).ok() {
+    for name in list(&["network", "ls"], "{{.Name}}").into_iter().filter(|name| run_resource(name)) {
+        if docker(&["network", "rm", &name], None, QUICK).ok() {
             removed.push(format!("network {name}"));
         }
     }
-    let volumes = docker(&["volume", "ls", "--filter", "name=rustspector-", "--format", "{{.Name}}"], None, QUICK);
-    for name in volumes.out().lines().filter(|name| !name.is_empty()) {
-        let cache = name == CARGO_VOLUME || name.starts_with("rustspector-target-") && name.len() == "rustspector-target-".len() + 16;
-        if (!cache || caches) && docker(&["volume", "rm", name], None, QUICK).ok() {
+    for name in list(&["volume", "ls"], "{{.Name}}") {
+        let ours = run_resource(&name) || caches && cache_resource(&name);
+        if ours && docker(&["volume", "rm", &name], None, QUICK).ok() {
             removed.push(format!("volume {name}"));
         }
     }
     if caches {
-        let images = docker(&["images", "rustspector-base", "--format", "{{.Repository}}:{{.Tag}}"], None, QUICK);
-        for name in images.out().lines().filter(|name| !name.is_empty()) {
-            if docker(&["rmi", name], None, QUICK).ok() {
-                removed.push(format!("image {name}"));
+        for repository in [format!("{PREFIX}base"), format!("{LEGACY_PREFIX}base")] {
+            let images = docker(&["images", &repository, "--format", "{{.Repository}}:{{.Tag}}"], None, QUICK);
+            for name in images.out().lines().filter(|name| !name.is_empty()) {
+                if docker(&["rmi", name], None, QUICK).ok() {
+                    removed.push(format!("image {name}"));
+                }
             }
         }
     }
@@ -1567,13 +1750,60 @@ mod tests {
 
     #[test]
     fn a_container_that_went_away_is_not_the_program_exiting() {
-        assert!(vanished("the program exited before it listened:\nError response from daemon: No such container: rustspector-app-bcc699a07081-17"));
+        assert!(vanished("the program exited before it listened:\nError response from daemon: No such container: codeql-app-bcc699a07081-17"));
         assert!(!vanished("the program exited before it listened:\nError: DASHBOARD_URL not set"));
     }
 
     #[test]
+    fn a_cleanup_takes_only_the_adapters_resources_under_either_name() {
+        for ours in [
+            "codeql-app-bcc699a07081",
+            "codeql-app-bcc699a07081-17",
+            "rustspector-marker-bcc699a07081-2",
+            "codeql-svc-postgres-0123456789ab",
+            "rustspector-net-0123456789ab",
+            "codeql-scan-extract-0123456789ab",
+            "rustspector-scan-work-0123456789ab",
+            "codeql-target-0123456789ab",
+            "codeql-copy-0123456789ab",
+        ] {
+            assert!(run_resource(ours), "{ours}");
+            assert!(!cache_resource(ours), "{ours}");
+        }
+        for theirs in [
+            "codeql-app",
+            "codeql-app-BCC699A07081",
+            "codeql-app-bcc699a0708",
+            "codeql-app-bcc699a07081-",
+            "codeql-app-bcc699a07081-x",
+            "codeql-action-runner-0123456789ab",
+            "my-codeql-app-bcc699a07081",
+            "spector-app-bcc699a07081",
+            "codeql-cargo-v1",
+        ] {
+            assert!(!run_resource(theirs), "{theirs}");
+        }
+        for cache in ["codeql-cargo-v1", "rustspector-cargo-v1", "codeql-gomod", "rustspector-deps-node", "codeql-target-0123456789abcdef"] {
+            assert!(cache_resource(cache) && !run_resource(cache), "{cache}");
+        }
+        for other in ["codeql-deps-cobol", "codeql-target-0123456789ab", "codeql-cargo", "rustspectorcargo-v1"] {
+            assert!(!cache_resource(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_cache_is_copied_from_its_old_name() {
+        assert_eq!(legacy_name(CARGO_VOLUME).as_deref(), Some("rustspector-cargo-v1"));
+        assert_eq!(legacy_name(GOMOD_VOLUME).as_deref(), Some("rustspector-gomod"));
+        assert_eq!(legacy_name("codeql-deps-node").as_deref(), Some("rustspector-deps-node"));
+        assert_eq!(legacy_name("other"), None);
+        // Until a process made sure of a cache, it is used under its own name.
+        assert_eq!(cached("codeql-deps-not-made-sure-of"), "codeql-deps-not-made-sure-of");
+    }
+
+    #[test]
     fn a_name_conflict_is_recognized() {
-        let said = "docker: Error response from daemon: Conflict. The container name \"/rustspector-app-bec8f3029763\" is already in use by container \"ce52c0\".";
+        let said = "docker: Error response from daemon: Conflict. The container name \"/codeql-app-bec8f3029763\" is already in use by container \"ce52c0\".";
         assert!(name_in_use(said));
         assert!(!name_in_use("docker: Error response from daemon: pull access denied"));
     }
