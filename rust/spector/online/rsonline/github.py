@@ -592,10 +592,12 @@ def git_env(base: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
     return env
 
 
-def git_command(*args: str, allow_file: bool = False) -> List[str]:
+def git_command(*args: str, allow_file: bool = False, proxy: Optional[str] = None) -> List[str]:
     """`git` with the configuration that keeps a foreign repository passive: its hooks are not
     found, its LFS filters are empty, its submodules stay where they are, no helper stores or
-    supplies a credential, and a symbolic link is checked out as a plain file."""
+    supplies a credential, and a symbolic link is checked out as a plain file. With `proxy`, its
+    HTTP(S) traffic goes through that proxy (the host's download proxy: an HTTPS clone is a CONNECT
+    tunnel, so the proxy never sees the token's header)."""
     settings = (
         "core.hooksPath=%s" % os.devnull,
         "protocol.file.allow=%s" % ("always" if allow_file else "never"),
@@ -608,6 +610,8 @@ def git_command(*args: str, allow_file: bool = False) -> List[str]:
         "core.askPass=",
         "advice.detachedHead=false",
     )
+    if proxy:
+        settings += ("http.proxy=%s" % proxy,)
     argv = ["git"]
     for setting in settings:
         argv += ["-c", setting]
@@ -649,12 +653,14 @@ _HTTP2_RESET = re.compile(r"HTTP/2 stream \d+ was not closed cleanly|curl 92|ear
 
 
 def clone(repository: str, dest: util.PathLike, *, token: Optional[str] = None, timeout: float = 120.0,
-          stop: Optional[Callable[[], bool]] = None, _source: Optional[util.PathLike] = None) -> CloneResult:
+          stop: Optional[Callable[[], bool]] = None, proxy: Optional[str] = None,
+          _source: Optional[util.PathLike] = None) -> CloneResult:
     """Clone the default branch of the GitHub repository `owner/repo` into `dest` (absent or
     empty), one commit deep, without tags or submodules. The result names the commit checked out
     and the size of its files. `token` authenticates the download: it reaches git as environment
-    configuration, an `Authorization` header git sends to github.com only. A failure leaves no
-    checkout behind. `_source` clones a local repository instead (tests)."""
+    configuration, an `Authorization` header git sends to github.com only. `proxy` is the HTTP
+    proxy the download goes through (the host's download proxy, `resources.DownloadProxy`). A
+    failure leaves no checkout behind. `_source` clones a local repository instead (tests)."""
     try:
         name = validate_repository(repository)
     except ValueError as error:
@@ -684,7 +690,7 @@ def clone(repository: str, dest: util.PathLike, *, token: Optional[str] = None, 
     started = time.monotonic()
 
     def git(step: str, *args: str, budget: float) -> util.Finished:
-        finished = util.run(git_command(*args, allow_file=local), timeout=max(1.0, budget), env=env, stop=stop)
+        finished = util.run(git_command(*args, allow_file=local, proxy=proxy), timeout=max(1.0, budget), env=env, stop=stop)
         if finished.timed_out:
             raise CloneError("timeout", "git %s took longer than %.0f s" % (step, timeout))
         if finished.stopped:

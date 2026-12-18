@@ -299,6 +299,8 @@ class Pipeline:
         #: Repositories the operator named (`--repo`, `--repos`), case-folded.
         self.named: set = set()
         self._callback_token: Optional[str] = None
+        #: The host's download proxy, which the clones go through (the engine's containers do too).
+        self.download_proxy = resources.DownloadProxy(options.scanner, warn=lambda message: self.log("warning", message))
 
     # -- helpers ----------------------------------------------------------------------
     def emit(self, kind: str, **fields: Any) -> None:
@@ -621,7 +623,10 @@ class Pipeline:
             if told:
                 self.emit("progress", repository=job.name, event="waited", evidence="downloads", seconds=round(slot.waited, 1))
             with slot:
-                cloned = github.clone(job.name, destination, token=token, timeout=float(options.clone_timeout), stop=self.hard_stop)
+                # Within the host's bandwidth budget, through its download proxy (directly when
+                # there is none).
+                cloned = github.clone(job.name, destination, token=token, timeout=float(options.clone_timeout), stop=self.hard_stop,
+                                      proxy=self.download_proxy.url())
         except github.CloneError as error:
             self.emit("stage_finished", repository=job.name, stage="clone", ok=False, seconds=round(time.monotonic() - started, 1),
                       error=error.kind)

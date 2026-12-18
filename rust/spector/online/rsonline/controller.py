@@ -533,6 +533,8 @@ class Controller:
             github=self.client.rate_summary() if self.client is not None else None,
             # The host's container and download slots in use, by every engine process and clone.
             containers=resources.slots_in_use(),
+            # The host's bandwidth budget for every download and what went through in the last minute.
+            download_proxy=resources.proxy_summary(),
             discovery=self._discovering, control_request=self._control_request if self._control_request >= 0 else None)
 
     def _idle(self) -> bool:

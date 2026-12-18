@@ -642,6 +642,34 @@ class CloneCommand(unittest.TestCase):
             self.assertEqual(raised.exception.kind, "failed")
         self.assertEqual(run.calls, [])
 
+    def test_a_clone_goes_through_the_hosts_download_proxy_when_there_is_one(self):
+        run = RecordedRun()
+        self.clone(run, token=A, proxy="http://127.0.0.1:30501")
+        clone_argv = run.calls[0][0]
+        self.assertEqual(clone_argv[0], "git")
+        # Before the subcommand: git's own configuration, which wins over the environment's proxy.
+        position = clone_argv.index("http.proxy=http://127.0.0.1:30501")
+        self.assertEqual(clone_argv[position - 1], "-c")
+        self.assertLess(position, clone_argv.index("clone"))
+        # The token stays in git's environment: through the tunnel it is never the proxy's to read.
+        self.assertFalse([part for part in clone_argv if A in part])
+        shutil.rmtree(str(self.tmp / "dest"))
+        direct = RecordedRun()
+        self.clone(direct)
+        self.assertFalse([part for part in direct.calls[0][0] if part.startswith("http.proxy")])
+
+    def test_a_clone_retried_over_http1_keeps_the_proxy(self):
+        def reset_once(argv):
+            if subcommand(argv) == "clone" and not any("http.version=HTTP/1.1" == part for part in argv):
+                return util.Finished(128, "", "error: RPC failed; curl 92 HTTP/2 stream 5 was not closed cleanly", False, 0.0)
+            return None
+
+        run = RecordedRun(reset_once)
+        self.clone(run, proxy="http://127.0.0.1:30501", timeout=300)
+        clones = [argv for argv, _, _ in run.calls if subcommand(argv) == "clone"]
+        self.assertEqual(len(clones), 2)
+        self.assertTrue(all("http.proxy=http://127.0.0.1:30501" in argv for argv in clones))
+
     def test_a_destination_that_holds_something_is_refused_and_kept(self):
         (self.tmp / "dest").mkdir()
         (self.tmp / "dest" / "keep").write_text("mine")
@@ -693,6 +721,12 @@ class CloneOfALocalRepository(unittest.TestCase):
         self.assertIn("hooksPath = %s" % os.devnull, config)
         self.assertNotIn(A, config)
         self.assertNotIn("extraheader", config)
+
+    def test_a_proxy_named_to_git_is_a_real_setting_it_accepts(self):
+        # A local source does not go through it; git still reads the setting and clones.
+        dest = self.tmp / "checkouts" / "proxied"
+        result = gh.clone("acme/app", dest, timeout=60, proxy="http://127.0.0.1:9", _source=self.source)
+        self.assertEqual(result.revision, self.head)
 
     def test_a_source_that_is_no_repository_is_not_found_and_leaves_nothing_behind(self):
         with self.assertRaises(gh.CloneError) as raised:

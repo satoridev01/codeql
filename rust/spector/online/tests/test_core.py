@@ -2,6 +2,7 @@
 pre-screen, the stage helpers and the status report."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -12,6 +13,25 @@ import unittest
 from pathlib import Path
 
 from rsonline import pipeline, resources, screen, state, status, util
+
+
+@contextlib.contextmanager
+def mock_env(changes):
+    """The environment with `changes` (None removes a variable), restored afterwards."""
+    saved = {name: os.environ.get(name) for name in changes}
+    try:
+        for name, value in changes.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 class UtilTests(unittest.TestCase):
@@ -267,6 +287,92 @@ class ResourceTests(unittest.TestCase):
             held = resources.acquire_slots("deterministic", root=Path(root), sizes=sizes, stop=lambda: False)
             self.assertEqual(held.count, 1)
             held.release()
+
+    def _proxy_state(self, root, pid):
+        state = {"pid": pid, "port": 30501, "listen": ["127.0.0.1:30501", "172.17.0.1:30501"],
+                 "host_url": "http://127.0.0.1:30501", "container_host": "172.17.0.1", "kbps": 300, "started": 0}
+        (Path(root) / "state.json").write_text(json.dumps(state), encoding="utf-8")
+        return state
+
+    def _hold(self, path):
+        """Holds the lock as the running proxy does (another open of the file)."""
+        import fcntl
+        descriptor = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.addCleanup(os.close, descriptor)
+
+    def test_the_proxy_runs_while_its_lock_is_held_by_a_living_process(self):
+        with tempfile.TemporaryDirectory() as root:
+            state = self._proxy_state(root, os.getpid())
+            self.assertIsNone(resources.proxy_state(Path(root)), "a state file no lock stands behind: a dead proxy's")
+            self._hold(Path(root) / "proxy.lock")
+            self.assertEqual(resources.proxy_state(Path(root)), state)
+            self._proxy_state(root, 2 ** 31 - 2)
+            self.assertIsNone(resources.proxy_state(Path(root)), "its process is gone")
+        self.assertEqual(resources.proxy_dir({"XDG_CACHE_HOME": "/c"}), Path("/c/codeql-spector/proxy"))
+
+    def test_the_clones_use_the_running_proxy_or_ask_the_engine_to_start_one(self):
+        with tempfile.TemporaryDirectory() as root:
+            calls, warnings, clock = [], [], [0.0]
+
+            def engine(argv, **_):
+                calls.append(argv)
+                state = json.dumps({"pid": 4242, "host_url": "http://127.0.0.1:30777"})
+                return util.Finished(0, "[proxy] started\n" + state + "\n", "", False, 0.1)
+
+            proxy = resources.DownloadProxy("/opt/codeql-spector", root=Path(root), ttl=60.0, warn=warnings.append,
+                                            run=engine, clock=lambda: clock[0])
+            with mock_env({"SPECTOR_DOWNLOAD_PROXY": None}):
+                self.assertEqual(proxy.url(), "http://127.0.0.1:30777")
+                self.assertEqual(calls, [["/opt/codeql-spector", "download-proxy", "--ensure"]])
+                # Within its time to live, nothing is asked again.
+                self.assertEqual(proxy.url(), "http://127.0.0.1:30777")
+                self.assertEqual(len(calls), 1)
+                # Later, the running proxy is read from its files, without the engine.
+                self._proxy_state(root, os.getpid())
+                self._hold(Path(root) / "proxy.lock")
+                clock[0] = 61.0
+                self.assertEqual(proxy.url(), "http://127.0.0.1:30501")
+                self.assertEqual(len(calls), 1)
+            self.assertEqual(warnings, [])
+
+    def test_a_proxy_that_cannot_start_leaves_the_clones_direct_with_one_warning(self):
+        with tempfile.TemporaryDirectory() as root:
+            warnings, clock = [], [0.0]
+            failed = lambda argv, **_: util.Finished(3, "", "codeql-spector: the host's download proxy could not be started", False, 0.1)
+            proxy = resources.DownloadProxy("codeql-spector", root=Path(root), warn=warnings.append, run=failed, clock=lambda: clock[0])
+            with mock_env({"SPECTOR_DOWNLOAD_PROXY": None}):
+                self.assertIsNone(proxy.url())
+                clock[0] = 100.0
+                self.assertIsNone(proxy.url())
+            self.assertEqual(len(warnings), 1, warnings)
+            self.assertIn("could not be started", warnings[0])
+            self.assertIn("clones go out directly", warnings[0])
+            # Turned off: nothing is asked and nothing is said.
+            off = resources.DownloadProxy("codeql-spector", root=Path(root), warn=warnings.append,
+                                          run=lambda *a, **k: self.fail("asked the engine"))
+            with mock_env({"SPECTOR_DOWNLOAD_PROXY": "0"}):
+                self.assertIsNone(off.url())
+                self.assertEqual(resources.proxy_summary(Path(root)), {"off": True})
+            self.assertEqual(len(warnings), 1)
+
+    def test_the_budget_and_the_last_minute_are_summarized(self):
+        with tempfile.TemporaryDirectory() as root, mock_env({"SPECTOR_DOWNLOAD_PROXY": None, "SPECTOR_DOWNLOAD_KBPS": "250"}):
+            self.assertEqual(resources.proxy_summary(Path(root)), {"kbps": 250, "running": False})
+            self.assertEqual(status.download_proxy_line({"kbps": 250, "running": False}),
+                             "DOWNLOAD PROXY: budget 250 KB/s; not running (the next download starts it)")
+            (Path(root) / "kbps").write_text("120\n", encoding="utf-8")
+            self._proxy_state(root, os.getpid())
+            self._hold(Path(root) / "proxy.lock")
+            stats = {"ts": 1000, "pid": os.getpid(), "kbps": 120, "open": 2,
+                     "minute": {"bytes": 7200000, "kbps": 120.0, "connections": 4, "refused": 1}}
+            (Path(root) / "stats.json").write_text(json.dumps(stats), encoding="utf-8")
+            summary = resources.proxy_summary(Path(root), now=1060)
+            self.assertEqual(summary["kbps"], 120, "the budget an operator set wins over the environment")
+            self.assertEqual(summary["minute"], {"kbps": 120.0, "bytes": 7200000, "connections": 4, "refused": 1})
+            self.assertEqual(status.download_proxy_line(summary),
+                             "DOWNLOAD PROXY: budget 120 KB/s; last minute 120.0 KB/s (7.2 MB, 4 connections, 2 open, 1 refused)")
+            self.assertNotIn("minute", resources.proxy_summary(Path(root), now=2000), "a stale minute is not shown")
 
     def test_slots_that_cannot_be_used_limit_nothing(self):
         with tempfile.TemporaryDirectory() as root:

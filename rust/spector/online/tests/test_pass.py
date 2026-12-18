@@ -35,6 +35,9 @@ FAKE_SCANNER = textwrap.dedent('''\
         print("ok       codeql: 2.27.7 at /fake"); sys.exit(0)
     if args[:1] == ["base-image"]:
         print("rustspector-base:test"); sys.exit(0)
+    if args[:2] == ["download-proxy", "--ensure"]:
+        print(json.dumps({"pid": os.getpid(), "port": 9, "listen": ["127.0.0.1:9"], "host_url": "http://127.0.0.1:9",
+                          "container_host": None, "kbps": 300, "started": 0})); sys.exit(0)
     entry = {"kind": "http", "method": "GET", "route": "/files", "file": "src/main.rs", "line": 2}
     def candidate(fingerprint, family):
         return {"fingerprint": fingerprint, "class": family, "cwe": "CWE-22", "severity": "high", "file": "src/main.rs",
@@ -151,7 +154,7 @@ def util_now_iso():
     return util.iso()
 
 
-def fake_clone(repository, dest, *, token=None, timeout=120.0, stop=None, _source=None):
+def fake_clone(repository, dest, *, token=None, timeout=120.0, stop=None, proxy=None, _source=None):
     root = Path(dest)
     (root / "src").mkdir(parents=True)
     (root / "Cargo.toml").write_text(
@@ -276,16 +279,19 @@ class PassTests(unittest.TestCase):
         return code, events, backend, reviewer, lines
 
     def test_a_clone_holds_the_hosts_download_slot_and_a_scans_wait_is_shown(self):
-        held = []
+        held, proxies = [], []
 
         def recording_clone(repository, dest, **kwargs):
             held.append(resources.slots_in_use()["downloads"][0])
+            proxies.append(kwargs.get("proxy"))
             return fake_clone(repository, dest, **kwargs)
 
         with mock.patch.object(github, "clone", recording_clone):
             code, events, backend, reviewer, lines = self.run_pass()
         self.assertEqual(code, 0, lines)
         self.assertTrue(held and all(count == 1 for count in held), held)
+        # Each clone goes through the host's download proxy, which the engine was asked to start.
+        self.assertEqual(set(proxies), {"http://127.0.0.1:9"}, proxies)
         self.assertEqual(resources.slots_in_use()["downloads"][0], 0, "let go after each clone")
         self.assertTrue((self.directory / "cache" / "codeql-spector" / "slots" / "downloads" / "0.lock").is_file(),
                         "the engine's lock file")
@@ -293,6 +299,8 @@ class PassTests(unittest.TestCase):
         self.assertTrue(any(event.get("evidence") == "deterministic 10/10" for event in waits), waits)
         report = status.report(self.directory / "state")
         self.assertIn("HOST SLOTS: deterministic 0/10, ai 0/2, downloads 0/1", report)
+        # The budget is shown; the fake engine's proxy never ran, so no minute is.
+        self.assertRegex(report, r"DOWNLOAD PROXY: budget (\d+ KB/s|unlimited); not running")
 
     def test_a_verified_finding_is_reviewed_and_synchronized_and_the_others_are_settled(self):
         code, events, backend, reviewer, lines = self.run_pass()

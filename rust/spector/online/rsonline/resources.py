@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fcntl
 import heapq
+import json
 import os
 import random
 import shutil
@@ -428,6 +429,157 @@ class SlotWaits:
     def seconds(self) -> float:
         with self._lock:
             return self._total + (time.monotonic() - self._since if self._since is not None else 0.0)
+
+
+# ------------------------------------------------------------------------------ download proxy
+#
+# Every download of the host goes through one proxy within one bandwidth budget (the engine's
+# `download-proxy`, `src/sandbox/proxy.rs`): `<cache>/codeql-spector/proxy/` holds its lock
+# (`proxy.lock`, held while it serves), where it listens (`state.json`), its last minute
+# (`stats.json`) and the budget an operator set (`kbps`). The clones go through it too; when none
+# runs, the engine starts one (`codeql-spector download-proxy --ensure`).
+
+DEFAULT_KBPS = 300
+
+
+def proxy_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    return slots_dir(env).parent / "proxy"
+
+
+def proxy_disabled(env: Optional[Mapping[str, str]] = None) -> bool:
+    """`SPECTOR_DOWNLOAD_PROXY=0`: downloads go out directly."""
+    env = os.environ if env is None else env
+    return str(env.get("SPECTOR_DOWNLOAD_PROXY", "")).strip().lower() in ("0", "off", "false", "no")
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def proxy_state(root: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    """Where the host's proxy listens, when one runs: its lock is held and its process lives."""
+    directory = proxy_dir() if root is None else Path(root)
+    try:
+        descriptor = _locked(directory / "proxy.lock")
+    except OSError:
+        return None
+    if descriptor is not None:
+        # Nobody held it: none runs.
+        os.close(descriptor)
+        return None
+    try:
+        state = json.loads((directory / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    pid = state.get("pid") if isinstance(state, dict) else None
+    if not isinstance(pid, int) or pid <= 0 or not _alive(pid):
+        return None
+    return state
+
+
+def proxy_budget(root: Optional[Path] = None, env: Optional[Mapping[str, str]] = None) -> int:
+    """KB/s for all downloads of the host, read as the engine reads it: the `kbps` file an operator
+    wrote (`download-proxy --set-kbps`), else `SPECTOR_DOWNLOAD_KBPS`, else 300; 0 is no limit."""
+    env = os.environ if env is None else env
+    directory = proxy_dir() if root is None else Path(root)
+    for text in (_read_text(directory / "kbps"), env.get("SPECTOR_DOWNLOAD_KBPS")):
+        try:
+            value = int(str(text).strip())
+        except (TypeError, ValueError):
+            continue
+        if value >= 0:
+            return value
+    return DEFAULT_KBPS
+
+
+def _read_text(path: Path) -> Optional[str]:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def proxy_summary(root: Optional[Path] = None, now: Optional[float] = None) -> Dict[str, Any]:
+    """The budget and the proxy's last minute, for the resources event: `kbps` (the budget),
+    `running`, and while it runs `listen`, `open` and `minute` {`kbps`, `bytes`, `connections`,
+    `refused`} (none when its last minute is older than three minutes)."""
+    if proxy_disabled():
+        return {"off": True}
+    directory = proxy_dir() if root is None else Path(root)
+    state = proxy_state(directory)
+    summary: Dict[str, Any] = {"kbps": proxy_budget(directory), "running": state is not None}
+    if state is None:
+        return summary
+    summary["listen"] = state.get("listen")
+    try:
+        stats = json.loads((directory / "stats.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        stats = None
+    now = time.time() if now is None else now
+    if isinstance(stats, dict) and stats.get("pid") == state.get("pid") and now - float(stats.get("ts") or 0) < 180:
+        minute = stats.get("minute") or {}
+        summary["open"] = stats.get("open")
+        summary["minute"] = {key: minute.get(key) for key in ("kbps", "bytes", "connections", "refused")}
+    return summary
+
+
+class DownloadProxy:
+    """The host's proxy as the clones use it: `url()` is `http://127.0.0.1:<port>`, or None when
+    it is off or cannot be started (the clone then goes out directly). Looked up at most every
+    `ttl` seconds; `warn` is told when it stops being available."""
+
+    def __init__(self, scanner: str, *, root: Optional[Path] = None, ttl: float = 60.0,
+                 warn: Optional[Callable[[str], None]] = None,
+                 run: Callable[..., util.Finished] = util.run, clock: Callable[[], float] = time.monotonic) -> None:
+        self.scanner = scanner
+        self.root = root
+        self.ttl = ttl
+        self.warn = warn
+        self._run = run
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._url: Optional[str] = None
+        self._at: Optional[float] = None
+        self._failed = False
+
+    def url(self) -> Optional[str]:
+        with self._lock:
+            if self._at is not None and self._clock() - self._at < self.ttl:
+                return self._url
+            url, why = self._look_up()
+            self._url, self._at = url, self._clock()
+            if url is None and why and not self._failed and self.warn is not None:
+                self.warn("the download proxy is not available (%s); clones go out directly, outside the budget" % why)
+            self._failed = url is None and bool(why)
+            return url
+
+    def _look_up(self) -> Tuple[Optional[str], Optional[str]]:
+        if proxy_disabled():
+            return None, None
+        state = proxy_state(self.root)
+        if state is None:
+            finished = self._run([self.scanner, "download-proxy", "--ensure"], timeout=60.0)
+            if not finished.ok:
+                return None, util.clip(util.tail(finished.stderr, 2).strip() or "the engine could not start it", 300)
+            state = None
+            for line in reversed(finished.stdout.splitlines()):
+                try:
+                    state = json.loads(line)
+                    break
+                except ValueError:
+                    continue
+        url = state.get("host_url") if isinstance(state, dict) else None
+        if not isinstance(url, str) or not url.startswith("http://127.0.0.1:"):
+            return None, "the engine named no address on this host"
+        return url, None
 
 
 def wait_until(predicate: Callable[[], bool], stop: Callable[[], bool], poll: float = 1.0) -> bool:

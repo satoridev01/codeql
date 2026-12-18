@@ -226,7 +226,8 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
             logs.append({"ts": event.get("ts"), "level": event.get("level"), "message": event.get("message")})
         elif kind == "resources":
             latest_resources = {name: event.get(name) for name in ("cpu", "mem_used_gb", "mem_total_gb", "disk_free_gb",
-                                                                   "slots", "running", "queued", "github", "containers", "ts")}
+                                                                   "slots", "running", "queued", "github", "containers",
+                                                                   "download_proxy", "ts")}
     finding_table: Dict[str, Counter] = defaultdict(Counter)
     verified: List[Dict[str, Any]] = []
     #: recipe -> [verified findings whose fix the model wrote with it shown, of those proven]
@@ -324,6 +325,24 @@ def _table(rows: Iterable[Iterable[Any]], indent: str = "  ") -> List[str]:
     rows = [row + [""] * (columns - len(row)) for row in rows]
     widths = [max(len(row[column]) for row in rows) for column in range(columns)]
     return [indent + "  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip() for row in rows]
+
+
+def download_proxy_line(proxy: Any) -> Optional[str]:
+    """The host's bandwidth budget and the proxy's last minute (`resources.proxy_summary`)."""
+    if not isinstance(proxy, dict) or not proxy:
+        return None
+    if proxy.get("off"):
+        return "DOWNLOAD PROXY: off (SPECTOR_DOWNLOAD_PROXY); downloads go out directly"
+    kbps = proxy.get("kbps")
+    budget = "unlimited" if kbps == 0 else "%s KB/s" % kbps
+    if not proxy.get("running"):
+        return "DOWNLOAD PROXY: budget %s; not running (the next download starts it)" % budget
+    minute = proxy.get("minute")
+    if not isinstance(minute, dict):
+        return "DOWNLOAD PROXY: budget %s; runs, no minute measured yet" % budget
+    return "DOWNLOAD PROXY: budget %s; last minute %s KB/s (%.1f MB, %s connections, %s open, %s refused)" % (
+        budget, minute.get("kbps"), float(minute.get("bytes") or 0) / 1e6, minute.get("connections"), proxy.get("open"),
+        minute.get("refused"))
 
 
 def render(summary: Dict[str, Any]) -> str:
@@ -445,6 +464,9 @@ def render(summary: Dict[str, Any]) -> str:
             lines.append("HOST SLOTS: " + ", ".join(
                 "%s %s/%s" % (pool, containers[pool][0], containers[pool][1]) for pool in pools
                 if isinstance(containers[pool], list) and len(containers[pool]) == 2))
+        proxy_line = download_proxy_line(resources.get("download_proxy"))
+        if proxy_line:
+            lines.append(proxy_line)
     lines.append("")
     lines.append("VERIFIED FINDINGS")
     lines += _table([[entry.get("severity"), entry.get("class"), entry.get("repository"), entry.get("entry"),
