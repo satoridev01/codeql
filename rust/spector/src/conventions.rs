@@ -251,10 +251,28 @@ fn import_root(base: &Path, file: &Path) -> (PathBuf, String) {
     while directory.join("__init__.py").is_file() && directory.parent().is_some() {
         directory = directory.parent().map(Path::to_path_buf).unwrap_or_default();
     }
-    let root = if base.starts_with(&directory) { directory } else { base.to_path_buf() };
+    // Below the program's directory, the module's own directory is where it starts when it
+    // imports its neighbours by their bare names (`from config import settings` beside
+    // `config.py`: the app is run from there), else the program's directory.
+    let root = if base.starts_with(&directory) || imports_neighbours(file, &directory) { directory } else { base.to_path_buf() };
     let relative = file.strip_prefix(&root).map(Path::to_path_buf).unwrap_or_else(|_| file.to_path_buf()).with_extension("");
     let module = relative.to_string_lossy().replace(['/', '\\'], ".");
     (root, module.trim_end_matches(".__init__").to_string())
+}
+
+/// Whether the Python `file` imports, by its bare name, a module or package that sits in
+/// `directory` (`from config import x` or `import init` beside `config.py` or `init/`).
+fn imports_neighbours(file: &Path, directory: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(file) else { return false };
+    text.lines().take(400).any(|line| {
+        let line = line.trim_start();
+        let named = line.strip_prefix("from ").or_else(|| line.strip_prefix("import "));
+        let Some(name) = named.and_then(|rest| rest.split(|c: char| c == '.' || c == ' ' || c == ',').next()) else { return false };
+        !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && (directory.join(format!("{name}.py")).is_file() || directory.join(name).is_dir())
+            && file.file_stem().is_none_or(|stem| stem != name)
+    })
 }
 
 /// A path from `from` to `to` (an ancestor or the same directory, or below it).
@@ -914,6 +932,27 @@ mod tests {
         assert!(packaged.fetch.contains(&".venv/bin/pip install -q -r adapters/requirements.txt".to_string()), "{:?}", packaged.fetch);
         assert!(packaged.fetch.contains(&".venv/bin/pip install -q -r adapters/serving/requirements.txt".to_string()), "{:?}", packaged.fetch);
         let _ = std::fs::remove_dir_all(package_root);
+
+        // An app in a directory below the project's whose modules import each other by their bare
+        // names starts in that directory (Damn-Vulnerable-RESTaurant: pyproject.toml at the root,
+        // `app/main.py` with `from config import settings`).
+        let flat = crate::util::temp_dir("spector-conventions-flat").unwrap();
+        write(&flat, "pyproject.toml", "[tool.poetry]\nname = \"restaurant\"\n");
+        write(&flat, "app/config.py", "settings = None\n");
+        write(&flat, "app/main.py", "from config import settings\nfrom fastapi import FastAPI\napp = FastAPI()\n");
+        let started = plan(&flat, Language::Python, &["app/main.py".to_string()]).unwrap();
+        assert_eq!(started.workdir, "app", "{started:?}");
+        assert!(started.start.contains("uvicorn main:app"), "{}", started.start);
+        // A package imported by its package name starts at the project's directory.
+        let packaged = crate::util::temp_dir("spector-conventions-packaged").unwrap();
+        write(&packaged, "pyproject.toml", "[project]\nname = \"svc\"\n");
+        write(&packaged, "app/config.py", "settings = None\n");
+        write(&packaged, "app/main.py", "from app.config import settings\nfrom fastapi import FastAPI\napp = FastAPI()\n");
+        let rooted = plan(&packaged, Language::Python, &["app/main.py".to_string()]).unwrap();
+        assert!(rooted.start.contains("uvicorn app.main:app") && rooted.workdir == ".", "{rooted:?}");
+        for directory in [flat, packaged] {
+            let _ = std::fs::remove_dir_all(directory);
+        }
 
         // The app that serves the findings: not a converter's or a script's, and the one naming
         // the findings' module first.
