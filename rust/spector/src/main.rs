@@ -10,6 +10,7 @@ mod callback;
 mod candidates;
 mod classes;
 mod codeql;
+mod convention_signin;
 mod conventions;
 mod driver;
 mod exploit;

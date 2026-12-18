@@ -807,6 +807,8 @@ fn run_group_steps(
         .map(|(plan, _)| plan)
         .or_else(|| crate::signin::plan(&crate::routes::Project::load(root)))
         .or_else(|| crate::signin::devise_plan(root))
+        // Any other language: the registration and login its framework's routes declare.
+        .or_else(|| crate::convention_signin::plan(root, language))
         .map(|mut plan| {
             plan.seeded = !accounts.is_empty();
             plan.defaults.extend(crate::signin::source_credentials(&crate::util::rust_sources(root, 3000)));

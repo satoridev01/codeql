@@ -579,7 +579,7 @@ pub fn session_how(operator: &str, account: Option<&str>, plan: Option<&Plan>) -
     }
 }
 
-fn credential(name: &str) -> Option<&'static str> {
+pub(crate) fn credential(name: &str) -> Option<&'static str> {
     let lower = name.to_ascii_lowercase();
     if lower.contains("pass") || lower.contains("pwd") {
         Some("password")
@@ -598,7 +598,7 @@ fn last_segments(path: &str) -> String {
     path.to_ascii_lowercase()
 }
 
-fn is_login(path: &str) -> bool {
+pub(crate) fn is_login(path: &str) -> bool {
     let path = last_segments(path);
     // A session or a token is a login only as the route's own last segment (`POST /api/sessions`,
     // `/oauth/token`), not as a resource under another (`/fleet/sessions/meta`): every failed
@@ -628,7 +628,7 @@ fn is_setup(path: &str) -> bool {
         && !["totp", "2fa", "mfa", "otp", "passkey", "webauthn"].iter().any(|word| path.contains(word))
 }
 
-fn is_register(path: &str) -> bool {
+pub(crate) fn is_register(path: &str) -> bool {
     let path = last_segments(path);
     ["register", "signup", "sign-up", "sign_up", "/users", "/accounts"].iter().any(|word| path.ends_with(word) || path.contains(&format!("{word}/")))
         || ["register", "signup", "sign-up", "sign_up"].iter().any(|word| path.contains(word))
