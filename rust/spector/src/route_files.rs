@@ -1,11 +1,14 @@
 //! Routes a program declares in another file than its handler's: Django's url confs (followed
-//! from the project's `ROOT_URLCONF` through every `include`), Rails' `config/routes.rb`
-//! (resources, namespaces, scopes, nested blocks, concerns, shallow nesting), the prefixes a FastAPI or Flask program
-//! includes a router or blueprint under (and a FastAPI sub-application's mount), Django Ninja's
-//! routers and API, the paths an Express or Koa program mounts a router at
-//! (nested routers too), and the `[Route]` of an ASP.NET controller declared on another part of
-//! a partial class or on its base class. `conventions::route` asks here when the declaration
-//! next to the handler is missing, or is only the end of the route.
+//! from the project's `ROOT_URLCONF` through every `include`) and Django Ninja's routers and
+//! API; Rails' `config/routes.rb` (resources, namespaces, scopes, nested blocks, concerns,
+//! shallow nesting); the prefixes a FastAPI or Flask program includes a router or blueprint
+//! under, and the mount of a FastAPI sub-application; the paths an Express or Koa program
+//! mounts a router at (nested routers, routers a factory returns), a Hono application's
+//! `route` mounts and base paths, a Fastify plugin's registrations (and autoload); a NestJS
+//! handler's controller, global prefix, version and RouterModule path; and the `[Route]` of an
+//! ASP.NET controller declared on another part of a partial class or on its base class.
+//! `conventions::route` asks here when the declaration next to the handler is missing, or is
+//! only the end of the route.
 //!
 //! Every search is bounded (dependency, build, test, migration and example directories are
 //! skipped; files, depth and sizes are capped), because it runs for each candidate on real

@@ -412,8 +412,9 @@ pub(crate) fn join_route(prefix: &str, path: &str) -> String {
 
 /// The route of the handler that holds `line` of `file`, by its framework's own declaration:
 /// (method, route). The declaration next to the handler, completed by what other files add
-/// (`route_files`: the prefix a router is included or mounted under, Django's url confs, Rails'
-/// routes file, a partial controller's `[Route]`). `None` when the declaration is not where the
+/// (`route_files`: the prefix a router, sub-application or plugin is included, mounted or
+/// registered under, Django's url confs, Rails' routes file, a NestJS application's prefix, a
+/// partial controller's `[Route]`). `None` when the declaration is not where the
 /// convention puts it, or the mapping is not certain, for the model to recover.
 pub fn route(root: &Path, file: &str, line: usize) -> Option<(String, String)> {
     let text = std::fs::read_to_string(root.join(file)).ok()?;
