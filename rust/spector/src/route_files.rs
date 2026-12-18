@@ -1677,6 +1677,210 @@ fn script_value(tree: &Tree, text: &str, expression: &str, depth: usize) -> Resu
     }
 }
 
+/// What a mount (or a registration) of another file is looked for: `name` of `file` (a router,
+/// a factory, a plugin; `DEFAULT_EXPORT` for an anonymous default export), with whether it is
+/// known to be the module's default export.
+struct Sought<'t> {
+    file: &'t str,
+    text: &'t str,
+    name: &'t str,
+    default: bool,
+    /// What the module exports as its default (`default_export`).
+    exported: Option<String>,
+}
+
+/// True when `argument`, written in `other` (whose `bindings` name `sought.file`'s exports), is
+/// what is sought: `name` (same file), `require('./x')`, `require('./x').member`,
+/// `import('./x')`, an imported `name`, `name.member`.
+fn refers_to(tree: &Tree, base: &str, other: &str, bindings: &[(String, Binding)], sought: &Sought, argument: &str) -> bool {
+    let argument = argument.trim();
+    let receiver = sought.name;
+    if other == sought.file {
+        return argument == receiver;
+    }
+    let loader = ["require(", "import("].into_iter().find(|loader| argument.starts_with(loader));
+    let (head, member) = match loader {
+        Some(loader) => match closing(argument, loader.len() - 1, Syntax::Script) {
+            Some(close) => (&argument[..=close], argument[close + 1..].strip_prefix('.')),
+            None => return false,
+        },
+        None => match argument.split_once('.') {
+            Some((head, member)) => (head, Some(member)),
+            None => (argument, None),
+        },
+    };
+    // The module's default export is the one sought (or the file says nothing else).
+    let default = || sought.default || receiver == DEFAULT_EXPORT || sought.exported.as_deref().is_none_or(|name| name == receiver);
+    if let Some(inner) = loader.and_then(|loader| head.strip_prefix(loader)).and_then(|rest| rest.strip_suffix(')')) {
+        if !literal(inner, Syntax::Script).is_some_and(|specifier| script_resolve(tree.root, base, other, &specifier).as_deref() == Some(sought.file)) {
+            return false;
+        }
+        return match member {
+            None | Some("default") => default(),
+            Some(member) => exports_as(sought.text, member, receiver),
+        };
+    }
+    bindings.iter().filter(|(local, _)| local == head).any(|(_, binding)| match (binding, member) {
+        (Binding::Default, None) | (Binding::Default | Binding::Namespace, Some("default")) => default(),
+        (Binding::Default | Binding::Namespace, Some(member)) => exports_as(sought.text, member, receiver),
+        (Binding::Named(name), None) => exports_as(sought.text, name, receiver),
+        _ => false,
+    })
+}
+
+/// The function a call expression calls (`createApiRouter` in `createApiRouter()`,
+/// `require('./api')` in `require('./api')(deps)`); `None` when the text is no call.
+fn callee(expression: &str) -> Option<&str> {
+    let expression = expression.trim();
+    let bytes = expression.as_bytes();
+    if bytes.last() != Some(&b')') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let open = (0..bytes.len()).rev().find(|index| {
+        match bytes[*index] {
+            b')' => depth += 1,
+            b'(' => depth -= 1,
+            _ => {}
+        }
+        depth == 0
+    })?;
+    let callee = expression[..open].trim_end();
+    let plain = !callee.is_empty() && callee.bytes().all(|byte| is_ident(byte) || byte == b'.');
+    let loaded = ["require(", "import("].iter().any(|loader| callee.starts_with(loader)) && callee.ends_with(')');
+    (plain || loaded).then_some(callee)
+}
+
+/// A function of a script.
+struct ScriptFunction {
+    /// Where its expression starts (`async`, `function`, its parameters).
+    start: usize,
+    /// The braces of its body.
+    open: usize,
+    close: usize,
+    /// The name it is declared with (`function name(`, a method).
+    name: Option<String>,
+}
+
+/// The functions whose bodies hold the offset `at` of `text` (comments blanked), innermost first.
+fn enclosing_functions(text: &str, at: usize) -> Vec<ScriptFunction> {
+    let bytes = text.as_bytes();
+    let mut open = Vec::new();
+    let mut parentheses = HashMap::new();
+    let mut index = 0;
+    while index < at.min(bytes.len()) {
+        if let Some(end) = literal_end(bytes, index, Syntax::Script) {
+            index = end;
+            continue;
+        }
+        match bytes[index] {
+            b'(' | b'[' | b'{' => open.push(index),
+            b')' | b']' | b'}' => {
+                if let Some(start) = open.pop() {
+                    if bytes[index] == b')' {
+                        parentheses.insert(index, start);
+                    }
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    open.iter().rev().filter(|brace| bytes[**brace] == b'{').filter_map(|brace| function_at(text, *brace, &parentheses)).collect()
+}
+
+/// The function whose body is the brace at `brace`, when it is one: `function name(…) {`,
+/// `(…) => {`, `async x => {`, `name(…) {` (a method), with a TypeScript return type or not.
+fn function_at(text: &str, brace: usize, parentheses: &HashMap<usize, usize>) -> Option<ScriptFunction> {
+    let before = text[..brace].trim_end();
+    let (head, arrow) = match before.strip_suffix("=>") {
+        Some(rest) => (rest.trim_end(), true),
+        None => (before, false),
+    };
+    let trailing = head.len() - head.bytes().rev().take_while(|byte| is_ident(*byte)).count();
+    if arrow && trailing < head.len() && !head[..trailing].trim_end().ends_with(':') {
+        // `x => {`, `async x => {`.
+        let lead = head[..trailing].trim_end();
+        let start = if lead.ends_with("async") { lead.len() - 5 } else { trailing };
+        return Some(ScriptFunction { start, open: brace, close: closing(text, brace, Syntax::Script).unwrap_or(text.len()), name: None });
+    }
+    // The parameters' closing parenthesis, past a return type (`): Promise<Router> {`).
+    let close = if head.ends_with(')') {
+        head.len() - 1
+    } else {
+        let close = head.rfind(')')?;
+        let between = head[close + 1..].trim_start();
+        if !between.starts_with(':') || between.contains([';', '{', '}', '=']) {
+            return None;
+        }
+        close
+    };
+    let open = *parentheses.get(&close)?;
+    let lead = text[..open].trim_end();
+    let word_start = lead.len() - lead.bytes().rev().take_while(|byte| is_ident(*byte)).count();
+    let word = &lead[word_start..];
+    let async_before = |at: usize| {
+        let before = text[..at].trim_end();
+        if before.ends_with("async") && !before[..before.len() - 5].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$') {
+            before.len() - 5
+        } else {
+            at
+        }
+    };
+    let body_close = closing(text, brace, Syntax::Script).unwrap_or(text.len());
+    if arrow {
+        let start = if word == "async" { word_start } else { open };
+        return Some(ScriptFunction { start, open: brace, close: body_close, name: None });
+    }
+    match word {
+        "" | "if" | "for" | "while" | "switch" | "catch" | "with" | "return" => None,
+        "function" => Some(ScriptFunction { start: async_before(word_start), open: brace, close: body_close, name: None }),
+        name => {
+            let before = lead[..word_start].trim_end();
+            let declared = before.strip_suffix('*').unwrap_or(before).trim_end();
+            let start = if declared.ends_with("function") { async_before(declared.len() - "function".len()) } else { async_before(word_start) };
+            Some(ScriptFunction { start, open: brace, close: body_close, name: Some(name.to_string()) })
+        }
+    }
+}
+
+/// How other code names a function: its name (declared, or the variable or export it is
+/// assigned to), and whether it is its module's default export.
+struct Identity {
+    name: Option<String>,
+    default: bool,
+}
+
+fn function_identity(text: &str, function: &ScriptFunction) -> Identity {
+    let before = text[..function.start].trim_end();
+    let compact: String = before.chars().rev().take(40).filter(|c| !c.is_whitespace()).collect::<Vec<_>>().into_iter().rev().collect();
+    let default = compact.ends_with("exportdefault") || compact.ends_with("module.exports=");
+    if function.name.is_some() || default {
+        return Identity { name: function.name.clone(), default };
+    }
+    // Assigned: `const name = …`, `exports.name = …`, `module.exports.name = …`.
+    let Some(left) = before.strip_suffix('=').filter(|left| !left.ends_with(['=', '!', '<', '>'])) else {
+        return Identity { name: None, default: false };
+    };
+    let statement = left.rsplit(['\n', ';', '{', '}']).next().unwrap_or(left).trim();
+    let declared = ["const ", "let ", "var "].iter().find_map(|keyword| statement.split_once(keyword).map(|(_, rest)| rest));
+    let name = match declared {
+        Some(rest) => rest.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).next().unwrap_or_default(),
+        None => statement.strip_prefix("module.exports.").or(statement.strip_prefix("exports.")).unwrap_or_default().trim(),
+    };
+    let name = (!name.is_empty() && name.bytes().all(is_ident)).then(|| name.to_string());
+    Identity { name, default: false }
+}
+
+/// True when `body` returns the variable `name` (`return router;`).
+fn returns(body: &str, name: &str) -> bool {
+    body.match_indices("return").any(|(at, _)| {
+        let rest = body[at + 6..].trim_start();
+        rest.strip_prefix(name).is_some_and(|after| !after.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$'))
+            && (at == 0 || !is_ident(body.as_bytes()[at - 1]))
+    })
+}
+
 fn script_prefixes_in(tree: &Tree, base: &str, file: &str, receiver: &str, depth: usize, visited: &mut HashSet<(String, String)>) -> Result<Option<Vec<String>>, ()> {
     if depth > MAX_NESTING || !visited.insert((file.to_string(), receiver.to_string())) {
         return Ok(None);
@@ -1708,7 +1912,20 @@ fn script_prefixes_in(tree: &Tree, base: &str, file: &str, receiver: &str, depth
         .or_else(|| calls(&text, &["prefix"], Syntax::Script).into_iter().find(|call| call.receiver == receiver).map(|call| script_value(tree, &text, call.args, 0)))
         .transpose()?
         .unwrap_or_default();
-    let exported = default_export(&text);
+    // A router a function makes and returns (a factory, `createApiRouter()`): it is mounted where
+    // that function is called.
+    let factory = enclosing_functions(&text, offset_in(&text, made))
+        .into_iter()
+        .next()
+        .filter(|function| returns(&text[function.open..=function.close.min(text.len() - 1)], receiver))
+        .map(|function| function_identity(&text, &function));
+    let sought = match &factory {
+        Some(identity) => Sought { file, text: &text, name: identity.name.as_deref().unwrap_or(DEFAULT_EXPORT), default: identity.default, exported: default_export(&text) },
+        None => Sought { file, text: &text, name: receiver, default: false, exported: default_export(&text) },
+    };
+    if factory.as_ref().is_some_and(|identity| identity.name.is_none() && !identity.default) {
+        return Err(());
+    }
     let stem = Path::new(file).file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
     let named = if stem == "index" { Path::new(file).parent().and_then(Path::file_name).map(|name| name.to_string_lossy().into_owned()).unwrap_or_default() } else { stem };
     let mut prefixes = Vec::new();
@@ -1718,42 +1935,27 @@ fn script_prefixes_in(tree: &Tree, base: &str, file: &str, receiver: &str, depth
             continue;
         }
         let bindings = if same { Vec::new() } else { script_bindings(tree.root, base, &other, &other_text, file) };
-        // True when an argument of `use` is the router.
+        // True when an argument of `use` is the router (or a call of its factory).
         let mounts = |argument: &str| -> bool {
             let argument = argument.trim();
             let argument = [".routes()", ".middleware()", ".allowedMethods()"].iter().find_map(|call| argument.strip_suffix(call)).unwrap_or(argument);
-            if same {
-                return argument == receiver;
+            if same && argument == receiver {
+                return true;
             }
-            // `require('./x')`, `require('./x').member`, `name`, `name.member`.
-            let (head, member) = if argument.starts_with("require(") {
-                match closing(argument, 7, Syntax::Script) {
-                    Some(close) => (&argument[..=close], argument[close + 1..].strip_prefix('.')),
+            let argument = if factory.is_some() {
+                // `createApiRouter(deps)`, or a variable assigned one (`const api = createApiRouter()`).
+                let assigned = || {
+                    let value = script_assignment(&other_text, argument).filter(|_| argument.bytes().all(is_ident))?.trim();
+                    callee(value.strip_prefix("await ").unwrap_or(value))
+                };
+                match callee(argument).or_else(assigned) {
+                    Some(callee) => callee,
                     None => return false,
                 }
             } else {
-                match argument.split_once('.') {
-                    Some((head, member)) => (head, Some(member)),
-                    None => (argument, None),
-                }
+                argument
             };
-            // The module's default export is the router (or the file says nothing else).
-            let default = || receiver == DEFAULT_EXPORT || exported.as_deref().is_none_or(|name| name == receiver);
-            if let Some(inner) = head.strip_prefix("require(").and_then(|rest| rest.strip_suffix(')')) {
-                if !literal(inner, Syntax::Script).is_some_and(|specifier| script_resolve(tree.root, base, &other, &specifier).as_deref() == Some(file)) {
-                    return false;
-                }
-                return match member {
-                    None | Some("default") => default(),
-                    Some(member) => exports_as(&text, member, receiver),
-                };
-            }
-            bindings.iter().filter(|(local, _)| local == head).any(|(_, binding)| match (binding, member) {
-                (Binding::Default, None) | (Binding::Default | Binding::Namespace, Some("default")) => default(),
-                (Binding::Default | Binding::Namespace, Some(member)) => exports_as(&text, member, receiver),
-                (Binding::Named(name), None) => exports_as(&text, name, receiver),
-                _ => false,
-            })
+            refers_to(tree, base, &other, &bindings, &sought, argument)
         };
         for call in calls(&other_text, &["use"], Syntax::Script) {
             // `app.use(…)`, or a link of a chain (`Router().use(a).use(b)`) whose owner is named.
@@ -1779,6 +1981,11 @@ fn script_prefixes_in(tree: &Tree, base: &str, file: &str, receiver: &str, depth
         }
     }
     if prefixes.is_empty() {
+        // A factory's router is served where its result is mounted: when no mount is found,
+        // where is not known.
+        if factory.is_some() {
+            return Err(());
+        }
         prefixes.push(own);
     }
     Ok(Some(prefixes))
@@ -2615,6 +2822,34 @@ mod tests {
         for directory in [root, es, koa] {
             let _ = std::fs::remove_dir_all(directory);
         }
+    }
+
+    #[test]
+    fn routers_made_by_a_factory_are_served_where_its_result_is_mounted() {
+        let root = crate::util::temp_dir("spector-express-factory").unwrap();
+        write(&root, "package.json", "{}");
+        // A named factory imported and called in the mount.
+        write(
+            &root,
+            "src/server/index.ts",
+            "import express from 'express';\nimport { createApiRouter } from './api';\nimport makeUsers from './users';\nconst app = express();\napp.use(express.json());\napp.use('/api', createApiRouter());\nconst users = makeUsers(db);\napp.use('/users', users);\napp.use('/v1', require('./legacy')({ db }));\n",
+        );
+        write(
+            &root,
+            "src/server/api.ts",
+            "import { Router } from 'express';\n\nexport function createApiRouter(): Router {\n  const router = Router();\n  router.post('/settings/test-alert', async (req, res) => {\n    await fetch(req.body.url);\n  });\n  return router;\n}\n",
+        );
+        // A default-exported factory whose result is held in a variable, then mounted.
+        write(&root, "src/server/users.ts", "import express from 'express';\n\nexport default function makeUsers(db) {\n  const router = express.Router();\n  router.get('/:id/avatar', (req, res) => {\n    res.send(fs.readFileSync(req.query.path));\n  });\n  return router;\n}\n");
+        // A CommonJS factory called where it is required.
+        write(&root, "src/server/legacy.js", "const express = require('express');\nmodule.exports = (deps) => {\n  const router = express.Router();\n  router.get('/run', (req, res) => {\n    exec(req.query.cmd);\n  });\n  return router;\n};\n");
+        // A factory no file mounts: where it is served is not known.
+        write(&root, "src/server/orphan.ts", "import { Router } from 'express';\nexport function makeOrphan() {\n  const router = Router();\n  router.get('/x', (req, res) => res.send(readFileSync(req.query.f)));\n  return router;\n}\n");
+        assert_eq!(route_at(&root, "src/server/api.ts", "fetch(req.body.url)"), pair("POST", "/api/settings/test-alert"));
+        assert_eq!(route_at(&root, "src/server/users.ts", "readFileSync"), pair("GET", "/users/:id/avatar"));
+        assert_eq!(route_at(&root, "src/server/legacy.js", "exec("), pair("GET", "/v1/run"));
+        assert_eq!(route_at(&root, "src/server/orphan.ts", "readFileSync"), None);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
