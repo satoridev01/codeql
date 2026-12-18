@@ -1109,8 +1109,20 @@ fn plan_input(site: &SourceSite, steps: &[Step], sources: &mut Sources, numbers:
         return Err("the name of the tainted request input could not be recovered from the handler".to_string());
     }
 
+    let siblings = sibling_inputs(&site.params);
+    Ok(InputPlan { location, names, position, siblings, encoding: None, prefix: None })
+}
+
+/// The other inputs a handler's parameters take, each required field of a body, query or form
+/// it extracts; and for one that reads a multipart body, a file part (`file`): without a
+/// multipart body the framework refuses the request before the handler runs (axum answers
+/// "Invalid `boundary` for `multipart/form-data` request" to one with no such content type).
+fn sibling_inputs(params: &[crate::routes::ParamInfo]) -> Vec<Sibling> {
     let mut siblings: Vec<Sibling> = Vec::new();
-    for other in &site.params {
+    for other in params {
+        if other.extractor == Extractor::Multipart && !siblings.iter().any(|known| known.location == InputLocation::Multipart) {
+            siblings.push(Sibling { location: InputLocation::Multipart, name: "file".to_string(), ty: "Multipart".to_string(), value: None });
+        }
         let Ok(other_location) = location_of(&other.extractor) else { continue };
         for field in &other.fields {
             if !field.optional && !siblings.iter().any(|known| known.name == field.name && known.location == other_location) {
@@ -1118,7 +1130,7 @@ fn plan_input(site: &SourceSite, steps: &[Step], sources: &mut Sources, numbers:
             }
         }
     }
-    Ok(InputPlan { location, names, position, siblings, encoding: None, prefix: None })
+    siblings
 }
 
 /// The handler parameter that authenticates the caller, by its type: an extractor that
@@ -1328,6 +1340,57 @@ pub fn benign_value(ty: &str) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_handler_that_reads_a_multipart_body_is_sent_one() {
+        // aboooo12/dropboard: `upload(State(app), Path(board), mut mp: Multipart)`, attacked
+        // through `board`. Sent without a multipart body, axum refused every request with
+        // "Invalid `boundary` for `multipart/form-data` request" before the handler ran.
+        let param = |index: usize, extractor: Extractor, inner: &str| crate::routes::ParamInfo {
+            index,
+            bindings: Vec::new(),
+            extractor,
+            inner_type: inner.to_string(),
+            fields: Vec::new(),
+            tuple_arity: None,
+        };
+        let params = [param(0, Extractor::State, "Shared"), param(1, Extractor::Path, "String"), param(2, Extractor::Multipart, "")];
+        let siblings = sibling_inputs(&params);
+        assert_eq!(siblings, vec![Sibling { location: InputLocation::Multipart, name: "file".to_string(), ty: "Multipart".to_string(), value: None }]);
+        let plan = InputPlan { location: InputLocation::Path, names: Vec::new(), position: Some(0), siblings, encoding: None, prefix: None };
+        let mut upload = Candidate {
+            class: "path-traversal".to_string(),
+            cwe: "CWE-22".to_string(),
+            severity: Severity::High,
+            confidence: "proven-flow".to_string(),
+            analyzer: crate::model::Analyzer { name: "codeql".to_string(), version: None, rule: "rust/path-injection".to_string() },
+            file: "src/api.rs".to_string(),
+            function: Some("upload".to_string()),
+            source: crate::model::Source { kind: "http".to_string(), expr: "board".to_string(), name: None, file: "src/api.rs".to_string(), line: 1, col: 1 },
+            sink: crate::model::Sink { file: "src/api.rs".to_string(), api: "tokio::fs::create_dir_all::create_dir_all".to_string(), arg: None, line: 2, col: 1 },
+            entry: Entry { kind: "http".to_string(), method: Some("POST".to_string()), route: Some("/api/boards/{id}/upload".to_string()), file: None, line: None, tool: None },
+            auth: "none-detected".to_string(),
+            trace: Vec::new(),
+            fingerprint: "rss1-test".to_string(),
+            title: String::new(),
+            description: String::new(),
+            remediation: String::new(),
+            entry_alternatives: Vec::new(),
+            input: Some(plan),
+            undrivable: None,
+            security_severity: None,
+        };
+        let spec = crate::exploit::place(&upload, 0, "../x", false).unwrap();
+        assert_eq!(spec.path, "/api/boards/..%2Fx/upload");
+        let content_type = spec.headers.iter().find(|(key, _)| key == "Content-Type").map(|(_, value)| value.clone()).unwrap();
+        let boundary = content_type.strip_prefix("multipart/form-data; boundary=").unwrap();
+        let body = spec.body.unwrap();
+        assert!(body.starts_with(&format!("--{boundary}\r\n")) && body.ends_with(&format!("--{boundary}--\r\n")), "{body}");
+        assert!(body.contains("Content-Disposition: form-data; name=\"file\"; filename=\"spector.txt\""), "{body}");
+        // A handler without one is sent no body.
+        upload.input.as_mut().unwrap().siblings = sibling_inputs(&params[..2]);
+        assert!(crate::exploit::place(&upload, 0, "../x", false).unwrap().body.is_none());
+    }
 
     #[test]
     fn an_authenticating_extractor_is_recognized() {
