@@ -30,6 +30,7 @@ const FILES: &[(&str, &str)] = controller_files![
     "controller.py",
     "discover.py",
     "github.py",
+    "languages.py",
     "peer_review.py",
     "pipeline.py",
     "prefilter.py",
