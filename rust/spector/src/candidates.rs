@@ -384,38 +384,58 @@ fn candidate(
                     (first, first_text.clone(), location)
                 }
             };
+            let mut location = location;
             let mut guess = request_input_name(&expr);
+            // A read through the request object whose first literal is not the key: a cookie or a
+            // header by name (`request.COOKIES.get("token")`, `request.headers["X-Token"]`), or a
+            // whole collection a method is called on (`request.body.decode('utf-8')`).
+            match request_chain(&expr) {
+                Some((Some(kind), key, true)) => {
+                    location = kind;
+                    guess = key;
+                }
+                Some((None, key, true)) if COLLECTIONS.contains(&key.as_str()) => guess = key,
+                _ => {}
+            }
+            // A source that is a collection sent elsewhere than in the query (`req.cookies`).
+            if let Some(kind) = collection_kind(&guess) {
+                location = kind;
+            }
             // `req.query[name]`: a collection indexed by a variable, which the source holds itself.
             let indexed = expr.rsplit_once('[').and_then(|(collection, rest)| {
                 let collection = request_input_name(collection);
-                COLLECTIONS.contains(&collection.as_str()).then(|| key_after(&format!("[{rest}")))?
+                if !COLLECTIONS.contains(&collection.as_str()) {
+                    return None;
+                }
+                key_after(&format!("[{rest}")).map(|(key, literal)| (collection_kind(&collection), key, literal))
             });
             let read = if COLLECTIONS.contains(&guess.as_str()) {
-                // The source is the collection (Ruby's `params`, `req.query`): the key is read
-                // right after it on the line (`params[:name]`, `req.query.name`).
-                sources.after(&step.location).as_deref().and_then(key_after)
+                // The source is the collection (Ruby's `params`, `req.query`, `request.COOKIES`): the
+                // key is read right after it on the line (`params[:name]`, `req.query.name`,
+                // `.get("token")`), past the collections in between.
+                sources.after(&step.location).as_deref().and_then(collection_read)
             } else {
                 indexed
             };
-            {
-                match read {
-                    Some((key, true)) => guess = key,
-                    Some((variable, false)) => {
-                        // A helper reading the key it was given (`req.query[name]` in
-                        // `param(req, name)`): the literal is at the call, a later step.
-                        let called = steps
-                            .iter()
-                            .skip_while(|later| !std::ptr::eq(*later, step))
-                            .skip(1)
-                            .find_map(|later| call_literal(&sources.snippet(&later.location)?));
-                        guess = called.unwrap_or(variable);
-                    }
-                    None => {}
+            if let Some((kind, key, literal)) = read {
+                if let Some(kind) = kind {
+                    location = kind;
+                }
+                if literal {
+                    guess = key;
+                } else {
+                    // A helper reading the key it was given (`req.query[name]` in
+                    // `param(req, name)`): the literal is at the call, a later step.
+                    let called = steps
+                        .iter()
+                        .skip_while(|later| !std::ptr::eq(*later, step))
+                        .skip(1)
+                        .find_map(|later| call_literal(&sources.snippet(&later.location)?));
+                    guess = called.unwrap_or(key);
                 }
             }
             // A NestJS handler's parameter: its decorator says where the input goes, and its name
             // when it gives one (`@Query('q') q`, `@Param('id') id`); `@Body() dto` is the whole body.
-            let mut location = location;
             let mut whole = COLLECTIONS.contains(&guess.as_str());
             let script = [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"].iter().any(|extension| step.location.file.ends_with(extension));
             let decorated = script
@@ -432,26 +452,76 @@ fn candidate(
                     guess = named;
                 }
             }
+            let python = step.location.file.ends_with(".py");
+            // The collection a field is read from, for a Python body the handler parses itself.
+            let mut collection = guess.clone();
             if whole {
                 // Still the whole collection (`request.body`): the field a later step of the flow
-                // takes from it (`{ hlsUrl } = request.body`, `data["url"]`, `body.url`).
+                // takes from it (`{ hlsUrl } = request.body`, `data["url"]`, `body.url`,
+                // `request.COOKIES.get("token")`); a whole request object is first narrowed to the
+                // collection a later step reads of it (`request.body`, `request.COOKIES`).
                 let line = sources.line(&step.location).unwrap_or_default();
-                if let Some(field) = steps
+                let later: Vec<(String, Option<String>)> = steps
                     .iter()
                     .skip_while(|later| !std::ptr::eq(*later, step))
                     .skip(1)
                     .take(8)
-                    .find_map(|later| field_read(&sources.snippet(&later.location)?, &line))
-                {
-                    guess = field;
+                    .filter_map(|later| Some((sources.snippet(&later.location)?, sources.after(&later.location))))
+                    .collect();
+                for (text, after) in &later {
+                    if let Some((kind, field)) = field_read(text, &line) {
+                        collection = guess.clone();
+                        guess = field;
+                        if let Some(kind) = kind {
+                            location = kind;
+                        }
+                        break;
+                    }
+                    if guess == "request" || guess == "req" {
+                        if let Some((kind, narrowed, _)) = request_chain(text).filter(|(_, key, literal)| *literal && COLLECTIONS.contains(&key.as_str())) {
+                            location = kind.or_else(|| collection_location(text, &step.location.file)).unwrap_or(location);
+                            guess = narrowed;
+                            // The key read right after it on its line (`.get("token")`).
+                            if let Some((kind, key, true)) = after.as_deref().and_then(collection_read).filter(|(_, key, _)| !COLLECTIONS.contains(&key.as_str())) {
+                                collection = guess.clone();
+                                guess = key;
+                                if let Some(kind) = kind {
+                                    location = kind;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Bytes read by key were parsed by the handler first: JSON when the flow says so.
+                if python && collection == "body" && guess != "body" && location != InputLocation::Cookie && location != InputLocation::Header {
+                    let parsed_json = later.iter().any(|(text, _)| text.to_ascii_lowercase().contains("json"));
+                    location = if parsed_json { InputLocation::Json } else { InputLocation::Form };
                 }
             }
+            if location == InputLocation::Header {
+                guess = header_name(&guess);
+            }
             entry = Entry { kind: "request".to_string(), ..Entry::default() };
-            input = Some(InputPlan { location, names: vec![guess.clone()], position: None, siblings: Vec::new(), encoding: None, prefix: None });
+            // The whole request object, or the whole of its cookies or headers, with no read of a
+            // named one: no input to send is known (it would go as `?request=`).
+            let unnamed = COLLECTIONS.contains(&guess.as_str())
+                && (guess == "request" || guess == "req" || matches!(location, InputLocation::Cookie | InputLocation::Header));
+            if unnamed {
+                undrivable = undrivable.or(Some(format!(
+                    "the source is the {} as a whole, and no read of a named input from it was found in the flow, so the request that carries the value is not known",
+                    if guess == "request" || guess == "req" { "request object".to_string() } else { format!("request's {guess}") }
+                )));
+            } else if python && guess == "body" {
+                // A Django view that reads the raw body (`request.body`): the value is the body.
+                input = Some(InputPlan { location: InputLocation::Body, names: Vec::new(), position: None, siblings: Vec::new(), encoding: None, prefix: None });
+            } else {
+                input = Some(InputPlan { location, names: vec![guess.clone()], position: None, siblings: Vec::new(), encoding: None, prefix: None });
+            }
             Source {
                 kind: "http".to_string(),
                 expr,
-                name: Some(guess),
+                name: input.as_ref().and_then(|plan: &InputPlan| plan.names.first().cloned()),
                 file: step.location.file.clone(),
                 line: step.location.line,
                 col: step.location.col,
@@ -797,25 +867,33 @@ fn request_accessor(text: &str) -> Option<InputLocation> {
     let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
     if has(&[".files", "FILES", "IFormFile", "UploadFile", "multipart"]) {
         Some(InputLocation::Multipart)
+    } else if has(COOKIE_READS) {
+        Some(InputLocation::Cookie)
     } else if has(&[".form", ".POST", "request.body", "req.body"]) {
         Some(InputLocation::Form)
     } else if has(&[".json", "get_json", ".data["]) {
         Some(InputLocation::Json)
     } else if has(&[".headers", ".META"]) {
         Some(InputLocation::Header)
-    } else if has(&[".args", ".GET", ".query", ".values", "query_params", ".params", ".cookies"]) {
+    } else if has(&[".args", ".GET", ".query", ".values", "query_params", ".params"]) {
         Some(InputLocation::Query)
     } else {
         None
     }
 }
 
+/// Reads of a request's cookies (Flask's and Express's `.cookies`, Django's `.COOKIES`,
+/// `.signedCookies`, ASP.NET's `.Cookies`).
+const COOKIE_READS: &[&str] = &[".cookies", ".COOKIES", ".signedCookies", ".Cookies"];
+
 /// Where a whole collection of a request's inputs is sent, by its name alone (`request.body`,
 /// `req.query`, Flask's `request.form`): a JavaScript body is JSON.
 fn collection_location(text: &str, file: &str) -> Option<InputLocation> {
     let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
     let javascript = [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx"].iter().any(|extension| file.ends_with(extension));
-    if has(&["req.body", "request.body", "ctx.request.body"]) {
+    if has(COOKIE_READS) {
+        Some(InputLocation::Cookie)
+    } else if has(&["req.body", "request.body", "ctx.request.body"]) {
         Some(if javascript { InputLocation::Json } else { InputLocation::Form })
     } else if has(&[".form", ".POST"]) {
         Some(InputLocation::Form)
@@ -823,7 +901,7 @@ fn collection_location(text: &str, file: &str) -> Option<InputLocation> {
         Some(InputLocation::Json)
     } else if has(&[".headers", ".META"]) {
         Some(InputLocation::Header)
-    } else if has(&[".args", ".GET", ".query", ".values", "query_params", ".params", ".cookies"]) {
+    } else if has(&[".args", ".GET", ".query", ".values", "query_params", ".params"]) {
         Some(InputLocation::Query)
     } else {
         None
@@ -832,8 +910,10 @@ fn collection_location(text: &str, file: &str) -> Option<InputLocation> {
 
 /// The field a later step of the flow reads from a collection: a name destructured from it on
 /// `line` (`const { hlsUrl } = request.body` and then the step `hlsUrl`), or a key written out
-/// after a value (`data["url"]`, `data.get("url")`, `body.url`).
-fn field_read(text: &str, line: &str) -> Option<String> {
+/// after a value (`data["url"]`, `data.get("url")`, `body.url`, past the collections it goes
+/// through: `request.COOKIES.get("token")`); with where the last of those collections is sent
+/// when that is not where the source said (a cookie, a header).
+fn field_read(text: &str, line: &str) -> Option<(Option<InputLocation>, String)> {
     let text = text.trim();
     let identifier = |value: &str| !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
     if identifier(text) {
@@ -844,17 +924,84 @@ fn field_read(text: &str, line: &str) -> Option<String> {
             .split(',')
             .map(|name| name.split(':').next().unwrap_or_default().split('=').next().unwrap_or_default().trim())
             .any(|name| name == text)
-            .then(|| text.to_string());
+            .then(|| (None, text.to_string()));
     }
     let start = text.find(|c: char| c == '[' || c == '.' || c == '?')?;
-    let (key, literal) = key_after(&text[start..])?;
-    (literal && !COLLECTIONS.contains(&key.as_str())).then_some(key)
+    let (kind, key, literal) = collection_read(&text[start..])?;
+    (literal && !COLLECTIONS.contains(&key.as_str())).then_some((kind, key))
 }
 
 /// Names of a request's whole collections of inputs: a source that is one of them names no input.
 const COLLECTIONS: &[&str] = &[
-    "params", "args", "form", "query", "body", "json", "values", "data", "GET", "POST", "Query", "Form", "request", "req", "q",
+    "params", "args", "form", "query", "body", "json", "values", "data", "GET", "POST", "Query", "Form", "request", "req", "q", "query_params",
+    "cookies", "COOKIES", "signedCookies", "Cookies", "headers", "Headers", "META",
 ];
+
+/// Where the inputs of a collection go when not where its source's text says: a request's
+/// cookies are sent in the `Cookie` header, its headers as headers.
+fn collection_kind(collection: &str) -> Option<InputLocation> {
+    match collection {
+        "cookies" | "COOKIES" | "signedCookies" | "Cookies" => Some(InputLocation::Cookie),
+        "headers" | "Headers" | "META" => Some(InputLocation::Header),
+        _ => None,
+    }
+}
+
+/// The key a chain of reads takes from a request's collections (`.COOKIES.get("token")`,
+/// `.headers["x-token"]`, `.GET.get("q")`, `.cookies.token`): the key after the collections it
+/// goes through, with where the last of them is sent (`collection_kind`) and whether the key is
+/// written out; the last collection itself when no key follows it (`.body.decode('utf-8')`).
+fn collection_read(rest: &str) -> Option<(Option<InputLocation>, String, bool)> {
+    let mut rest = rest;
+    let mut kind = None;
+    let mut passed = None;
+    for _ in 0..4 {
+        let Some((key, literal)) = key_after(rest) else { break };
+        // A collection read as a property: the key is read from it next.
+        let trimmed = rest.trim_start();
+        let property = trimmed.strip_prefix("?.").or_else(|| trimmed.strip_prefix('.'));
+        match property.and_then(|after| after.strip_prefix(key.as_str())) {
+            Some(after) if literal && COLLECTIONS.contains(&key.as_str()) && !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') => {
+                kind = collection_kind(&key).or(kind);
+                passed = Some(key);
+                rest = after;
+            }
+            _ => return Some((kind, key, literal)),
+        }
+    }
+    passed.map(|collection| (kind, collection, true))
+}
+
+/// The chain of reads that follows the request object in `expr` (`request.COOKIES.get("token")`,
+/// `self.request.headers["X"]`, `req.cookies.token`), read by `collection_read`.
+fn request_chain(expr: &str) -> Option<(Option<InputLocation>, String, bool)> {
+    let bytes = expr.as_bytes();
+    let word = |at: usize, name: &str| {
+        expr[at..].starts_with(name)
+            && (at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_'))
+            && expr[at + name.len()..].starts_with(['.', '[', '?'])
+    };
+    let at = (0..expr.len()).find(|at| expr.is_char_boundary(*at) && (word(*at, "request") || word(*at, "req")))?;
+    let name = if word(at, "request") { "request" } else { "req" };
+    collection_read(&expr[at + name.len()..])
+}
+
+/// The header a server's name for it stands for: Django's `META` key `HTTP_X_API_KEY` is the
+/// header `X-Api-Key`; any other name is the header's own.
+fn header_name(name: &str) -> String {
+    match name.strip_prefix("HTTP_") {
+        Some(rest) => rest
+            .split('_')
+            .map(|part| {
+                let lower = part.to_ascii_lowercase();
+                let mut chars = lower.chars();
+                chars.next().map(|first| first.to_ascii_uppercase().to_string() + chars.as_str()).unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+            .join("-"),
+        None => name.to_string(),
+    }
+}
 
 /// The key read from a collection by the text that follows it: `[:name]`, `["name"]`,
 /// `.fetch(:name)`, `.get("name")`, `("name")`, or a property (`.name`); with whether it is
@@ -1588,6 +1735,7 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
 
     #[test]
     fn the_key_read_from_a_whole_collection_follows_it_on_the_line() {
+        let field = |text: &str, line: &str| field_read(text, line).map(|(_, field)| field);
         let key = |rest: &str| key_after(rest).map(|(key, literal)| format!("{key}{}", if literal { "" } else { " (variable)" }));
         assert_eq!(key("[:name].to_s))").as_deref(), Some("name"));
         assert_eq!(key("[\"file\"]").as_deref(), Some("file"));
@@ -1600,16 +1748,16 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         assert_eq!(call_literal("value === undefined ? \"\" : String(value)"), None);
         assert_eq!(call_literal("getParam(req, '', 'file')").as_deref(), Some("file"));
         assert_eq!(call_literal("value"), None);
-        assert_eq!(field_read("hlsUrl", "    const { hlsUrl, description } = request.body;").as_deref(), Some("hlsUrl"));
-        assert_eq!(field_read("alias", "const { url: alias } = req.body;"), None);
-        assert_eq!(field_read("url", "const { url: alias } = req.body;").as_deref(), Some("url"));
-        assert_eq!(field_read("data[\"target\"]", "").as_deref(), Some("target"));
-        assert_eq!(field_read("payload.get('url')", "").as_deref(), Some("url"));
-        assert_eq!(field_read("other", "const x = 1"), None);
-        assert_eq!(field_read("schema.parse(req.body)", ""), None, "a method, not a field");
-        assert_eq!(field_read("z.object({ url: z.string() })", ""), None);
-        assert_eq!(field_read("body.trim()", ""), None);
-        assert_eq!(field_read("body.url.trim()", "").as_deref(), Some("url"));
+        assert_eq!(field("hlsUrl", "    const { hlsUrl, description } = request.body;").as_deref(), Some("hlsUrl"));
+        assert_eq!(field("alias", "const { url: alias } = req.body;"), None);
+        assert_eq!(field("url", "const { url: alias } = req.body;").as_deref(), Some("url"));
+        assert_eq!(field("data[\"target\"]", "").as_deref(), Some("target"));
+        assert_eq!(field("payload.get('url')", "").as_deref(), Some("url"));
+        assert_eq!(field("other", "const x = 1"), None);
+        assert_eq!(field("schema.parse(req.body)", ""), None, "a method, not a field");
+        assert_eq!(field("z.object({ url: z.string() })", ""), None);
+        assert_eq!(field("body.trim()", ""), None);
+        assert_eq!(field("body.url.trim()", "").as_deref(), Some("url"));
         assert_eq!(collection_location("request.body", "src/server.js"), Some(InputLocation::Json));
         assert_eq!(collection_location("request.body", "app/views.py"), Some(InputLocation::Form));
         assert_eq!(collection_location("req.query", "a.ts"), Some(InputLocation::Query));
@@ -1629,6 +1777,120 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         assert_eq!(request_input_name("r.URL.Query().Get(\"name\")"), "name");
         assert_eq!(request_input_name("req.query.file"), "file");
         assert_eq!(request_input_name("c.Param('id')"), "id");
+    }
+
+    /// The candidates of a scan of one file whose results are given as (rule, sink, steps), each
+    /// a (line, text) located by that text on that line of `source`.
+    fn flow_candidates(file: &str, source: &str, results: &[(&str, (usize, &str), Vec<(usize, &str)>)]) -> Vec<Candidate> {
+        let root = util::temp_dir("spector-request-inputs").unwrap();
+        std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+        std::fs::write(root.join(file), source).unwrap();
+        let location = |(line, text): (usize, &str)| {
+            let row = source.lines().nth(line - 1).unwrap();
+            let start = row.find(text).unwrap_or_else(|| panic!("`{text}` is not on line {line}")) + 1;
+            format!(
+                "{{\"artifactLocation\": {{\"uri\": \"{file}\", \"uriBaseId\": \"%SRCROOT%\"}}, \"region\": {{\"startLine\": {line}, \"startColumn\": {start}, \"endColumn\": {}}}}}",
+                start + text.len()
+            )
+        };
+        let results: Vec<String> = results
+            .iter()
+            .map(|(rule, sink, steps)| {
+                let steps: Vec<String> = steps
+                    .iter()
+                    .map(|step| format!("{{\"location\": {{\"physicalLocation\": {}, \"message\": {{\"text\": {}}}}}}}", location(*step), serde_json::to_string(step.1).unwrap()))
+                    .collect();
+                format!(
+                    "{{\"ruleId\": \"{rule}\", \"message\": {{\"text\": \"depends on a [user-provided value](1).\"}}, \"locations\": [{{\"physicalLocation\": {}}}], \"codeFlows\": [{{\"threadFlows\": [{{\"locations\": [{}]}}]}}]}}",
+                    location(*sink),
+                    steps.join(", ")
+                )
+            })
+            .collect();
+        let sarif = format!("{{\"version\": \"2.1.0\", \"runs\": [{{\"tool\": {{\"driver\": {{\"name\": \"CodeQL\", \"rules\": []}}}}, \"results\": [{}]}}]}}", results.join(", "));
+        let candidates = build(&root, &sarif::parse(&sarif).unwrap(), &Project::load(&root)).candidates;
+        let _ = std::fs::remove_dir_all(root);
+        candidates
+    }
+
+    fn input_of(candidate: &Candidate) -> Option<(InputLocation, Vec<String>)> {
+        candidate.input.as_ref().map(|plan| (plan.location, plan.names.clone()))
+    }
+
+    #[test]
+    fn a_cookie_or_header_read_by_name_is_sent_there_and_a_whole_request_is_not_sent() {
+        let views = "import os\nfrom django.http import HttpResponse\n\n\ndef profile(request):\n    token = request.COOKIES.get(\"token\")\n    return HttpResponse(os.popen(\"echo \" + token).read())\n\n\ndef forwarded(request):\n    host = request.META.get(\"HTTP_X_FORWARDED_HOST\")\n    return HttpResponse(os.popen(\"ping \" + host).read())\n\n\ndef dump(request):\n    return HttpResponse(os.popen(request.get_full_path()).read())\n\n\ndef xxe_parse(request):\n    parser = make_parser()\n    doc = parseString(request.body.decode('utf-8'), parser=parser)\n    return HttpResponse(doc)\n\n\ndef load(request):\n    data = json.loads(request.body)\n    return HttpResponse(open(data[\"path\"]).read())\n";
+        let one = |rule: &str, sink: (usize, &str), steps: Vec<(usize, &str)>| flow_candidates("app/views.py", views, &[(rule, sink, steps)]).remove(0);
+        let cookie = Some((InputLocation::Cookie, vec!["token".to_string()]));
+        // From the view's `request`: the read of the cookie by name names it (it went as `?COOKIES=`).
+        let through_get = one(
+            "py/command-line-injection",
+            (7, "\"echo \" + token"),
+            vec![(5, "request"), (6, "request.COOKIES"), (6, "request.COOKIES.get(\"token\")"), (7, "token")],
+        );
+        assert_eq!(input_of(&through_get), cookie);
+        // The key right after the collection on its line.
+        let after = one("py/command-line-injection", (7, "\"echo \" + token"), vec![(5, "request"), (6, "request.COOKIES"), (7, "token")]);
+        assert_eq!(input_of(&after), cookie);
+        // A source that is the collection.
+        let collection = one("py/command-line-injection", (7, "\"echo \" + token"), vec![(6, "request.COOKIES"), (7, "token")]);
+        assert_eq!(input_of(&collection), cookie);
+        assert_eq!(collection.source.name.as_deref(), Some("token"));
+        // Django's name for a header.
+        let header = one("py/command-line-injection", (12, "\"ping \" + host"), vec![(11, "request.META"), (12, "host")]);
+        assert_eq!(input_of(&header), Some((InputLocation::Header, vec!["X-Forwarded-Host".to_string()])));
+        // The whole request object, no named input read from it: not sent as `?request=`.
+        let whole = one("py/command-line-injection", (16, "request.get_full_path()"), vec![(15, "request"), (16, "request.get_full_path()")]);
+        assert_eq!(whole.input, None);
+        assert!(whole.undrivable.as_deref().is_some_and(|reason| reason.contains("request object")), "{:?}", whole.undrivable);
+        // The raw body: the value is the body (the literal given to `decode` is no field).
+        let raw = one(
+            "py/xxe",
+            (21, "request.body.decode('utf-8')"),
+            vec![(19, "request"), (21, "request.body"), (21, "request.body.decode('utf-8')")],
+        );
+        assert_eq!(input_of(&raw), Some((InputLocation::Body, Vec::new())));
+        assert!(raw.undrivable.is_none(), "{:?}", raw.undrivable);
+        // A key read from the body the view parsed as JSON.
+        let parsed = one(
+            "py/path-injection",
+            (27, "data[\"path\"]"),
+            vec![(25, "request"), (26, "request.body"), (26, "json.loads(request.body)"), (26, "data"), (27, "data[\"path\"]")],
+        );
+        assert_eq!(input_of(&parsed), Some((InputLocation::Json, vec!["path".to_string()])));
+
+        // Flask: from the imported request, a cookie read by name.
+        let flask = "from flask import Flask, request\napp = Flask(__name__)\n\n\n@app.route('/session')\ndef session_view():\n    sid = request.cookies.get('session_id')\n    return os.popen('cat /tmp/' + sid).read()\n";
+        let flask = flow_candidates(
+            "app.py",
+            flask,
+            &[("py/command-line-injection", (8, "'cat /tmp/' + sid"), vec![(1, "request"), (7, "request.cookies"), (7, "request.cookies.get('session_id')"), (8, "sid")])],
+        );
+        assert_eq!(input_of(&flask[0]), Some((InputLocation::Cookie, vec!["session_id".to_string()])));
+
+        // Express: a cookie and a header read as properties of their collections.
+        let express = "const express = require('express');\nconst app = express();\napp.get('/profile', (req, res) => {\n  exec('echo ' + req.cookies.token);\n});\napp.get('/whoami', (req, res) => {\n  exec('echo ' + req.headers['x-user']);\n});\n";
+        let cookie_read = flow_candidates("server.js", express, &[("js/command-line-injection", (4, "'echo ' + req.cookies.token"), vec![(4, "req.cookies"), (4, "req.cookies.token")])]);
+        assert_eq!(input_of(&cookie_read[0]), cookie);
+        let header_read =
+            flow_candidates("server.js", express, &[("js/command-line-injection", (7, "'echo ' + req.headers['x-user']"), vec![(7, "req.headers"), (7, "req.headers['x-user']")])]);
+        assert_eq!(input_of(&header_read[0]), Some((InputLocation::Header, vec!["x-user".to_string()])));
+    }
+
+    #[test]
+    fn the_key_a_chain_of_collections_reads_is_the_input() {
+        assert_eq!(collection_read(".COOKIES.get(\"token\")"), Some((Some(InputLocation::Cookie), "token".to_string(), true)));
+        assert_eq!(collection_read(".headers[\"X-Token\"]"), Some((Some(InputLocation::Header), "X-Token".to_string(), true)));
+        assert_eq!(collection_read(".GET.get('q')"), Some((None, "q".to_string(), true)));
+        assert_eq!(collection_read(".body.decode('utf-8')"), Some((None, "body".to_string(), true)), "the collection, no key");
+        assert_eq!(collection_read(".cookies[name]"), Some((Some(InputLocation::Cookie), "name".to_string(), false)));
+        assert_eq!(request_chain("self.request.COOKIES.get('sid')"), Some((Some(InputLocation::Cookie), "sid".to_string(), true)));
+        assert_eq!(request_chain("json.loads(request.body)"), Some((None, "body".to_string(), true)));
+        assert_eq!(request_chain("requests.get(url)"), None, "not the request object");
+        assert_eq!(header_name("HTTP_X_API_KEY"), "X-Api-Key");
+        assert_eq!(header_name("x-token"), "x-token");
+        assert_eq!(request_accessor("request.cookies.get('sid')"), Some(InputLocation::Cookie));
+        assert_eq!(collection_location("req.cookies", "a.js"), Some(InputLocation::Cookie));
     }
 
     #[test]

@@ -138,6 +138,8 @@ pub enum InputLocation {
     Form,
     Body,
     Header,
+    /// A cookie of the `Cookie` header, by name.
+    Cookie,
     /// An argument of an MCP `tools/call` request, by name.
     Tool,
     /// A field of a `multipart/form-data` body that also uploads a file (the verifier adds the
