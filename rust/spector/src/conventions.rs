@@ -674,6 +674,11 @@ fn python_route(root: &Path, file: &str, lines: &[&str], index: usize) -> Option
 }
 
 fn express_route(root: &Path, file: &str, lines: &[&str], index: usize) -> Option<(String, String)> {
+    // A handler registered by its name, here or by a module that imports it
+    // (`router.post('/ping', auth, appHandler.ping)`).
+    if let Some(found) = route_files::script_handler_route(root, file, index) {
+        return found;
+    }
     // The nearest registration above (or on) the line: `app.get('/x', …`, `router.post("/x", …`,
     // `fastify.route({ method: 'POST', url: '/x', handler })` around it.
     let (method, path, receiver, at) = (0..=index).rev().take(200).find_map(|at| {

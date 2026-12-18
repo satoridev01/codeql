@@ -3,7 +3,8 @@
 //! API; Rails' `config/routes.rb` (resources, namespaces, scopes, nested blocks, concerns,
 //! shallow nesting); the prefixes a FastAPI or Flask program includes a router or blueprint
 //! under, and the mount of a FastAPI sub-application; the paths an Express or Koa program
-//! mounts a router at (nested routers, routers a factory returns), a Hono application's
+//! mounts a router at (nested routers, routers a factory returns), the registration that names a
+//! handler another module exports (or the same file declares), a Hono application's
 //! `route` mounts and base paths, a Fastify plugin's registrations (and autoload); a NestJS
 //! handler's controller, global prefix, version and RouterModule path; and the `[Route]` of an
 //! ASP.NET controller declared on another part of a partial class or on its base class.
@@ -1558,17 +1559,150 @@ pub fn script_prefixes(root: &Path, file: &str, receiver: &str, line: usize) -> 
     let base = nearest(root, file, holds_any(&["package.json"])).unwrap_or_default();
     let tree = Tree::walk(root, &base, SCRIPT_EXTENSIONS, Syntax::Script);
     let at = tree.text(file).map_or(0, |text| text.split_inclusive('\n').take(line).map(str::len).sum());
-    match fastify_prefixes(&tree, &base, file, receiver, at, 0) {
+    script_mounted(&tree, &base, file, receiver, at)
+}
+
+/// `script_prefixes` for the registration at offset `at` of `file`, in a tree already walked.
+fn script_mounted(tree: &Tree, base: &str, file: &str, receiver: &str, at: usize) -> Mounted {
+    match fastify_prefixes(tree, base, file, receiver, at, 0) {
         Some(Ok(prefixes)) => return Mounted::At(prefixes),
         Some(Err(())) => return Mounted::Unresolvable,
         None => {}
     }
     let mut visited = HashSet::new();
-    match script_prefixes_in(&tree, &base, file, receiver, 0, &mut visited) {
+    match script_prefixes_in(tree, base, file, receiver, 0, &mut visited) {
         Ok(Some(prefixes)) => Mounted::At(prefixes),
         Ok(None) => Mounted::Unknown,
         Err(()) => Mounted::Unresolvable,
     }
+}
+
+/// The verbs a registration is made with (`router.post(path, …handlers)`).
+const SCRIPT_VERBS: &[&str] = &["get", "post", "put", "patch", "delete", "all"];
+
+/// The route of the script function that holds line `line` (0-based) of `file` when the function
+/// is a handler registered by its name, not written inline in the registration: exported and
+/// registered by a module that imports it (`router.post('/ping', auth, appHandler.ping)`, where
+/// `appHandler = require('../core/appHandler')` and that module has `module.exports.ping =
+/// function (req, res) {…}`, `exports.ping =`, `export function ping`, `export const ping =`, a
+/// controller object `module.exports = { ping }` or `{ ping: function … }`), or registered by the
+/// same file after it is declared (`app.post('/ping', ping)`). The registration's path goes under
+/// the prefixes its router is served at (`script_prefixes`, router factories included).
+/// `None` when no registration names an enclosing function; `Some(None)` when one does but
+/// where its router is served is not certain.
+pub fn script_handler_route(root: &Path, file: &str, line: usize) -> Option<Option<(String, String)>> {
+    let base = nearest(root, file, holds_any(&["package.json"])).unwrap_or_default();
+    let tree = Tree::walk(root, &base, SCRIPT_EXTENSIONS, Syntax::Script);
+    let text = tree.text(file)?;
+    let start: usize = text.split_inclusive('\n').take(line).map(str::len).sum();
+    let at = start + text.get(start..)?.lines().next().map_or(0, |row| row.len() - row.trim_start().len());
+    let stem = Path::new(file).file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+    let module = if stem == "index" { Path::new(file).parent().and_then(Path::file_name).map(|name| name.to_string_lossy().into_owned()).unwrap_or_default() } else { stem };
+    let exported = Some(default_export(&text).unwrap_or_default());
+    // The enclosing functions, innermost first: a callback in the handler has no name to be
+    // registered by, the handler around it does.
+    for function in enclosing_functions(&text, at) {
+        let Some((name, default)) = handler_identity(&text, &function) else { continue };
+        let sought = Sought { file, text: &text, name: name.as_deref().unwrap_or(DEFAULT_EXPORT), default, exported: exported.clone() };
+        // The files that can name it: by its name, or by the module's for a default export.
+        let needle = name.as_deref().unwrap_or(&module);
+        if needle.is_empty() {
+            continue;
+        }
+        let mut routes = Vec::new();
+        let mut registered = false;
+        for (other, other_text) in tree.containing(needle, Some(file)) {
+            let same = other == file;
+            if !same && !other_text.contains(&module) {
+                continue;
+            }
+            let bindings = if same { Vec::new() } else { script_bindings(tree.root, &base, &other, &other_text, file) };
+            if !same && bindings.is_empty() && !other_text.contains("require(") && !other_text.contains("import(") {
+                continue;
+            }
+            for call in nested_calls(&other_text, SCRIPT_VERBS, Syntax::Script) {
+                let args = split_top(call.args, ",", Syntax::Script);
+                if args.len() < 2 || !args[1..].iter().any(|argument| refers_to(&tree, &base, &other, &bindings, &sought, argument)) {
+                    continue;
+                }
+                let Ok(path) = script_value(&tree, &other_text, args[0], 0) else { continue };
+                if !path.starts_with('/') {
+                    continue;
+                }
+                let receiver = if call.receiver.is_empty() {
+                    match other_text.as_bytes().get(call.at.wrapping_sub(1)) {
+                        Some(b'.') => chain_owner(&other_text, call.at),
+                        _ => None,
+                    }
+                } else {
+                    Some(call.receiver.to_string())
+                };
+                let Some(receiver) = receiver else { continue };
+                registered = true;
+                let method = if call.name == "all" { "GET" } else { method_of(call.name).unwrap_or("GET") };
+                match script_mounted(&tree, &base, &other, &receiver, call.at) {
+                    Mounted::At(prefixes) if prefixes.iter().any(|prefix| !prefix.is_empty() && prefix != "/") => {
+                        routes.extend(prefixes.iter().map(|prefix| (method.to_string(), join_route(prefix, &path))));
+                    }
+                    Mounted::Unresolvable => {}
+                    _ => routes.push((method.to_string(), path.clone())),
+                }
+            }
+        }
+        if registered {
+            return Some(most_specific(routes));
+        }
+    }
+    None
+}
+
+/// How a registration names `function`: its name (declared, assigned, exported, or the key of
+/// the object property it is), with whether it is its module's default export; `None` for an
+/// anonymous function no registration can name.
+fn handler_identity(text: &str, function: &ScriptFunction) -> Option<(Option<String>, bool)> {
+    let identity = function_identity(text, function);
+    if identity.name.is_some() || identity.default {
+        return Some((identity.name, identity.default));
+    }
+    let before = text[..function.start].trim_end();
+    let trailing = |text: &str| -> Option<String> {
+        let text = text.trim_end().trim_end_matches(['\'', '"']);
+        let name = &text[text.len() - text.bytes().rev().take_while(|byte| is_ident(*byte)).count()..];
+        (!name.is_empty() && !name.as_bytes()[0].is_ascii_digit()).then(|| name.to_string())
+    };
+    // A property of an object (`ping: function (req, res) {`, `'ping': async (req, res) => {`).
+    if let Some(key) = before.strip_suffix(':') {
+        return trailing(key).map(|name| (Some(name), false));
+    }
+    // A class field (`ping = async (req, res) => {`, `ping: Handler = (req, res) => {`).
+    let left = before.strip_suffix('=').filter(|left| !left.ends_with(['=', '!', '<', '>']))?;
+    let statement = left.rsplit(['\n', ';', '{', '}']).next().unwrap_or(left).trim();
+    // Past modifiers (`public`, `static readonly`) and before a type.
+    let field = statement.split(':').next().unwrap_or(statement).split_whitespace().last().unwrap_or_default();
+    let field = field.strip_prefix("this.").unwrap_or(field);
+    (!field.is_empty() && field.bytes().all(is_ident)).then(|| (Some(field.to_string()), false))
+}
+
+/// The function of `text` that returns the module-level router `receiver` (`module.exports =
+/// function () { router.get(…); return router }`): a factory, when the module does not also
+/// export the router itself.
+fn returning_function(text: &str, receiver: &str) -> Option<ScriptFunction> {
+    let exported = default_export(text).as_deref() == Some(receiver)
+        || text.lines().any(|line| {
+            let line = line.trim().trim_end_matches(';');
+            (line.contains("exports.") || line.starts_with("export ")) && (line.ends_with(&format!("= {receiver}")) || line.contains(&format!("{{ {receiver}")))
+        });
+    if exported {
+        return None;
+    }
+    text.match_indices("return").find_map(|(at, _)| {
+        let rest = text[at + 6..].trim_start();
+        let named = rest.strip_prefix(receiver).is_some_and(|after| !after.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$'));
+        if !named || (at > 0 && is_ident(text.as_bytes()[at - 1])) {
+            return None;
+        }
+        enclosing_functions(text, at).into_iter().next()
+    })
 }
 
 /// The object a chained registration on line `line` (0-based) of `file` belongs to: `app` for
@@ -2005,13 +2139,15 @@ fn script_prefixes_in(tree: &Tree, base: &str, file: &str, receiver: &str, depth
             .transpose()?
             .unwrap_or_default()
     };
-    // A router a function makes and returns (a factory, `createApiRouter()`): it is mounted where
-    // that function is called.
-    let factory = enclosing_functions(&text, offset_in(&text, made))
-        .into_iter()
-        .next()
-        .filter(|function| returns(&text[function.open..=function.close.min(text.len() - 1)], receiver))
-        .map(|function| function_identity(&text, &function));
+    // A router a function makes and returns (a factory, `createApiRouter()`), or a router made at
+    // the module's level that a function returns (`module.exports = function () { … return router
+    // }`): it is mounted where that function is called.
+    let enclosing = enclosing_functions(&text, offset_in(&text, made)).into_iter().next();
+    let factory = match enclosing {
+        Some(function) => Some(function).filter(|function| returns(&text[function.open..=function.close.min(text.len() - 1)], receiver)),
+        None => returning_function(&text, receiver),
+    }
+    .map(|function| function_identity(&text, &function));
     let sought = match &factory {
         Some(identity) => Sought { file, text: &text, name: identity.name.as_deref().unwrap_or(DEFAULT_EXPORT), default: identity.default, exported: default_export(&text) },
         None => Sought { file, text: &text, name: receiver, default: false, exported: default_export(&text) },
@@ -3774,6 +3910,75 @@ mod tests {
         assert_eq!(route_at(&root, "src/server/legacy.js", "exec("), pair("GET", "/v1/run"));
         assert_eq!(route_at(&root, "src/server/orphan.ts", "readFileSync"), None);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn handlers_registered_by_name_are_routed_where_they_are_registered() {
+        // dvna's layout: handlers exported by one module, registered by a router another module's
+        // factory returns, the factory's router mounted by the application.
+        let root = crate::util::temp_dir("spector-express-handlers").unwrap();
+        write(&root, "package.json", "{\"scripts\": {\"start\": \"node server.js\"}}");
+        write(
+            &root,
+            "server.js",
+            "var express = require('express')\nvar passport = require('passport')\nvar app = express()\napp.use(express.static('public'))\napp.use('/app', require('./routes/app.js')())\napp.use('/', require('./routes/main.js')(passport))\napp.listen(9090)\n",
+        );
+        write(
+            &root,
+            "routes/app.js",
+            "var router = require('express').Router()\nvar appHandler = require('../core/appHandler')\nvar authHandler = require('../core/authHandler')\n\nmodule.exports = function () {\n    router.get('/usersearch', authHandler.isAuthenticated, function (req, res) {\n        res.render('app/usersearch', { output: req.query.q })\n    })\n\n    router.post('/usersearch', authHandler.isAuthenticated, appHandler.userSearch)\n    router.post('/ping', authHandler.isAuthenticated, appHandler.ping)\n    return router\n}\n",
+        );
+        write(&root, "routes/main.js", "var router = require('express').Router()\nmodule.exports = function (passport) {\n    router.get('/login', function (req, res) {\n        res.redirect(req.query.next)\n    })\n    return router\n}\n");
+        write(&root, "core/authHandler.js", "module.exports.isAuthenticated = function (req, res, next) {\n    next()\n}\n");
+        write(
+            &root,
+            "core/appHandler.js",
+            "var db = require('../models')\nconst exec = require('child_process').exec;\n\nmodule.exports.userSearch = function (req, res) {\n\tvar query = \"SELECT name FROM Users WHERE login='\" + req.body.login + \"'\";\n\tdb.sequelize.query(query)\n}\n\nmodule.exports.ping = function (req, res) {\n\texec('ping -c 2 ' + req.body.address, function (err, stdout, stderr) {\n\t\tres.render('app/ping', { output: stdout + stderr })\n\t})\n}\n\nmodule.exports.unrouted = function (req, res) {\n\texec(req.body.cmd)\n}\n",
+        );
+        assert_eq!(route_at(&root, "core/appHandler.js", "req.body.address"), pair("POST", "/app/ping"));
+        assert_eq!(route_at(&root, "core/appHandler.js", "req.body.login"), pair("POST", "/app/usersearch"));
+        // An inline handler of a router a factory returns: under the factory's mount.
+        assert_eq!(route_at(&root, "routes/app.js", "req.query.q"), pair("GET", "/app/usersearch"));
+        assert_eq!(route_at(&root, "routes/main.js", "req.query.next"), pair("GET", "/login"));
+        // A handler no registration names has no route.
+        assert_eq!(route_at(&root, "core/appHandler.js", "req.body.cmd"), None);
+        // A named handler registered in its own file, below another route's registration.
+        write(&root, "local.js", "const app = express();\napp.get('/health', (req, res) => res.send('ok'));\nfunction ping(req, res) {\n  exec(req.query.host);\n}\napp.post('/ping', ping);\n");
+        assert_eq!(route_at(&root, "local.js", "exec(req.query.host)"), pair("POST", "/ping"));
+
+        // ES modules: a named export imported by name, a controller object's members.
+        let es = crate::util::temp_dir("spector-express-handlers-es").unwrap();
+        write(&es, "package.json", "{}");
+        write(&es, "src/server.ts", "import express from 'express';\nimport routes from './routes';\nconst app = express();\napp.use('/api', routes);\n");
+        write(
+            &es,
+            "src/routes.ts",
+            "import { Router } from 'express';\nimport { readFile } from './controllers/files';\nconst tools = require('./controllers/tools');\nconst router = Router();\nrouter.get('/files', readFile);\nrouter.post('/ping', tools.ping);\nrouter.post('/run', tools.run);\nrouter.get('/lookup', tools.lookup);\nconst echo = require('./handlers/echo');\nrouter.get('/echo', echo);\nexport default router;\n",
+        );
+        write(&es, "src/controllers/files.ts", "export async function readFile(req: Request, res: Response) {\n  res.send(fs.readFileSync(req.query.name));\n}\n");
+        write(
+            &es,
+            "src/controllers/tools.js",
+            "function ping(req, res) {\n  exec(req.body.host);\n}\nconst lookup = (req, res) => {\n  dns.lookup(req.query.h);\n};\nmodule.exports = {\n  ping,\n  lookup: lookup,\n  run: function (req, res) {\n    exec(req.body.cmd);\n  },\n};\n",
+        );
+        assert_eq!(route_at(&es, "src/controllers/files.ts", "readFileSync"), pair("GET", "/api/files"));
+        assert_eq!(route_at(&es, "src/controllers/tools.js", "req.body.host"), pair("POST", "/api/ping"));
+        assert_eq!(route_at(&es, "src/controllers/tools.js", "req.body.cmd"), pair("POST", "/api/run"));
+        assert_eq!(route_at(&es, "src/controllers/tools.js", "req.query.h"), pair("GET", "/api/lookup"));
+        // A module whose default export is the handler.
+        write(&es, "src/handlers/echo.js", "module.exports = function (req, res) {\n  exec(req.query.text);\n};\n");
+        assert_eq!(route_at(&es, "src/handlers/echo.js", "exec("), pair("GET", "/api/echo"));
+
+        // Fastify: a handler a plugin registers by name, under the plugin's prefix.
+        let fastify = crate::util::temp_dir("spector-fastify-handlers").unwrap();
+        write(&fastify, "package.json", "{\"dependencies\": {\"fastify\": \"4\"}}");
+        write(&fastify, "src/server.ts", "import Fastify from 'fastify';\nimport routes from './routes';\nconst app = Fastify();\napp.register(routes, { prefix: '/v1' });\n");
+        write(&fastify, "src/routes.ts", "import * as handlers from './handlers';\nexport default async function (fastify) {\n  fastify.post('/ping', { schema: {} }, handlers.ping);\n}\n");
+        write(&fastify, "src/handlers.ts", "export async function ping(request, reply) {\n  return exec(request.body.host);\n}\n");
+        assert_eq!(route_at(&fastify, "src/handlers.ts", "exec("), pair("POST", "/v1/ping"));
+        for directory in [root, es, fastify] {
+            let _ = std::fs::remove_dir_all(directory);
+        }
     }
 
     #[test]
