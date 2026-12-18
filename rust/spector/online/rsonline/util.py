@@ -176,15 +176,22 @@ def kill_children() -> None:
             kill_group(child)
 
 
+#: The most a child's waits for the host move its time limit: slots that never come free (a
+#: process that hangs while it holds them) must not hold a lane forever.
+MAX_PAUSE_S = 4 * 3600.0
+
+
 def run(argv: Sequence[str], *, timeout: float, env: Optional[Mapping[str, str]] = None, cwd: Optional[PathLike] = None,
         stdin: Optional[str] = None, on_stderr_line: Optional[Callable[[str], None]] = None,
-        stop: Optional[Callable[[], bool]] = None, stderr_limit: int = 2_000_000) -> Finished:
+        stop: Optional[Callable[[], bool]] = None, stderr_limit: int = 2_000_000,
+        paused: Optional[Callable[[], float]] = None) -> Finished:
     """Run a child in its own process group and wait for it.
 
     At the time limit, or when `stop()` turns true, the whole group gets SIGTERM and, ten
     seconds later, SIGKILL: a child's own children (git helpers, `docker run` clients, a
     model CLI) never outlive it. `on_stderr_line` sees every line of standard error as it
-    is printed.
+    is printed. `paused()` says how many seconds the child has spent waiting for the host
+    (its slots): the time limit is moved by that much, up to `MAX_PAUSE_S`.
     """
     started = time.monotonic()
     try:
@@ -236,7 +243,13 @@ def run(argv: Sequence[str], *, timeout: float, env: Optional[Mapping[str, str]]
             break
         except subprocess.TimeoutExpired:
             pass
-        timed_out = time.monotonic() >= deadline
+        moved = 0.0
+        if paused is not None:
+            try:
+                moved = min(MAX_PAUSE_S, max(0.0, float(paused())))
+            except Exception:  # noqa: BLE001 - a broken count never stops the child early
+                moved = 0.0
+        timed_out = time.monotonic() >= deadline + moved
         stopped = bool(stop and stop())
         if timed_out or stopped:
             kill_group(process, signal.SIGTERM)

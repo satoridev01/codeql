@@ -223,6 +223,8 @@ Environment, as the adapter contract names it:
 | `SPECTOR_RUN_LABEL` | Extra label on every container, network and volume |
 | `SPECTOR_BUILD_JOBS`, `SPECTOR_BUILD_MEMORY` | Processors and memory (`8g`) of a build container |
 | `SPECTOR_CPU_SHARES` | CPU weight of every container (Docker's default is 1024), for a host shared with other work |
+| `SPECTOR_CONTAINERS`, `SPECTOR_AI_CONTAINERS` | The most containers of the adapter running at once on the host, across every process (12), and how many of them are for AI work (2); see "Slots" |
+| `SPECTOR_DOWNLOADS` | The most containers (and online clones) downloading at once on the host (1) |
 | `SPECTOR_IMAGE_CACHE=1` | Keep the compiled dependencies for the next run of the same dependency set |
 | `SPECTOR_DISPOSABLE=1` | This host may run repository code directly (also implied by `/.dockerenv` and `SATORI_CONTAINER=True`) |
 | `SPECTOR_FIX_RECIPES` | Read-only store of recorded fixes |
@@ -236,6 +238,21 @@ Every container, image, network and volume the adapter makes is named `codeql-â€
 `codeql-deps-<stack>`, `codeql-target-<digest>`). They were named `rustspector-â€¦` before: a cache
 of the old name is copied once, on the host and without the network, to the new name the first
 time a run needs it, and the old volume is left for an operator to remove.
+
+**Slots.** Every engine process on a host shares three counting semaphores, lock files under
+`~/.cache/codeql-spector/slots/{deterministic,ai,downloads}/<n>.lock` (or `$XDG_CACHE_HOME`),
+held with `flock` so a process that dies lets go of them. A scan takes one `deterministic` slot
+before its first container; a sandbox takes as many as it runs containers at once (the marker,
+the program, the files container, each service, the browser for a cross-site scripting
+oracle), all or none and at most its pool, until its containers are removed. A sandbox is AI
+work, in the `ai` pool, while a model's plan builds and starts its program (a convention or a
+learned plan is deterministic) or while its containers prove a model's fix; a sandbox whose work
+changes pool lets go of its slots, then waits for the other pool's. A container that downloads
+(a fetch, a plan's `fetch` commands, an extraction with the network, an image pull or build)
+holds a `downloads` slot while it runs, and so does each clone of the online controller. Waits
+are printed (`waiting for a container slot (deterministic 10/10 in use)`), sent as `waiting` and
+`waited` progress events, and counted by no stage's time limit; `codeql-spector doctor` shows the
+slots in use.
 
 `codeql-spector clean` removes what a crashed run left in Docker, under either name; `clean
 --caches` also removes the dependency caches and the base image. Do not run it while another

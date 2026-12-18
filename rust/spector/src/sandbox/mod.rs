@@ -12,6 +12,7 @@ pub mod host;
 pub mod local;
 pub mod scan;
 pub mod services;
+pub mod slots;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -108,6 +109,8 @@ pub struct Target {
     /// The directory the program is started in, relative to the repository root, when it is
     /// not the package's own (a workspace member that reads files of the workspace root).
     pub workdir: Option<String>,
+    /// A candidate's oracle renders a response in a browser (a container of its own).
+    pub renders_html: bool,
 }
 
 impl Target {
@@ -155,6 +158,15 @@ pub trait Sandbox {
     /// start commands, fetched again before the next build. Only a planned program can.
     fn replan(&mut self, _plan: &crate::build_agent::BuildPlan) -> Result<(), StageError> {
         Err(StageError::Build("this program was not built from a plan".to_string()))
+    }
+
+    /// Whether the sandbox's containers prove a model's fix from now on: AI work, which takes
+    /// the host's AI slots (`slots`) from the next build or start on.
+    fn set_model_fix(&mut self, _proving: bool) {}
+
+    /// How long the sandbox has waited for the host's slots so far: a stage's clock leaves it out.
+    fn slot_wait(&self) -> Duration {
+        Duration::ZERO
     }
 
     /// Starts `variant` with a fresh copy of the source tree as its working state, and

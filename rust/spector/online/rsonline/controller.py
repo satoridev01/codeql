@@ -531,6 +531,8 @@ class Controller:
             queued={"static": len(self.pool), "verify": self.to_verify.qsize(), "review": self.to_review.qsize(),
                     "clone": self.to_clone.qsize(), "fresh": self.fresh.qsize()},
             github=self.client.rate_summary() if self.client is not None else None,
+            # The host's container and download slots in use, by every engine process and clone.
+            containers=resources.slots_in_use(),
             discovery=self._discovering, control_request=self._control_request if self._control_request >= 0 else None)
 
     def _idle(self) -> bool:

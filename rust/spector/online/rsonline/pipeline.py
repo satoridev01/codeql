@@ -49,9 +49,10 @@ PROGRESS_MARKER = "@@SPECTOR_PROGRESS@@"
 #: How long a review waits for a model that reports a usage limit, and how often it asks again.
 REVIEW_WAIT_S = 6 * 3600.0
 REVIEW_POLL_S = 120.0
-#: Adapter progress events worth a line in the events file (request activity is not).
+#: Adapter progress events worth a line in the events file (request activity is not). `waiting`
+#: and `waited` bracket a wait for one of the host's slots, which no stage's time limit counts.
 SHOWN_PROGRESS = frozenset({"runtime_started", "runtime_finished", "candidate_started", "candidate_finished",
-                            "app_ready", "positive_evidence", "fix_started", "fix_finished"})
+                            "app_ready", "positive_evidence", "fix_started", "fix_finished", "waiting", "waited"})
 
 
 #: Median seconds of a scan (CodeQL's database and queries) by language in the online pass,
@@ -606,7 +607,21 @@ class Pipeline:
         shutil.rmtree(str(destination), ignore_errors=True)
         token = self.secrets[0] if self.secrets else None
         try:
-            cloned = github.clone(job.name, destination, token=token, timeout=float(options.clone_timeout), stop=self.hard_stop)
+            # A clone downloads: it takes the host's download slot, which the engine's dependency
+            # downloads take too, and its time limit starts once it has it.
+            told: List[str] = []
+
+            def waiting(busy: str) -> None:
+                told.append(busy)
+                self.emit("progress", repository=job.name, event="waiting", evidence=busy)
+
+            slot = resources.acquire_slots("downloads", stop=self.hard_stop, on_wait=waiting)
+            if slot is None:
+                raise github.CloneError("failed", "stopped while waiting for a download slot")
+            if told:
+                self.emit("progress", repository=job.name, event="waited", evidence="downloads", seconds=round(slot.waited, 1))
+            with slot:
+                cloned = github.clone(job.name, destination, token=token, timeout=float(options.clone_timeout), stop=self.hard_stop)
         except github.CloneError as error:
             self.emit("stage_finished", repository=job.name, stage="clone", ok=False, seconds=round(time.monotonic() - started, 1),
                       error=error.kind)
@@ -696,7 +711,10 @@ class Pipeline:
             argv += ["--sarif", str(cached)]
         elif cached is not None:
             argv += ["--keep-sarif", str(cached) + ".partial"]
-        finished = util.run(argv, timeout=options.static_timeout + 300, env=self.scanner_env(job), stop=self.hard_stop)
+        # The scan's waits for the host's slots (its progress events) do not count against its time.
+        waits = resources.SlotWaits()
+        finished = util.run(argv, timeout=options.static_timeout + 300, env=self.scanner_env(job, {"SPECTOR_PROGRESS": "1"}),
+                            stop=self.hard_stop, on_stderr_line=self._progress_lines(job, waits), paused=waits.seconds)
         if cached is not None and not reused:
             partial = Path(str(cached) + ".partial")
             if finished.ok and partial.is_file():
@@ -748,6 +766,26 @@ class Pipeline:
             return "no-drivable-candidates"
         return None
 
+    def _progress_lines(self, job: Job, waits: resources.SlotWaits) -> Callable[[str], None]:
+        """What reads the adapter's progress events on its standard error: those worth a line go
+        to the events file, and its waits for the host's slots to `waits`."""
+        def on_line(line: str) -> None:
+            if not line.startswith(PROGRESS_MARKER):
+                return
+            try:
+                event = json.loads(line[len(PROGRESS_MARKER):])
+            except ValueError:
+                return
+            if not isinstance(event, dict):
+                return
+            waits.on_event(event.get("event"))
+            if event.get("event") in SHOWN_PROGRESS:
+                if event.get("event") == "positive_evidence" and event.get("evidence") == "route_reachable":
+                    return
+                self.emit("progress", repository=job.name, event=event.get("event"),
+                          fingerprint=event.get("fingerprint"), evidence=event.get("evidence"))
+        return on_line
+
     # -- verify -----------------------------------------------------------------------
     def _verify_argv(self, job: Job, spector: Path, report: Path, only: Sequence[str]) -> List[str]:
         options = self.options
@@ -772,23 +810,11 @@ class Pipeline:
         extra = {"SPECTOR_PROGRESS": "1", "SPECTOR_PROBE_BUDGET_S": str(options.probe_budget)}
         if feedback:
             extra["SPECTOR_FIX_REVIEW_FEEDBACK"] = util.clip(feedback, 4000)
-
-        def on_line(line: str) -> None:
-            if not line.startswith(PROGRESS_MARKER):
-                return
-            try:
-                event = json.loads(line[len(PROGRESS_MARKER):])
-            except ValueError:
-                return
-            if isinstance(event, dict) and event.get("event") in SHOWN_PROGRESS:
-                if event.get("event") == "positive_evidence" and event.get("evidence") == "route_reachable":
-                    return
-                self.emit("progress", repository=job.name, event=event.get("event"),
-                          fingerprint=event.get("fingerprint"), evidence=event.get("evidence"))
-
         budget = options.verify_timeout + (options.fix_timeout * max(1, len(only) or options.max_candidates) if options.fix else 0)
+        # The verifier's waits for the host's slots do not count against its time.
+        waits = resources.SlotWaits()
         finished = util.run(argv, timeout=min(budget, 4 * 3600), env=self.scanner_env(job, extra), stop=self.hard_stop,
-                            on_stderr_line=on_line)
+                            on_stderr_line=self._progress_lines(job, waits), paused=waits.seconds)
         self._write_log(job, "verify" + suffix, argv, finished)
         resources.docker_cleanup(job.label)
         document = util.read_json(report)

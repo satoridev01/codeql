@@ -14,6 +14,7 @@ use crate::driver::{self, RequestSpec, Response};
 use crate::instrument::SINK_LOG_ENV;
 use crate::marker;
 use crate::sandbox::services::{self, Service};
+use crate::sandbox::slots::{Held, Pool, Slots};
 use crate::sandbox::{base_env, listening_ports, Options, Sandbox, StageError, Target};
 use crate::util::{self, Output};
 
@@ -113,6 +114,13 @@ pub struct DockerSandbox {
     /// A registered Satori callback host the marker also answers under.
     callback_host: Option<String>,
     notes: Vec<String>,
+    /// The host's container slots this sandbox holds (`ensure_slots`), until its containers are
+    /// removed.
+    slots: Option<Held>,
+    /// Its containers prove a model's fix (`set_model_fix`): AI work.
+    model_fix: bool,
+    /// How long it waited for the host's slots, containers and downloads: no stage counts it.
+    slot_wait: Duration,
 }
 
 /// Seconds a service may take to accept connections.
@@ -132,6 +140,7 @@ fn service_image(repository: &str, preferred: &[&str]) -> Option<String> {
         return Some(name.to_string());
     }
     let name = format!("{repository}:{}", preferred.first()?);
+    let _download = Slots::host().acquire(Pool::Downloads, 1);
     docker(&["pull", "--quiet", &name], None, Duration::from_secs(1800)).ok().then_some(name)
 }
 
@@ -256,7 +265,51 @@ impl DockerSandbox {
             stale_apps: Vec::new(),
             callback_host: None,
             notes: Vec::new(),
+            slots: None,
+            model_fix: false,
+            slot_wait: Duration::ZERO,
         })
+    }
+
+    /// AI work: a program a model planned (not a convention, not a plan an earlier run learned),
+    /// or containers that prove a model's fix. Everything else is deterministic.
+    fn slot_pool(&self) -> Pool {
+        let planned_by_model = self.target.launch.plan.as_ref().is_some_and(|plan| crate::learned::plan_source(plan) == "model");
+        if planned_by_model || self.model_fix {
+            Pool::Ai
+        } else {
+            Pool::Deterministic
+        }
+    }
+
+    /// The most containers the sandbox runs at once: the marker, the program, the files
+    /// container, every service, and the browser when an oracle renders a page. A build container
+    /// runs before the program, so it does not add.
+    fn slot_weight(&self) -> usize {
+        3 + self.target.services.len() + usize::from(self.target.renders_html)
+    }
+
+    /// Holds the host's container slots for this sandbox before its first container, in the pool
+    /// of its work now (one that became AI work lets go of its deterministic slots, then waits for
+    /// AI ones).
+    fn ensure_slots(&mut self) {
+        let (pool, weight) = (self.slot_pool(), self.slot_weight());
+        self.slot_wait += Slots::host().hold(&mut self.slots, pool, weight);
+    }
+
+    /// One of the host's download slots, held while a container of this sandbox downloads; the
+    /// wait is the sandbox's slot wait, which no stage's clock counts.
+    fn download_slot(&mut self) -> Held {
+        let slot = Slots::host().acquire(Pool::Downloads, 1);
+        self.slot_wait += slot.waited();
+        slot
+    }
+
+    /// What is left of `budget` for a stage that started at `started`, when the sandbox had waited
+    /// `waited` for slots by then: the waits since are not the stage's. Thirty seconds at least.
+    fn left(&self, started: Instant, waited: Duration, budget: Duration) -> Duration {
+        let spent = started.elapsed().saturating_sub(self.slot_wait.saturating_sub(waited));
+        budget.saturating_sub(spent).max(Duration::from_secs(30))
     }
 
     /// Starts every service the program needs on the sandbox's network. One that does not
@@ -401,6 +454,7 @@ impl DockerSandbox {
     }
 
     fn ensure_networks(&mut self) -> Result<(), StageError> {
+        self.ensure_slots();
         self.ensure_caches()?;
         if self.networks_ready {
             return Ok(());
@@ -540,11 +594,10 @@ impl DockerSandbox {
     /// Builds what a build agent planned: its fetch commands once (with the network; HOME is a
     /// cache the stack's builds share), its build commands offline, then the start command made
     /// the variant's program in `/spector-bin`, so starting it is as for any program.
-    fn build_planned(&mut self, variant: &str, started: Instant, budget: Duration) -> Result<(), StageError> {
+    fn build_planned(&mut self, variant: &str, started: Instant, waited: Duration, budget: Duration) -> Result<(), StageError> {
         let Some(plan) = self.target.launch.plan.clone() else { return Err(StageError::Build("no plan".to_string())) };
-        let remaining = || budget.saturating_sub(started.elapsed()).max(Duration::from_secs(30));
         if !self.fetched && !plan.fetch.is_empty() {
-            let fetched = self.planned(&plan.stack, &in_subshells(&plan.fetch), true, remaining());
+            let fetched = self.planned(&plan.stack, &in_subshells(&plan.fetch), true, self.left(started, waited, budget));
             if !fetched.ok() {
                 return Err(StageError::Build(format!("the plan's dependencies could not be downloaded:\n{}", util::tail(&fetched.combined(), 30))));
             }
@@ -556,7 +609,7 @@ impl DockerSandbox {
             "printf '#!/bin/sh\\n%s\\n' {start} > \"/spector-bin/.{variant}.new\" && chmod 755 \"/spector-bin/.{variant}.new\" && mv -f \"/spector-bin/.{variant}.new\" \"/spector-bin/{variant}\"",
             start = util::shell_quote(&start_script_body(&plan.start))
         ));
-        let built = self.planned(&plan.stack, &in_subshells(&steps), false, remaining());
+        let built = self.planned(&plan.stack, &in_subshells(&steps), false, self.left(started, waited, budget));
         if built.ok() {
             return Ok(());
         }
@@ -567,7 +620,7 @@ impl DockerSandbox {
     }
 
     /// Runs a plan's commands at the repository's root in a build container of its stack.
-    fn planned(&self, stack: &str, script: &str, network: bool, timeout: Duration) -> Output {
+    fn planned(&mut self, stack: &str, script: &str, network: bool, timeout: Duration) -> Output {
         let name = self.name("build");
         let mut args = vec!["run".to_string(), "--rm".to_string(), "--name".to_string(), name.clone()];
         args.extend(self.labels());
@@ -603,19 +656,27 @@ impl DockerSandbox {
             .iter()
             .map(|arg| (*arg).to_string()),
         );
-        let output = docker_owned(&args, None, timeout);
+        self.run_build(&args, &name, network, timeout)
+    }
+
+    /// Runs a build container (`args`, a whole `docker run --rm --name <name> …`); one that
+    /// downloads (`network`) holds a host's download slot while it runs. A build that outlives its
+    /// time limit is removed: killing the `docker run` client leaves its container working.
+    fn run_build(&mut self, args: &[String], name: &str, network: bool, timeout: Duration) -> Output {
+        let download = network.then(|| self.download_slot());
+        let output = docker_owned(args, None, timeout);
         if output.timed_out {
-            let _ = docker(&["rm", "-f", "-v", &name], None, QUICK);
+            let _ = docker(&["rm", "-f", "-v", name], None, QUICK);
         }
+        drop(download);
         output
     }
 
     /// Builds a Go program: its module's dependencies once (with the network, into the shared
     /// module cache), then the main package offline. `go build` runs none of the project's code.
-    fn build_go(&mut self, variant: &str, started: Instant, budget: Duration) -> Result<(), StageError> {
-        let remaining = || budget.saturating_sub(started.elapsed()).max(Duration::from_secs(30));
+    fn build_go(&mut self, variant: &str, started: Instant, waited: Duration, budget: Duration) -> Result<(), StageError> {
         if !self.fetched {
-            let fetched = self.go("go mod download", true, remaining());
+            let fetched = self.go("go mod download", true, self.left(started, waited, budget));
             if !fetched.ok() && !fetched.combined().contains("no dependencies") {
                 return Err(StageError::Build(format!("the dependencies could not be downloaded:\n{}", util::tail(&fetched.combined(), 30))));
             }
@@ -625,7 +686,7 @@ impl DockerSandbox {
         let script = format!(
             "go build -trimpath -o \"/spector-bin/.{variant}.new\" {bin} && mv -f \"/spector-bin/.{variant}.new\" \"/spector-bin/{variant}\""
         );
-        let built = self.go(&script, false, remaining());
+        let built = self.go(&script, false, self.left(started, waited, budget));
         if built.ok() {
             return Ok(());
         }
@@ -638,7 +699,7 @@ impl DockerSandbox {
     /// Runs a Go toolchain command in the module's directory, in a build container of the Go
     /// image: the shared module cache, the build cache in the sandbox's target volume, offline
     /// unless `network`.
-    fn go(&self, script: &str, network: bool, timeout: Duration) -> Output {
+    fn go(&mut self, script: &str, network: bool, timeout: Duration) -> Output {
         let name = self.name("build");
         let mut args = vec!["run".to_string(), "--rm".to_string(), "--name".to_string(), name.clone()];
         args.extend(self.labels());
@@ -665,14 +726,10 @@ impl DockerSandbox {
             .iter()
             .map(|arg| (*arg).to_string()),
         );
-        let output = docker_owned(&args, None, timeout);
-        if output.timed_out {
-            let _ = docker(&["rm", "-f", "-v", &name], None, QUICK);
-        }
-        output
+        self.run_build(&args, &name, network, timeout)
     }
 
-    fn cargo(&self, script: &str, network: bool, cargo_home_writable: bool, timeout: Duration) -> Output {
+    fn cargo(&mut self, script: &str, network: bool, cargo_home_writable: bool, timeout: Duration) -> Output {
         // Named, so a build that outlives its time limit can be removed: killing the
         // `docker run` client leaves its container compiling.
         let name = self.name("build");
@@ -715,11 +772,7 @@ impl DockerSandbox {
             .iter()
             .map(|arg| (*arg).to_string()),
         );
-        let output = docker_owned(&args, None, timeout);
-        if output.timed_out {
-            let _ = docker(&["rm", "-f", "-v", &name], None, QUICK);
-        }
-        output
+        self.run_build(&args, &name, network, timeout)
     }
 
     fn exec(&self, args: &[&str], stdin: Option<&[u8]>, timeout: Duration) -> Output {
@@ -934,7 +987,11 @@ fn resolve_cache_volume(name: &str, image: &str, create: bool) -> Result<String,
     if let Some(file) = &lock {
         if !crate::sandbox::host::try_lock(file).unwrap_or(true) {
             eprintln!("[cache] waiting while another process copies the volume {legacy} to {name}");
+            // Not the stage's time: a controller leaves it out, as a wait for a slot.
+            let waiting = Instant::now();
+            crate::progress::announce("waiting", Some(&format!("copy {name}")), None);
             let _ = crate::sandbox::host::lock(file);
+            crate::progress::announce("waited", Some("copy"), Some(waiting.elapsed()));
         }
     }
     // Left behind by a process that died while it copied.
@@ -966,6 +1023,7 @@ fn resolve_cache_volume(name: &str, image: &str, create: bool) -> Result<String,
     let container = format!("{PREFIX}copy-{}", &util::sha256_hex(name.as_bytes())[..12]);
     let _ = docker(&["rm", "-f", "-v", &container], None, QUICK);
     create_cache_volume(name)?;
+    crate::progress::announce("waiting", Some(&format!("copy {name}")), None);
     let copied = docker(
         &[
             "run", "--rm", "--name", &container, "--label", &format!("{LABEL}.copy=1"), "--network", "none", "--user", "0:0",
@@ -977,6 +1035,7 @@ fn resolve_cache_volume(name: &str, image: &str, create: bool) -> Result<String,
         None,
         Duration::from_secs(4 * 3600),
     );
+    crate::progress::announce("waited", Some("copy"), Some(started.elapsed()));
     if copied.ok() {
         let _ = std::fs::remove_file(&copying);
         eprintln!("[cache] copied the volume {legacy} to {name} in {} s", started.elapsed().as_secs());
@@ -1036,6 +1095,13 @@ fn ensure_image(tag: &str, kind: &str, files: &[(&str, &str)]) -> Result<String,
             return Err(StageError::Infrastructure(format!("could not write the image build context: {error}")));
         }
     }
+    // An image build downloads (its base image, packages): one of the host's download slots.
+    let download = Slots::host().acquire(Pool::Downloads, 1);
+    if docker(&["image", "inspect", "--format", "{{.Id}}", tag], None, QUICK).ok() {
+        // Built by a process that held the slot meanwhile.
+        let _ = std::fs::remove_dir_all(&context);
+        return Ok(tag.to_string());
+    }
     eprintln!("rustspector: building the sandbox {kind} image {tag} (once)");
     let dockerfile = context.join("Dockerfile");
     let built = util::run(
@@ -1046,6 +1112,7 @@ fn ensure_image(tag: &str, kind: &str, files: &[(&str, &str)]) -> Result<String,
         None,
         Duration::from_secs(3600),
     );
+    drop(download);
     let _ = std::fs::remove_dir_all(&context);
     if !built.ok() {
         return Err(StageError::Infrastructure(format!(
@@ -1085,16 +1152,18 @@ impl Sandbox for DockerSandbox {
     }
 
     fn build(&mut self, variant: &str) -> Result<(), StageError> {
+        // The slots first (`ensure_networks`): the build's clock starts once they are held, and
+        // leaves out the waits for a download slot.
         self.ensure_networks()?;
         self.load_source()?;
         let started = Instant::now();
+        let waited = self.slot_wait;
         let budget = self.options.build_timeout;
-        let remaining = |started: Instant| budget.saturating_sub(started.elapsed()).max(Duration::from_secs(30));
         if self.target.launch.plan.is_some() {
-            return self.build_planned(variant, started, budget);
+            return self.build_planned(variant, started, waited, budget);
         }
         if self.target.language == crate::language::Language::Go {
-            return self.build_go(variant, started, budget);
+            return self.build_go(variant, started, waited, budget);
         }
         if !self.fetched {
             let locked = if self.target.launch.has_lockfile { " --locked" } else { "" };
@@ -1102,11 +1171,11 @@ impl Sandbox for DockerSandbox {
             // which every scan and build on the host shares, and a download that crawls is
             // aborted by the low-speed limit (`fetch_env`), never by a clock that also counts the
             // wait. Ten minutes ended five builds an hour while they waited.
-            let mut fetched = self.cargo(&format!("cargo fetch{locked}"), true, true, remaining(started));
+            let mut fetched = self.cargo(&format!("cargo fetch{locked}"), true, true, self.left(started, waited, budget));
             if !fetched.ok() && !locked.is_empty() && !fetched.timed_out {
                 // A lockfile that is behind the manifest is common in repositories under
                 // development; let cargo update it in the sandbox copy.
-                fetched = self.cargo("cargo fetch", true, true, remaining(started));
+                fetched = self.cargo("cargo fetch", true, true, self.left(started, waited, budget));
             }
             if !fetched.ok() {
                 return Err(StageError::Build(format!(
@@ -1125,11 +1194,11 @@ impl Sandbox for DockerSandbox {
             package = util::shell_quote(&launch.package),
             bin = util::shell_quote(&launch.bin),
         );
-        let mut built = self.cargo(&script, false, false, remaining(started));
+        let mut built = self.cargo(&script, false, false, self.left(started, waited, budget));
         let text = built.combined();
         if !built.ok() && !built.timed_out && (text.contains("Read-only file system") || text.contains("failed to open") && text.contains("/cargo-home")) {
             // Some cargo versions need to write lock files in their home even when offline.
-            built = self.cargo(&script, false, true, remaining(started));
+            built = self.cargo(&script, false, true, self.left(started, waited, budget));
         }
         // A crate that embeds the output of another build (a web frontend) the repository
         // does not commit gets an empty one; the server compiles and its routes still run.
@@ -1143,7 +1212,7 @@ impl Sandbox for DockerSandbox {
             }
             let names: Vec<&str> = missing.iter().map(|input| input.path.as_str()).collect();
             self.notes.push(format!("the build embeds files the repository does not contain; empty ones were created: {}", names.join(", ")));
-            built = self.cargo(&script, false, false, remaining(started));
+            built = self.cargo(&script, false, false, self.left(started, waited, budget));
         }
         if built.ok() {
             return Ok(());
@@ -1175,6 +1244,14 @@ impl Sandbox for DockerSandbox {
         // A planned program starts from its source tree (`/src` copied to `/app`); only its
         // start script is kept per variant.
         self.target.launch.plan.is_some()
+    }
+
+    fn set_model_fix(&mut self, proving: bool) {
+        self.model_fix = proving;
+    }
+
+    fn slot_wait(&self) -> Duration {
+        self.slot_wait
     }
 
     fn update_source(&mut self, file: &str, content: &str) -> Result<(), StageError> {
@@ -1479,6 +1556,8 @@ impl Sandbox for DockerSandbox {
         }
         self.networks_ready = false;
         self.source_loaded = false;
+        // Its containers are gone: the host's slots go to the next unit.
+        self.slots = None;
     }
 }
 

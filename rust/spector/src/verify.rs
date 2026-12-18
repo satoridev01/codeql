@@ -671,6 +671,8 @@ fn run_group_steps(
         args: Vec::new(),
         services: wanted,
         workdir: None,
+        // A cross-site scripting oracle renders the response in a browser container.
+        renders_html: active.iter().any(|index| matches!(exploit::family_of(&file.candidates[*index]), Ok(crate::classes::Family::Xss))),
     };
     let created: Result<Box<dyn Sandbox>, StageError> = match runtime {
         Runtime::Local => LocalSandbox::new(target, options.sandbox.clone()).map(|sandbox| Box::new(sandbox) as Box<dyn Sandbox>),

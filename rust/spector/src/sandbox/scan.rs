@@ -8,11 +8,13 @@
 //! the project's code, and the queries run in a third container that never saw that code
 //! run. Nothing but the SARIF log leaves the sandbox.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::codeql::EXTRACTOR_TOOLCHAIN;
+use crate::sandbox::slots::{Held, Pool, Slots};
 use crate::sandbox::docker::{cache_volume, docker, docker_owned, ensure_language_image, CARGO_VOLUME, GOMOD_VOLUME, LABEL, PREFIX, QUICK, USER};
 use crate::util;
 
@@ -69,6 +71,11 @@ struct Scan {
     fetch_env: Vec<String>,
     /// The CodeQL work directory (database, results) in RAM, when there is room for it.
     ram_work: Option<String>,
+    /// The host's container slot the scan holds until its containers are removed: it runs one at
+    /// a time.
+    slot: Option<Held>,
+    /// How long its containers waited for a download slot: the scan's clock leaves it out.
+    waited: Cell<Duration>,
 }
 
 impl Scan {
@@ -116,10 +123,18 @@ impl Scan {
         }
         command.extend([self.image.clone(), "sh".to_string(), "-c".to_string(), step.script.to_string(), "sh".to_string()]);
         command.extend(step.args.iter().cloned());
+        // A step with the network downloads: it holds one of the host's download slots while it
+        // runs, and its time limit starts once it has one.
+        let download = step.network.then(|| {
+            let held = Slots::host().acquire(Pool::Downloads, 1);
+            self.waited.set(self.waited.get() + held.waited());
+            held
+        });
         let output = docker_owned(&command, None, step.timeout);
         if output.timed_out {
             let _ = docker(&["rm", "-f", "-v", &name], None, QUICK);
         }
+        drop(download);
         output
     }
 
@@ -139,6 +154,8 @@ impl Scan {
 impl Drop for Scan {
     fn drop(&mut self) {
         self.remove();
+        // Its containers are gone: the slot goes to the next unit.
+        self.slot = None;
     }
 }
 
@@ -166,6 +183,9 @@ const JAVA_DEPENDENCY_DIR: &str = "/cargo-home/codeql-java-dependencies";
 pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
     let go = request.language == crate::language::Language::Go;
     let image = ensure_language_image(request.language).map_err(|error| error.message().to_string())?;
+    // One of the host's deterministic container slots before the first container (the scan runs
+    // one at a time), and before the scan's clock starts.
+    let slot = Slots::host().acquire(Pool::Deterministic, 1);
     // The dependency cache the language's downloads go to, shared by every scan and build (made
     // sure of before the scan's clock starts: its first use on a host may copy it from its old name).
     let cache = cache_volume(if go { GOMOD_VOLUME } else { CARGO_VOLUME }, &image, true)?;
@@ -181,9 +201,14 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
         run_label: defaults.run_label,
         cpu_shares: defaults.cpu_shares,
         ram_work,
+        slot: Some(slot),
+        waited: Cell::new(Duration::ZERO),
     };
     let started = Instant::now();
-    let remaining = |floor: u64| request.timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(floor));
+    let remaining = |floor: u64| {
+        let spent = started.elapsed().saturating_sub(scan.waited.get());
+        request.timeout.saturating_sub(spent).max(Duration::from_secs(floor))
+    };
 
     let volumes: Vec<String> = [scan.name("-src"), scan.name("-work")]
         .into_iter()
@@ -442,6 +467,8 @@ mod tests {
             cpu_shares: None,
             fetch_env: Vec::new(),
             ram_work: None,
+            slot: None,
+            waited: Cell::new(Duration::ZERO),
         };
         assert_eq!(scan.name("-src"), "codeql-scan-src-abc123");
         assert!(scan.labels().contains(&"ci.satori.spector.verify-run=pass_1".to_string()));

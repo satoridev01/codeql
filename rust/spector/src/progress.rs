@@ -66,21 +66,7 @@ impl Progress {
         if !self.enabled {
             return;
         }
-        let mut record = serde_json::json!({
-            "schema": 1,
-            "event": event,
-            "elapsed_ms": self.started.elapsed().as_millis() as u64,
-        });
-        if let Some(fingerprint) = fingerprint {
-            record["fingerprint"] = fingerprint.into();
-        }
-        if let Some(evidence) = evidence {
-            record["evidence"] = evidence.into();
-        }
-        if let Some(duration) = duration {
-            record["duration_ms"] = (duration.as_millis() as u64).into();
-        }
-        eprintln!("{MARKER}{record}");
+        print(self.started, event, fingerprint, evidence, duration);
     }
 
     /// True once the probe budget is spent. Checked before every sandbox call, not only
@@ -97,6 +83,36 @@ impl Progress {
         if self.debug {
             eprintln!("[verify] {}", message.as_ref());
         }
+    }
+}
+
+fn print(started: Instant, event: &str, fingerprint: Option<&str>, evidence: Option<&str>, duration: Option<Duration>) {
+    let mut record = serde_json::json!({
+        "schema": 1,
+        "event": event,
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+    });
+    if let Some(fingerprint) = fingerprint {
+        record["fingerprint"] = fingerprint.into();
+    }
+    if let Some(evidence) = evidence {
+        record["evidence"] = evidence.into();
+    }
+    if let Some(duration) = duration {
+        record["duration_ms"] = (duration.as_millis() as u64).into();
+    }
+    eprintln!("{MARKER}{record}");
+}
+
+/// An event of something that has no `Progress` at hand (a sandbox or a scan waiting for one
+/// of the host's slots), printed as `Progress` prints one when `SPECTOR_PROGRESS` asks for them.
+/// `waiting` (the evidence says for what) and `waited` (its duration) bracket a wait, which a
+/// controller does not count against the stage's time limit.
+pub fn announce(event: &str, evidence: Option<&str>, duration: Option<Duration>) {
+    static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let started = *STARTED.get_or_init(Instant::now);
+    if std::env::var("SPECTOR_PROGRESS").is_ok_and(|value| !value.is_empty() && value != "0") {
+        print(started, event, None, evidence, duration);
     }
 }
 

@@ -226,7 +226,7 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
             logs.append({"ts": event.get("ts"), "level": event.get("level"), "message": event.get("message")})
         elif kind == "resources":
             latest_resources = {name: event.get(name) for name in ("cpu", "mem_used_gb", "mem_total_gb", "disk_free_gb",
-                                                                   "slots", "running", "queued", "github", "ts")}
+                                                                   "slots", "running", "queued", "github", "containers", "ts")}
     finding_table: Dict[str, Counter] = defaultdict(Counter)
     verified: List[Dict[str, Any]] = []
     #: recipe -> [verified findings whose fix the model wrote with it shown, of those proven]
@@ -437,6 +437,14 @@ def render(summary: Dict[str, Any]) -> str:
         lines.append("HOST: cpu %s, memory %s/%s GiB, disk free %s GiB, slots %s, running %s, queued %s, github %s" % (
             resources.get("cpu"), resources.get("mem_used_gb"), resources.get("mem_total_gb"), resources.get("disk_free_gb"),
             resources.get("slots"), resources.get("running"), resources.get("queued"), resources.get("github")))
+        containers = resources.get("containers")
+        if isinstance(containers, dict) and containers:
+            # Held by every engine process of the host (and the clones), of each pool's size.
+            pools = [pool for pool in ("deterministic", "ai", "downloads") if pool in containers]
+            pools += sorted(pool for pool in containers if pool not in pools)
+            lines.append("HOST SLOTS: " + ", ".join(
+                "%s %s/%s" % (pool, containers[pool][0], containers[pool][1]) for pool in pools
+                if isinstance(containers[pool], list) and len(containers[pool]) == 2))
     lines.append("")
     lines.append("VERIFIED FINDINGS")
     lines += _table([[entry.get("severity"), entry.get("class"), entry.get("repository"), entry.get("entry"),

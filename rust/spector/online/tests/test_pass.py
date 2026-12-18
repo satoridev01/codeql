@@ -42,6 +42,9 @@ FAKE_SCANNER = textwrap.dedent('''\
                 "sink": {"file": "src/main.rs", "line": 3, "api": "std::fs::read_to_string"}, "trace": []}
     if args[:1] == ["scan"]:
         assert "--scan-runtime" in args and opt("--scan-runtime") == "docker", args
+        assert os.environ.get("SPECTOR_PROGRESS") == "1", "a scan's waits for the host's slots are followed"
+        print('@@SPECTOR_PROGRESS@@{"schema":1,"event":"waiting","evidence":"deterministic 10/10","elapsed_ms":1}', file=sys.stderr)
+        print('@@SPECTOR_PROGRESS@@{"schema":1,"event":"waited","evidence":"deterministic","duration_ms":5,"elapsed_ms":6}', file=sys.stderr)
         if opt("--sarif"):
             assert json.load(open(opt("--sarif"))) == {"runs": []}, "the kept log is the one reused"
         if opt("--keep-sarif"):
@@ -246,7 +249,9 @@ class PassTests(unittest.TestCase):
         repos.write_text("# three repositories\no/shop\nhttps://github.com/o/clean\no/cli\no/missing\n", encoding="utf-8")
         self.repos = str(repos)
         self.patches = [mock.patch.object(github, "clone", fake_clone),
-                        mock.patch.object(resources, "docker_cleanup", lambda prefix: 0)]
+                        mock.patch.object(resources, "docker_cleanup", lambda prefix: 0),
+                        # The host's slots of this test only.
+                        mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.directory / "cache")})]
         for patch in self.patches:
             patch.start()
             self.addCleanup(patch.stop)
@@ -269,6 +274,25 @@ class PassTests(unittest.TestCase):
             code = controller.run()
         events = status.read_events(self.directory / "state")
         return code, events, backend, reviewer, lines
+
+    def test_a_clone_holds_the_hosts_download_slot_and_a_scans_wait_is_shown(self):
+        held = []
+
+        def recording_clone(repository, dest, **kwargs):
+            held.append(resources.slots_in_use()["downloads"][0])
+            return fake_clone(repository, dest, **kwargs)
+
+        with mock.patch.object(github, "clone", recording_clone):
+            code, events, backend, reviewer, lines = self.run_pass()
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(held and all(count == 1 for count in held), held)
+        self.assertEqual(resources.slots_in_use()["downloads"][0], 0, "let go after each clone")
+        self.assertTrue((self.directory / "cache" / "codeql-spector" / "slots" / "downloads" / "0.lock").is_file(),
+                        "the engine's lock file")
+        waits = [event for event in events if event["type"] == "progress" and event.get("event") == "waiting"]
+        self.assertTrue(any(event.get("evidence") == "deterministic 10/10" for event in waits), waits)
+        report = status.report(self.directory / "state")
+        self.assertIn("HOST SLOTS: deterministic 0/10, ai 0/2, downloads 0/1", report)
 
     def test_a_verified_finding_is_reviewed_and_synchronized_and_the_others_are_settled(self):
         code, events, backend, reviewer, lines = self.run_pass()

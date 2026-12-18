@@ -703,6 +703,13 @@ fn doctor() -> u8 {
         "docker",
         if sandbox::docker::available() { Ok("daemon answers".to_string()) } else { Err("no daemon answers".to_string()) },
     );
+    // The host-wide slots every engine process of this host shares (`sandbox::slots`).
+    let slots = sandbox::slots::Slots::host();
+    let pools: Vec<String> = [sandbox::slots::Pool::Deterministic, sandbox::slots::Pool::Ai, sandbox::slots::Pool::Downloads]
+        .into_iter()
+        .map(|pool| format!("{} {}/{}", pool.name(), slots.in_use(pool), slots.size(pool)))
+        .collect();
+    println!("note     slots in use on this host: {}", pools.join(", "));
     let local = check(
         "local runtime",
         if sandbox::local::disposable() {

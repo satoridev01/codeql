@@ -145,9 +145,12 @@ pub struct FixTarget<'a> {
 
 pub fn fix(session: &mut Session, hit: &Attempt, poc: &Poc, target: &FixTarget, options: &FixOptions) -> Fix {
     let started = Instant::now();
+    let waited = session.sandbox.slot_wait();
     let candidate = session.candidate;
     session.progress.event("fix_started", Some(&candidate.fingerprint), None, None);
-    let mut outcome = search(session, hit, poc, target, options, started);
+    let mut outcome = search(session, hit, poc, target, options, started, waited);
+    // What follows restores the verification's own program: deterministic work again.
+    session.sandbox.set_model_fix(false);
     if outcome.strategy.as_deref() != Some("replay") && outcome.attempts.unwrap_or(0) > 0 {
         // Which recipes the model was shown: what proven fixes are counted against.
         outcome.recipes = fix_recipes(&candidate.class).into_iter().map(|recipe| recipe.id).collect();
@@ -162,7 +165,9 @@ pub fn fix(session: &mut Session, hit: &Attempt, poc: &Poc, target: &FixTarget, 
     outcome
 }
 
-fn search(session: &mut Session, hit: &Attempt, poc: &Poc, target: &FixTarget, options: &FixOptions, started: Instant) -> Fix {
+/// `waited`: how long the sandbox had waited for the host's slots when the stage started; the
+/// waits since (a move to the AI slots) are not the stage's time.
+fn search(session: &mut Session, hit: &Attempt, poc: &Poc, target: &FixTarget, options: &FixOptions, started: Instant, waited: Duration) -> Fix {
     let candidate = session.candidate;
     let benign = match exploit::establish_benign(session, hit) {
         Ok(Some(benign)) => benign,
@@ -215,7 +220,8 @@ fn search(session: &mut Session, hit: &Attempt, poc: &Poc, target: &FixTarget, o
 
     let window = excerpt_window(target.pristine, candidate);
     for _ in 0..options.attempts {
-        if started.elapsed() >= options.timeout {
+        let slot_waits = session.sandbox.slot_wait().saturating_sub(waited);
+        if started.elapsed().saturating_sub(slot_waits) >= options.timeout {
             rejected.push(Rejected { strategy: "llm".to_string(), reason: "the fix budget was spent".to_string() });
             break;
         }
@@ -249,6 +255,8 @@ fn search(session: &mut Session, hit: &Attempt, poc: &Poc, target: &FixTarget, o
             rejected_diffs.push(diff);
             continue;
         }
+        // The containers prove a change a model wrote: AI work, on the host's AI slots.
+        session.sandbox.set_model_fix(true);
         match prove(session, hit, &benign, target, &text) {
             Ok(controls) => {
                 if let Some(stage) = &options.stage {

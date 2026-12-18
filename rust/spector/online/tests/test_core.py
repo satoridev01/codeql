@@ -47,6 +47,13 @@ class UtilTests(unittest.TestCase):
         stopped = util.run([sys.executable, "-c", "import time; time.sleep(30)"], timeout=30, stop=lambda: True)
         self.assertTrue(stopped.stopped)
 
+    def test_a_childs_waits_for_the_host_move_its_time_limit(self):
+        finished = util.run([sys.executable, "-c", "import time; time.sleep(1.5)"], timeout=0.5, paused=lambda: 5.0)
+        self.assertTrue(finished.ok, finished)
+        self.assertFalse(finished.timed_out)
+        bounded = util.run([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.5, paused=lambda: -9.0)
+        self.assertTrue(bounded.timed_out)
+
     def test_the_child_environment_carries_no_credentials(self):
         os.environ["RSONLINE_TEST_TOKEN"] = "x"
         try:
@@ -200,6 +207,86 @@ class ResourceTests(unittest.TestCase):
         gate.release()
         gate.release()
         self.assertFalse(gate.acquire(lambda: True, admit=lambda: False), "admission can hold a free slot")
+
+    def test_the_host_slots_are_read_as_the_engine_reads_them(self):
+        self.assertEqual(resources.slot_sizes({}), {"deterministic": 10, "ai": 2, "downloads": 1})
+        self.assertEqual(resources.slot_sizes({"SPECTOR_CONTAINERS": "8", "SPECTOR_AI_CONTAINERS": "3", "SPECTOR_DOWNLOADS": "2"}),
+                         {"deterministic": 5, "ai": 3, "downloads": 2})
+        self.assertEqual(resources.slot_sizes({"SPECTOR_CONTAINERS": "x", "SPECTOR_AI_CONTAINERS": "30", "SPECTOR_DOWNLOADS": "0"}),
+                         {"deterministic": 1, "ai": 11, "downloads": 1})
+        self.assertEqual(resources.slot_sizes({"SPECTOR_CONTAINERS": "-4"}), {"deterministic": 10, "ai": 2, "downloads": 1})
+        self.assertEqual(resources.slots_dir({"XDG_CACHE_HOME": "/c", "HOME": "/h"}), Path("/c/codeql-spector/slots"))
+        self.assertEqual(resources.slots_dir({"HOME": "/h"}), Path("/h/.cache/codeql-spector/slots"))
+
+    def test_slots_are_taken_all_or_none_and_let_go(self):
+        sizes = {"deterministic": 3, "ai": 1, "downloads": 1}
+        with tempfile.TemporaryDirectory() as root:
+            first, _ = resources.try_slots("deterministic", 2, root=Path(root), sizes=sizes)
+            self.assertEqual(first.count, 2)
+            # One free slot is not two: the one it could take is let go again.
+            none, busy = resources.try_slots("deterministic", 2, root=Path(root), sizes=sizes)
+            self.assertIsNone(none)
+            self.assertEqual(busy, 2)
+            self.assertEqual(resources.slots_in_use(root=Path(root), sizes=sizes),
+                             {"deterministic": [2, 3], "ai": [0, 1], "downloads": [0, 1]})
+            # A unit larger than its pool takes the whole pool.
+            whole, _ = resources.try_slots("ai", 5, root=Path(root), sizes=sizes)
+            self.assertEqual(whole.count, 1)
+            first.release()
+            whole.release()
+            self.assertEqual(resources.slots_in_use(root=Path(root), sizes=sizes)["deterministic"], [0, 3])
+            with resources.acquire_slots("deterministic", 3, root=Path(root), sizes=sizes) as held:
+                self.assertEqual(held.count, 3)
+            self.assertEqual(resources.slots_in_use(root=Path(root), sizes=sizes)["deterministic"], [0, 3])
+            self.assertTrue((Path(root) / "deterministic" / "2.lock").is_file(), "the engine's file names")
+
+    def test_a_clone_waits_for_the_download_slot(self):
+        sizes = {"deterministic": 1, "ai": 1, "downloads": 1}
+        with tempfile.TemporaryDirectory() as root:
+            engine, _ = resources.try_slots("downloads", root=Path(root), sizes=sizes)
+            told = []
+            self.assertIsNone(resources.acquire_slots("downloads", root=Path(root), sizes=sizes, on_wait=told.append,
+                                                      stop=lambda: bool(told)))
+            self.assertEqual(told, ["downloads 1/1"])
+            threading.Timer(0.3, engine.release).start()
+            held = resources.acquire_slots("downloads", root=Path(root), sizes=sizes, stop=lambda: False)
+            self.assertEqual(held.count, 1)
+            self.assertGreaterEqual(held.waited, 0.25)
+            held.release()
+
+    def test_a_unit_waits_for_the_turn_of_the_one_before_it(self):
+        sizes = {"deterministic": 2, "ai": 1, "downloads": 1}
+        with tempfile.TemporaryDirectory() as root:
+            # The engine's unit whose turn it is (it waits for two slots, holding none).
+            turn = resources._locked(Path(root) / "deterministic" / "turn.lock")
+            told = []
+            self.assertIsNone(resources.acquire_slots("deterministic", root=Path(root), sizes=sizes, on_wait=told.append,
+                                                      stop=lambda: bool(told)))
+            self.assertEqual(told, ["deterministic 0/2"])
+            os.close(turn)
+            held = resources.acquire_slots("deterministic", root=Path(root), sizes=sizes, stop=lambda: False)
+            self.assertEqual(held.count, 1)
+            held.release()
+
+    def test_slots_that_cannot_be_used_limit_nothing(self):
+        with tempfile.TemporaryDirectory() as root:
+            blocked = Path(root) / "file"
+            blocked.write_text("", encoding="utf-8")
+            held = resources.acquire_slots("downloads", root=blocked, sizes={"deterministic": 1, "ai": 1, "downloads": 1})
+            self.assertEqual(held.count, 0)
+
+    def test_the_waits_a_child_reports_are_added_up(self):
+        waits = resources.SlotWaits()
+        self.assertEqual(waits.seconds(), 0.0)
+        waits.on_event("waiting")
+        time.sleep(0.05)
+        self.assertGreater(waits.seconds(), 0.04, "a wait counts while it lasts")
+        waits.on_event("waited")
+        done = waits.seconds()
+        time.sleep(0.05)
+        self.assertEqual(waits.seconds(), done)
+        waits.on_event("app_ready")
+        self.assertEqual(waits.seconds(), done)
 
     def test_the_machine_reports_disk_everywhere(self):
         with tempfile.TemporaryDirectory() as directory:

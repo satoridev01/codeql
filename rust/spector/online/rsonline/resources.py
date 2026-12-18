@@ -7,12 +7,15 @@ of a job carries. It never prunes anything it did not create.
 """
 from __future__ import annotations
 
+import fcntl
 import heapq
 import os
+import random
 import shutil
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from . import util
 
@@ -225,6 +228,206 @@ def docker_cleanup(prefix: str) -> int:
 
 def docker_available() -> bool:
     return _docker(["info", "--format", "{{.ServerVersion}}"], timeout=30.0).ok
+
+
+# ------------------------------------------------------------------------------ host slots
+#
+# The engine limits how many of its containers run at once on the host, across every process,
+# and how many download at once (`src/sandbox/slots.rs`): counting semaphores made of lock files,
+# `<cache>/codeql-spector/slots/<pool>/<n>.lock`, a slot held while its file is locked (flock),
+# let go of when the file closes or its process dies. A clone downloads too: it takes the same
+# `downloads` slot, so a clone and a dependency download never share the link.
+
+SLOT_POOLS = ("deterministic", "ai", "downloads")
+
+
+def slot_sizes(env: Optional[Mapping[str, str]] = None) -> Dict[str, int]:
+    """Slots per pool, read as the engine reads them: `SPECTOR_CONTAINERS` (12) split into
+    `SPECTOR_AI_CONTAINERS` (2) and the rest, and `SPECTOR_DOWNLOADS` (1); one of each at least."""
+    env = os.environ if env is None else env
+
+    def number(name: str, default: int) -> int:
+        try:
+            value = int(str(env.get(name, "")).strip())
+        except ValueError:
+            return default
+        return value if value >= 0 else default
+
+    total = max(2, number("SPECTOR_CONTAINERS", 12))
+    ai = min(max(1, number("SPECTOR_AI_CONTAINERS", 2)), total - 1)
+    return {"deterministic": total - ai, "ai": ai, "downloads": max(1, number("SPECTOR_DOWNLOADS", 1))}
+
+
+def slots_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    """The host's slots: `$XDG_CACHE_HOME/codeql-spector/slots`, else `~/.cache/codeql-spector/slots`."""
+    env = os.environ if env is None else env
+    xdg = env.get("XDG_CACHE_HOME")
+    base = Path(xdg) if xdg else Path(env.get("HOME") or os.path.expanduser("~")) / ".cache"
+    return base / "codeql-spector" / "slots"
+
+
+def _locked(path: Path) -> Optional[int]:
+    """The descriptor of the slot's file, locked; None when another open of it holds the lock."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(descriptor)
+        return None
+    except OSError:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+class HostSlots:
+    """Slots of one pool, held until `release` (or the end of a `with`)."""
+
+    def __init__(self, pool: str, descriptors: List[int], waited: float = 0.0) -> None:
+        self.pool = pool
+        self._descriptors = descriptors
+        self.waited = waited
+
+    @property
+    def count(self) -> int:
+        return len(self._descriptors)
+
+    def release(self) -> None:
+        descriptors, self._descriptors = self._descriptors, []
+        for descriptor in descriptors:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+
+    def __enter__(self) -> "HostSlots":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.release()
+
+
+def try_slots(pool: str, weight: int = 1, *, root: Optional[Path] = None,
+              sizes: Optional[Mapping[str, int]] = None) -> Tuple[Optional[HostSlots], int]:
+    """`weight` slots of `pool` (one at least, the pool at most) when that many are free, else
+    none and how many others hold: the slots are tried in ascending order, and every one taken is
+    let go again when not all of them could be."""
+    sizes = slot_sizes() if sizes is None else sizes
+    directory = (slots_dir() if root is None else Path(root)) / pool
+    size = sizes[pool]
+    wanted = min(max(1, weight), size)
+    taken: List[int] = []
+    busy = 0
+    try:
+        for slot in range(size):
+            descriptor = _locked(directory / ("%d.lock" % slot))
+            if descriptor is None:
+                busy += 1
+                continue
+            taken.append(descriptor)
+            if len(taken) == wanted:
+                return HostSlots(pool, taken), busy
+    except OSError:
+        HostSlots(pool, taken).release()
+        raise
+    HostSlots(pool, taken).release()
+    return None, busy
+
+
+def acquire_slots(pool: str, weight: int = 1, *, stop: Optional[Callable[[], bool]] = None,
+                  on_wait: Optional[Callable[[str], None]] = None, root: Optional[Path] = None,
+                  sizes: Optional[Mapping[str, int]] = None) -> Optional[HostSlots]:
+    """`weight` slots of `pool`, waiting until that many are free at once; None when `stop()`
+    turned true first. Units take the pool's slots in turn (its `turn.lock`), as the engine's do.
+    `on_wait` is told once what the wait is for (`downloads 1/1`). Slots that cannot be used at
+    all (no writable cache directory) limit nothing: the result holds none."""
+    sizes = slot_sizes() if sizes is None else sizes
+    base = slots_dir() if root is None else Path(root)
+    started = time.monotonic()
+    told: List[bool] = []
+
+    def tell(busy: int) -> None:
+        if not told and on_wait is not None:
+            told.append(True)
+            on_wait("%s %d/%d" % (pool, busy, sizes[pool]))
+
+    def pause(seconds: float) -> bool:
+        """False when `stop()` turned true while it paused."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if stop is not None and stop():
+                return False
+            time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+        return not (stop is not None and stop())
+
+    try:
+        turn = _locked(base / pool / "turn.lock")
+        while turn is None:
+            tell(slots_in_use(root=base, sizes=sizes)[pool][0])
+            if not pause(0.5):
+                return None
+            turn = _locked(base / pool / "turn.lock")
+    except OSError:
+        return HostSlots(pool, [], time.monotonic() - started)
+    try:
+        wait = 0.5
+        while True:
+            try:
+                held, busy = try_slots(pool, weight, root=base, sizes=sizes)
+            except OSError:
+                return HostSlots(pool, [], time.monotonic() - started)
+            if held is not None:
+                held.waited = time.monotonic() - started
+                return held
+            tell(busy)
+            if not pause(wait + random.uniform(0.0, 0.75)):
+                return None
+            wait = min(10.0, wait * 1.5)
+    finally:
+        os.close(turn)
+
+
+def slots_in_use(*, root: Optional[Path] = None, sizes: Optional[Mapping[str, int]] = None) -> Dict[str, List[int]]:
+    """`{pool: [held, size]}` for every pool, held by any process of the host."""
+    sizes = slot_sizes() if sizes is None else sizes
+    base = slots_dir() if root is None else Path(root)
+    table: Dict[str, List[int]] = {}
+    for pool in SLOT_POOLS:
+        held = 0
+        for slot in range(sizes[pool]):
+            try:
+                descriptor = _locked(base / pool / ("%d.lock" % slot))
+            except OSError:
+                continue
+            if descriptor is None:
+                held += 1
+            else:
+                os.close(descriptor)
+        table[pool] = [held, sizes[pool]]
+    return table
+
+
+class SlotWaits:
+    """How long a child of the engine has waited for the host's slots, from its progress events
+    (`waiting` ... `waited`): a stage's time limit leaves that time out."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._total = 0.0
+        self._since: Optional[float] = None
+
+    def on_event(self, name: Any) -> None:
+        with self._lock:
+            if name == "waiting" and self._since is None:
+                self._since = time.monotonic()
+            elif name == "waited" and self._since is not None:
+                self._total += time.monotonic() - self._since
+                self._since = None
+
+    def seconds(self) -> float:
+        with self._lock:
+            return self._total + (time.monotonic() - self._since if self._since is not None else 0.0)
 
 
 def wait_until(predicate: Callable[[], bool], stop: Callable[[], bool], poll: float = 1.0) -> bool:
