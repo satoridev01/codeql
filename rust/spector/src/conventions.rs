@@ -28,7 +28,7 @@ pub fn plan(root: &Path, language: Language, files: &[String]) -> Option<BuildPl
     let base = root.join(&directory);
     let mut plan = match language {
         Language::JavaScript => node(&base)?,
-        Language::Python => python(&base)?,
+        Language::Python => return python(root, &base),
         Language::Java => java(&base)?,
         Language::Ruby => ruby(&base)?,
         Language::CSharp => dotnet(&base)?,
@@ -139,12 +139,9 @@ fn python_files(base: &Path) -> Vec<(PathBuf, String)> {
 /// Where the app object of `constructor` is: `pkg.app:app` for a module-level `app = <constructor>(`,
 /// or `pkg.app:create_app` with `true` for one made in a module-level function that takes no
 /// required argument (an application factory), which the server calls.
-fn app_object(base: &Path, files: &[(PathBuf, String)], constructor: &str) -> Option<(String, bool)> {
+fn app_object(files: &[(PathBuf, String)], constructor: &str) -> Option<(PathBuf, String, bool)> {
     let made = format!("= {constructor}(");
     files.iter().find_map(|(path, text)| {
-        let relative = path.strip_prefix(base).ok()?.with_extension("");
-        let module = relative.to_string_lossy().replace(['/', '\\'], ".");
-        let module = module.trim_end_matches(".__init__").to_string();
         let lines: Vec<&str> = text.lines().collect();
         lines.iter().enumerate().find_map(|(index, line)| {
             let trimmed = line.trim_start();
@@ -156,7 +153,7 @@ fn app_object(base: &Path, files: &[(PathBuf, String)], constructor: &str) -> Op
                 return None;
             }
             if trimmed.len() == line.len() {
-                return Some((format!("{module}:{variable}"), false));
+                return Some((path.clone(), variable.to_string(), false));
             }
             // Inside a function: the module-level `def` above it, when it needs no argument.
             let header = (0..index).rev().find(|at| lines[*at].starts_with("def ") || lines[*at].starts_with("async def "))?;
@@ -169,45 +166,100 @@ fn app_object(base: &Path, files: &[(PathBuf, String)], constructor: &str) -> Op
                 .map(str::trim)
                 .filter(|parameter| !parameter.is_empty() && !parameter.starts_with('*') && *parameter != "/")
                 .any(|parameter| !parameter.contains('='));
-            (!required && !name.is_empty()).then(|| (format!("{module}:{name}"), true))
+            (!required && !name.is_empty()).then(|| (path.clone(), name.to_string(), true))
         })
     })
 }
 
-fn python(base: &Path) -> Option<BuildPlan> {
-    let mut fetch = vec!["python3 -m venv .venv"];
-    if base.join("requirements.txt").is_file() {
-        fetch.push(".venv/bin/pip install -q -r requirements.txt");
-    } else if base.join("pyproject.toml").is_file() || base.join("setup.py").is_file() {
-        fetch.push(".venv/bin/pip install -q .");
-    } else if base.join("Pipfile").is_file() {
-        fetch.push(".venv/bin/pip install -q pipenv && .venv/bin/pipenv requirements > .spector-requirements.txt && .venv/bin/pip install -q -r .spector-requirements.txt");
+/// Where a Python module is imported from, and its name there: the first directory above `file`
+/// that is not a package (no `__init__.py`), so the module's relative imports (`from ..config
+/// import`) resolve, unless that is below `base` (then `base`, as the program's own directory).
+fn import_root(base: &Path, file: &Path) -> (PathBuf, String) {
+    let mut directory = file.parent().map(Path::to_path_buf).unwrap_or_else(|| base.to_path_buf());
+    while directory.join("__init__.py").is_file() && directory.parent().is_some() {
+        directory = directory.parent().map(Path::to_path_buf).unwrap_or_default();
     }
+    let root = if base.starts_with(&directory) { directory } else { base.to_path_buf() };
+    let relative = file.strip_prefix(&root).map(Path::to_path_buf).unwrap_or_else(|_| file.to_path_buf()).with_extension("");
+    let module = relative.to_string_lossy().replace(['/', '\\'], ".");
+    (root, module.trim_end_matches(".__init__").to_string())
+}
+
+/// A path from `from` to `to` (an ancestor or the same directory, or below it).
+fn relative_to(from: &Path, to: &Path) -> String {
+    if let Ok(below) = to.strip_prefix(from) {
+        let below = below.to_string_lossy().replace('\\', "/");
+        return if below.is_empty() { ".".to_string() } else { below };
+    }
+    let ups = from.strip_prefix(to).map(|above| above.components().count()).unwrap_or(0);
+    vec![".."; ups].join("/")
+}
+
+/// The Python program in `base` (relative to the repository `root`): Django by its `manage.py`,
+/// an ASGI/WSGI app object (FastAPI, Flask) started where its package is importable, else a
+/// script with a `__main__`. Dependencies are installed from every requirements file between
+/// the program and the directory it starts in.
+fn python(root: &Path, base: &Path) -> Option<BuildPlan> {
     let env = [("PORT", "8080"), ("HOST", "0.0.0.0"), ("DEBUG", "1"), ("DJANGO_DEBUG", "1"), ("PYTHONUNBUFFERED", "1")];
-    if base.join("manage.py").is_file() {
-        return Some(plan_of(
+    let files = python_files(base);
+    let app = app_object(&files, "FastAPI").map(|found| ("FastAPI", found)).or_else(|| app_object(&files, "Flask").map(|found| ("Flask", found)));
+    let (start_dir, server) = match (&app, base.join("manage.py").is_file()) {
+        (Some((kind, (file, object, factory))), false) => {
+            let (start_dir, module) = import_root(base, file);
+            (start_dir, Some((*kind, format!("{module}:{object}"), *factory)))
+        }
+        _ => (base.to_path_buf(), None),
+    };
+    // The requirements of the program and of each directory up to where it starts.
+    let mut fetch = vec!["python3 -m venv .venv".to_string()];
+    let mut directory = base.to_path_buf();
+    let mut requirements = Vec::new();
+    loop {
+        if directory.join("requirements.txt").is_file() {
+            requirements.push(format!("{}/requirements.txt", relative_to(&start_dir, &directory)).trim_start_matches("./").to_string());
+        }
+        if directory == start_dir || !directory.pop() || !directory.starts_with(&start_dir) {
+            break;
+        }
+    }
+    if !requirements.is_empty() {
+        for file in requirements.iter().rev() {
+            fetch.push(format!(".venv/bin/pip install -q -r {file}"));
+        }
+    } else if base.join("pyproject.toml").is_file() || base.join("setup.py").is_file() {
+        fetch.push(format!(".venv/bin/pip install -q {}", relative_to(&start_dir, base)));
+    } else if base.join("Pipfile").is_file() {
+        fetch.push(".venv/bin/pip install -q pipenv && .venv/bin/pipenv requirements > .spector-requirements.txt && .venv/bin/pip install -q -r .spector-requirements.txt".to_string());
+    }
+    let fetch_refs: Vec<&str> = fetch.iter().map(String::as_str).collect();
+    let workdir = relative_to(root, &start_dir);
+    let mut plan = if base.join("manage.py").is_file() {
+        plan_of(
             "python",
-            &fetch,
+            &fetch_refs,
             &[".venv/bin/python manage.py migrate --noinput"],
             ".venv/bin/python manage.py runserver 0.0.0.0:8080 --noreload",
             &env,
-        ));
-    }
-    let files = python_files(base);
-    if let Some((app, factory)) = app_object(base, &files, "FastAPI") {
-        fetch.push(".venv/bin/pip install -q uvicorn");
-        let factory = if factory { " --factory" } else { "" };
-        return Some(plan_of("python", &fetch, &[], &format!(".venv/bin/python -m uvicorn{factory} {app} --host 0.0.0.0 --port 8080"), &env));
-    }
-    if let Some((app, factory)) = app_object(base, &files, "Flask") {
-        // Flask calls a factory named with its call: `--app 'pkg.app:create_app()'`.
-        let app = if factory { format!("'{app}()'") } else { app };
-        return Some(plan_of("python", &fetch, &[], &format!(".venv/bin/python -m flask --app {app} run --host 0.0.0.0 --port 8080"), &env));
-    }
-    let script = ["app.py", "main.py", "server.py", "run.py"].iter().find(|name| {
-        std::fs::read_to_string(base.join(name)).is_ok_and(|text| text.contains("__main__"))
-    })?;
-    Some(plan_of("python", &fetch, &[], &format!(".venv/bin/python {script}"), &env))
+        )
+    } else if let Some((kind, target, factory)) = server {
+        if kind == "FastAPI" {
+            let mut with_server = fetch_refs.clone();
+            with_server.push(".venv/bin/pip install -q uvicorn");
+            let factory = if factory { " --factory" } else { "" };
+            plan_of("python", &with_server, &[], &format!(".venv/bin/python -m uvicorn{factory} {target} --host 0.0.0.0 --port 8080"), &env)
+        } else {
+            // Flask calls a factory named with its call: `--app 'pkg.app:create_app()'`.
+            let target = if factory { format!("'{target}()'") } else { target };
+            plan_of("python", &fetch_refs, &[], &format!(".venv/bin/python -m flask --app {target} run --host 0.0.0.0 --port 8080"), &env)
+        }
+    } else {
+        let script = ["app.py", "main.py", "server.py", "run.py"].iter().find(|name| {
+            std::fs::read_to_string(base.join(name)).is_ok_and(|text| text.contains("__main__"))
+        })?;
+        plan_of("python", &fetch_refs, &[], &format!(".venv/bin/python {script}"), &env)
+    };
+    plan.workdir = if workdir == "." || workdir.is_empty() { ".".to_string() } else { workdir };
+    Some(plan)
 }
 
 fn java(base: &Path) -> Option<BuildPlan> {
@@ -485,6 +537,23 @@ mod tests {
         let main = plan(&example_root, Language::Python, &["examples/demo-server/server.py".to_string()]).unwrap();
         assert_eq!((main.workdir.as_str(), main.start.contains("uvicorn app:app")), (".", true), "{}", main.start);
         let _ = std::fs::remove_dir_all(example_root);
+
+        // A module with package-relative imports starts where its outermost package is importable,
+        // with the requirements of each directory on the way.
+        let package_root = crate::util::temp_dir("spector-conventions-package").unwrap();
+        write(&package_root, "adapters/__init__.py", "");
+        write(&package_root, "adapters/requirements.txt", "httpx\n");
+        write(&package_root, "adapters/serving/__init__.py", "");
+        write(&package_root, "adapters/serving/requirements.txt", "fastapi\n");
+        write(&package_root, "adapters/serving/config.py", "X = 1\n");
+        write(&package_root, "adapters/serving/gateway/__init__.py", "");
+        write(&package_root, "adapters/serving/gateway/app.py", "from fastapi import FastAPI\nfrom ..config import X\n\ndef create_app():\n    app = FastAPI()\n    return app\n");
+        let packaged = plan(&package_root, Language::Python, &["adapters/serving/gateway/app.py".to_string()]).unwrap();
+        assert_eq!(packaged.workdir, ".");
+        assert!(packaged.start.contains("uvicorn --factory adapters.serving.gateway.app:create_app"), "{}", packaged.start);
+        assert!(packaged.fetch.contains(&".venv/bin/pip install -q -r adapters/requirements.txt".to_string()), "{:?}", packaged.fetch);
+        assert!(packaged.fetch.contains(&".venv/bin/pip install -q -r adapters/serving/requirements.txt".to_string()), "{:?}", packaged.fetch);
+        let _ = std::fs::remove_dir_all(package_root);
 
         // An application factory: the server calls it (no module-level app to name).
         let factory_root = crate::util::temp_dir("spector-conventions-factory").unwrap();
