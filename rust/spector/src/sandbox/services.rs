@@ -107,18 +107,33 @@ impl Service {
     /// input in the program's database and prints rows tab-separated, without headers, failing
     /// on the first error. `None` for a service that is not a SQL database.
     pub fn client(self) -> Option<Vec<String>> {
-        let (password, command): (&str, &[&str]) = match self {
+        self.client_for(DATABASE)
+    }
+
+    /// `client`, in the database `database` of the service (a program may create its own,
+    /// named by its configuration rather than by the sandbox's settings).
+    pub fn client_for(self, database: &str) -> Option<Vec<String>> {
+        let (password, command): (&str, Vec<&str>) = match self {
             Service::Postgres => (
                 "PGPASSWORD",
-                &["psql", "-X", "-q", "-A", "-t", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", USER, "-d", DATABASE],
+                vec!["psql", "-X", "-q", "-A", "-t", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", USER, "-d", database],
             ),
             // Its root has every table of every database (`MYSQL_ROOT_PASSWORD`).
-            Service::Mysql => ("MYSQL_PWD", &["mysql", "-h", "127.0.0.1", "-uroot", "-N", "-B", DATABASE]),
+            Service::Mysql => ("MYSQL_PWD", vec!["mysql", "-h", "127.0.0.1", "-uroot", "-N", "-B", database]),
             Service::Redis | Service::Mongo => return None,
         };
         let mut client = vec!["env".to_string(), format!("{password}={PASSWORD}")];
         client.extend(command.iter().map(|part| (*part).to_string()));
         Some(client)
+    }
+
+    /// The query that lists a SQL service's databases besides its own administrative ones.
+    pub fn databases_query(self) -> Option<&'static str> {
+        match self {
+            Service::Postgres => Some("SELECT datname FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres' ORDER BY datname;"),
+            Service::Mysql => Some("SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') ORDER BY schema_name;"),
+            Service::Redis | Service::Mongo => None,
+        }
     }
 
     pub fn port(self) -> u16 {

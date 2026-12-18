@@ -680,15 +680,15 @@ pub fn attempts(tables: &[Table], dialect: Dialect) -> Vec<Planned> {
 pub enum Database {
     /// A SQLite file in the application's container.
     Sqlite(String),
-    /// A service the sandbox runs beside the program.
-    Service(Service),
+    /// A database of a service the sandbox runs beside the program, by its name in the service.
+    Service(Service, String),
 }
 
 impl Database {
     pub fn dialect(&self) -> Dialect {
         match self {
-            Database::Service(Service::Mysql) => Dialect::Mysql,
-            Database::Service(_) => Dialect::Postgres,
+            Database::Service(Service::Mysql, _) => Dialect::Mysql,
+            Database::Service(..) => Dialect::Postgres,
             Database::Sqlite(_) => Dialect::Sqlite,
         }
     }
@@ -696,7 +696,7 @@ impl Database {
     fn describe(&self) -> String {
         match self {
             Database::Sqlite(path) => format!("`{path}`"),
-            Database::Service(service) => format!("the {} service", service.name()),
+            Database::Service(service, name) => format!("the {} service's database `{name}`", service.name()),
         }
     }
 
@@ -707,8 +707,8 @@ impl Database {
                 let mode = if write { "" } else { " -readonly" };
                 sandbox.run_in_app(&format!("sqlite3{mode} {}", crate::util::shell_quote(path)), Some(&format!(".timeout 5000\n{sql}\n")))
             }
-            Database::Service(service) => {
-                let client = service.client().ok_or_else(|| format!("the {} service is not a SQL database", service.name()))?;
+            Database::Service(service, name) => {
+                let client = service.client_for(name).ok_or_else(|| format!("the {} service is not a SQL database", service.name()))?;
                 let command: Vec<&str> = client.iter().map(String::as_str).collect();
                 sandbox.run_in_service(*service, &command, Some(sql))
             }
@@ -736,7 +736,7 @@ impl Promotion {
     /// Whether it changed a service's database, which outlives the program's restarts (a SQLite
     /// file is the program's own, fresh at each start).
     pub fn in_service(&self) -> bool {
-        self.steps.iter().any(|step| matches!(step.database, Database::Service(_)))
+        self.steps.iter().any(|step| matches!(step.database, Database::Service(..)))
     }
 
     /// What it made of the account, for a finding's `how`: "promoted in the program's
@@ -757,6 +757,9 @@ impl Promotion {
     }
 }
 
+/// The most databases of one service a promotion inspects.
+const MAX_SERVICE_DATABASES: usize = 4;
+
 /// The SQLite databases the program keeps in the sandbox.
 fn sqlite_files(sandbox: &mut dyn Sandbox) -> Result<Vec<String>, String> {
     let found = sandbox.run_in_app(
@@ -771,7 +774,7 @@ fn read_tables(sandbox: &mut dyn Sandbox, database: &Database) -> Result<Vec<Tab
     let dialect = database.dialect();
     let mut tables = match database {
         Database::Sqlite(path) => tables(&sandbox.run_in_app(&format!("sqlite3 -readonly {} .schema", crate::util::shell_quote(path)), None)?),
-        Database::Service(_) => {
+        Database::Service(..) => {
             let mut output = database.run(sandbox, schema_query(dialect), false)?;
             if dialect == Dialect::Mysql {
                 output.push_str(&database.run(sandbox, CHECK_QUERY, false).unwrap_or_default());
@@ -811,7 +814,19 @@ pub fn plan(sandbox: &mut dyn Sandbox) -> Result<Vec<Promotion>, String> {
         Ok(files) => databases.extend(files.into_iter().map(Database::Sqlite)),
         Err(reason) => reasons.push(reason),
     }
-    databases.extend(sandbox.services().into_iter().filter(|service| matches!(service, Service::Postgres | Service::Mysql)).map(Database::Service));
+    // Each database of a service: the sandbox's own and any the program created under a name of
+    // its configuration's (`POSTGRES_DB` in its committed `.env`).
+    for service in sandbox.services().into_iter().filter(|service| matches!(service, Service::Postgres | Service::Mysql)) {
+        let mut names: Vec<String> = service
+            .databases_query()
+            .and_then(|query| Database::Service(service, crate::sandbox::services::DATABASE.to_string()).run(sandbox, query, false).ok())
+            .map(|listed| listed.lines().map(str::trim).filter(|name| !name.is_empty()).take(MAX_SERVICE_DATABASES).map(str::to_string).collect())
+            .unwrap_or_default();
+        if names.is_empty() {
+            names.push(crate::sandbox::services::DATABASE.to_string());
+        }
+        databases.extend(names.into_iter().map(|name| Database::Service(service, name)));
+    }
     if databases.is_empty() {
         return Err("the program keeps no SQLite database in the sandbox, and no PostgreSQL or MySQL service runs beside it".to_string());
     }
@@ -874,7 +889,7 @@ mod tests {
         let step = |database: Database| Step { database, statement: String::new(), what: String::new() };
         let file = Promotion { role: None, steps: vec![step(Database::Sqlite("/app/db.sqlite3".into()))] };
         assert!(!file.in_service(), "a SQLite file is fresh at each start");
-        let service = Promotion { role: Some("Chef".into()), steps: vec![step(Database::Service(crate::sandbox::services::Service::Postgres))] };
+        let service = Promotion { role: Some("Chef".into()), steps: vec![step(Database::Service(crate::sandbox::services::Service::Postgres, "spector".into()))] };
         assert!(service.in_service());
     }
 
@@ -1042,9 +1057,9 @@ mod tests {
     #[test]
     fn a_promotion_says_where_and_to_what() {
         let step = |database: Database| Step { database, statement: String::new(), what: String::new() };
-        let promotion = Promotion { role: Some("Chef".into()), steps: vec![step(Database::Service(Service::Postgres))] };
+        let promotion = Promotion { role: Some("Chef".into()), steps: vec![step(Database::Service(Service::Postgres, "spector".into()))] };
         assert_eq!(promotion.describe(), "promoted in the program's PostgreSQL database to role `Chef`");
-        let flags = Promotion { role: None, steps: vec![step(Database::Sqlite("/app/app.db".into())), step(Database::Service(Service::Mysql))] };
+        let flags = Promotion { role: None, steps: vec![step(Database::Sqlite("/app/app.db".into())), step(Database::Service(Service::Mysql, "spector".into()))] };
         assert_eq!(flags.describe(), "given an administrator's role in the program's SQLite and MySQL database");
     }
 }
