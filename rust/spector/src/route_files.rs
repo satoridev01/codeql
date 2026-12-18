@@ -1,7 +1,8 @@
 //! Routes a program declares in another file than its handler's: Django's url confs (followed
 //! from the project's `ROOT_URLCONF` through every `include`), Rails' `config/routes.rb`
 //! (resources, namespaces, scopes, nested blocks, concerns, shallow nesting), the prefixes a FastAPI or Flask program
-//! includes a router or blueprint under, the paths an Express or Koa program mounts a router at
+//! includes a router or blueprint under (and a FastAPI sub-application's mount), Django Ninja's
+//! routers and API, the paths an Express or Koa program mounts a router at
 //! (nested routers too), and the `[Route]` of an ASP.NET controller declared on another part of
 //! a partial class or on its base class. `conventions::route` asks here when the declaration
 //! next to the handler is missing, or is only the end of the route.
@@ -1008,15 +1009,7 @@ pub fn django(root: &Path, file: &str, lines: &[&str], index: usize) -> Option<(
     let view = py_view(lines, index)?;
     let base = nearest(root, file, holds_any(&["manage.py"])).or_else(|| nearest(root, file, holds_any(PYTHON_MANIFESTS))).unwrap_or_default();
     let tree = Tree::walk(root, &base, &["py"], Syntax::Python);
-    let mut found = Vec::new();
-    let mut visited = HashSet::new();
-    let target = Target { file, view: &view };
-    for urlconf in root_urlconfs(&tree) {
-        let Some(text) = tree.text(&urlconf) else { continue };
-        let imports = py_imports(&urlconf, &text);
-        visited.insert((urlconf.clone(), String::new()));
-        django_patterns(&tree, &urlconf, &text, &imports, "", 0, &target, &mut found, &mut visited);
-    }
+    let found = django_routes(&tree, &Target { file, wanted: Wanted::View(&view) });
     let callable: Vec<(String, String)> = found
         .into_iter()
         .filter(|(route, extra)| {
@@ -1071,10 +1064,30 @@ fn root_urlconfs(tree: &Tree) -> Vec<String> {
     roots
 }
 
-/// The view a route is looked for: the file that defines it, and what it is.
+/// The routes (with whether the pattern gives extra keyword arguments) the url confs from the
+/// project's root give `target`.
+fn django_routes(tree: &Tree, target: &Target) -> Vec<(String, bool)> {
+    let mut found = Vec::new();
+    let mut visited = HashSet::new();
+    for urlconf in root_urlconfs(tree) {
+        let Some(text) = tree.text(&urlconf) else { continue };
+        let imports = py_imports(&urlconf, &text);
+        visited.insert((urlconf.clone(), String::new()));
+        django_patterns(tree, &urlconf, &text, &imports, "", 0, target, &mut found, &mut visited);
+    }
+    found
+}
+
+/// What a route is looked for: in the file that defines it, a view, or an object whose `urls`
+/// a pattern includes (a Django Ninja API).
 struct Target<'v> {
     file: &'v str,
-    view: &'v PyView,
+    wanted: Wanted<'v>,
+}
+
+enum Wanted<'v> {
+    View(&'v PyView),
+    Urls(&'v str),
 }
 
 /// The file whose module makes the REST framework router `router` named in `file`: `file`
@@ -1108,6 +1121,11 @@ fn django_patterns(
     if depth > MAX_NESTING {
         return;
     }
+    // True when `object.urls` is the urls of the object looked for.
+    let urls_of = |object: &str| match target.wanted {
+        Wanted::Urls(name) => py_refers(object, imports, file, target.file, name),
+        Wanted::View(_) => false,
+    };
     // `urlpatterns += router.urls` (outside any `include`): the router's routes at this prefix.
     for (at, _) in text.match_indices(".urls") {
         let router: String = text[..at].chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
@@ -1115,9 +1133,10 @@ fn django_patterns(
         if router.is_empty() || before.ends_with('(') || before.ends_with('.') || !(before.ends_with('=') || before.ends_with('+')) {
             continue;
         }
+        let Wanted::View(view) = target.wanted else { continue };
         if let Some(made_in) = router_file(tree, file, imports, &router) {
             if visited.insert((format!("{made_in}#{router}"), prefix.to_string())) {
-                router_routes(tree, &made_in, &router, prefix, target.view, target.file, found);
+                router_routes(tree, &made_in, &router, prefix, view, target.file, found);
             }
         }
     }
@@ -1147,11 +1166,18 @@ fn django_patterns(
                 Some(tuple) => split_top(tuple, ",", Syntax::Python).first().copied().unwrap_or(""),
                 None => first,
             };
+            // `include(api.urls)`: the object looked for.
+            if first.strip_suffix(".urls").is_some_and(urls_of) {
+                found.push((format!("/{}", route.trim_start_matches('/')), false));
+                continue;
+            }
             // `include(router.urls)`: a REST framework router's view sets.
             if let Some(made_in) = first.strip_suffix(".urls").and_then(|router| router_file(tree, file, imports, router)) {
                 let router = first.trim_end_matches(".urls");
-                if visited.insert((format!("{made_in}#{router}"), route.clone())) {
-                    router_routes(tree, &made_in, router, &route, target.view, target.file, found);
+                if let Wanted::View(view) = target.wanted {
+                    if visited.insert((format!("{made_in}#{router}"), route.clone())) {
+                        router_routes(tree, &made_in, router, &route, view, target.file, found);
+                    }
                 }
                 continue;
             }
@@ -1169,11 +1195,21 @@ fn django_patterns(
             continue;
         }
         let extra = args.get(2).is_some_and(|third| third.starts_with('{'));
+        let wanted = match target.wanted {
+            Wanted::View(wanted) => wanted,
+            Wanted::Urls(_) => {
+                // `path("api/", api.urls)`: a Django Ninja API's patterns under the route.
+                if view.strip_suffix(".urls").is_some_and(urls_of) {
+                    found.push((format!("/{}", route.trim_start_matches('/')), false));
+                }
+                continue;
+            }
+        };
         if let Some(dotted) = literal(view, Syntax::Python) {
             // A view named by its dotted path (Django before 2.0).
             if let Some((module, name)) = dotted.rsplit_once('.') {
                 let module = Module { parts: module.split('.').map(str::to_string).collect(), anchored: false };
-                if name == target.view.name && names_file(&module, target.file) {
+                if name == wanted.name && names_file(&module, target.file) {
                     found.push((format!("/{}", route.trim_start_matches('/')), extra));
                 }
             }
@@ -1181,15 +1217,140 @@ fn django_patterns(
         }
         // `views.fn`, `ItemView.as_view()`, `login_required(views.fn)`: any name in it. A view
         // set's `as_view({'get': 'list'})` maps methods itself: only to the one named.
-        if view.contains("as_view({") && target.view.member.as_ref().is_some_and(|member| !view.contains(&format!("'{member}'")) && !view.contains(&format!("\"{member}\""))) {
+        if view.contains("as_view({") && wanted.member.as_ref().is_some_and(|member| !view.contains(&format!("'{member}'")) && !view.contains(&format!("\"{member}\""))) {
             continue;
         }
         let cleaned = view.replace(".as_view", "");
         let names = cleaned.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.')).filter(|name| !name.is_empty());
-        if names.into_iter().any(|name| py_refers(name, imports, file, target.file, &target.view.name)) {
+        if names.into_iter().any(|name| py_refers(name, imports, file, target.file, &wanted.name)) {
             found.push((format!("/{}", route.trim_start_matches('/')), extra));
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Django Ninja: an API's routers (`add_router`), and the url conf that includes the API.
+
+#[derive(Clone, Copy, PartialEq)]
+enum Ninja {
+    Api,
+    Router,
+}
+
+/// The Django Ninja object `name` stands for in `file`: made there (`api = NinjaAPI()`,
+/// `router = Router()` with ninja imported) or imported from the module that makes it. The file
+/// that makes it, its name there, and what it is.
+fn ninja_object(tree: &Tree, file: &str, name: &str) -> Option<(String, String, Ninja)> {
+    let text = tree.text(file)?;
+    let (made_in, name, text) = match py_constructed(&text, name) {
+        Some(_) => (file.to_string(), name.to_string(), text),
+        None => {
+            let import = py_imports(file, &text).into_iter().find(|import| import.local == name && import.member.is_some())?;
+            let made_in = py_module_file(tree, &import.module, file)?;
+            let text = tree.text(&made_in)?;
+            (made_in, import.member?, text)
+        }
+    };
+    let (constructor, _) = py_constructed(&text, &name)?;
+    let kind = if constructor.ends_with("NinjaAPI") || constructor == "NinjaExtraAPI" {
+        Ninja::Api
+    } else if constructor == "Router" && text.contains("ninja") {
+        Ninja::Router
+    } else {
+        return None;
+    };
+    Some((made_in, name, kind))
+}
+
+/// Django Ninja's path normalization: doubled slashes collapsed.
+fn ninja_normalize(path: &str) -> String {
+    let mut path = path.to_string();
+    while path.contains("//") {
+        path = path.replace("//", "/");
+    }
+    path
+}
+
+/// The routes Django Ninja serves the operation `path` of `receiver` (a `NinjaAPI` or a Ninja
+/// `Router`, made in `file` or imported into it) at, with Ninja's `{param}` as Django's
+/// `<param>`: `None` when the receiver is no Ninja object, `Some(None)` when it is one but no
+/// route is certain (a router no API adds, an API no url conf includes, a prefix that is not
+/// a constant).
+pub fn ninja(root: &Path, file: &str, receiver: &str, path: &str) -> Option<Option<Vec<String>>> {
+    let text = std::fs::read_to_string(root.join(file)).ok()?;
+    // Made here by something else: no Ninja object (and no program walk).
+    if py_constructed(&text, receiver).is_some_and(|(constructor, _)| !constructor.ends_with("NinjaAPI") && constructor != "NinjaExtraAPI" && constructor != "Router") {
+        return None;
+    }
+    let base = nearest(root, file, holds_any(&["manage.py"])).or_else(|| nearest(root, file, holds_any(PYTHON_MANIFESTS))).unwrap_or_default();
+    let tree = Tree::walk(root, &base, &["py"], Syntax::Python);
+    let (made_in, name, kind) = ninja_object(&tree, file, receiver)?;
+    let mut visited = HashSet::new();
+    let Ok(mounts) = ninja_mounts(&tree, &made_in, &name, kind, 0, &mut visited) else { return Some(None) };
+    let routes: Vec<String> = mounts
+        .into_iter()
+        .map(|(django, prefix)| {
+            let parts: Vec<&str> = [prefix.as_str(), path].into_iter().filter(|part| !part.is_empty()).collect();
+            let route = ninja_normalize(&parts.join("/")).trim_start_matches('/').replace('{', "<").replace('}', ">");
+            format!("{django}{route}")
+        })
+        .collect();
+    Some((!routes.is_empty()).then_some(routes))
+}
+
+/// Where the Ninja object `name` of `file` is served: (the url conf route that includes its API's
+/// `urls`, the Ninja prefix of its operations below it).
+fn ninja_mounts(tree: &Tree, file: &str, name: &str, kind: Ninja, depth: usize, visited: &mut HashSet<(String, String)>) -> Result<Vec<(String, String)>, ()> {
+    // (Visited only along the current chain: a cycle has no route.)
+    let key = (file.to_string(), name.to_string());
+    if depth > MAX_NESTING || !visited.insert(key.clone()) {
+        return Err(());
+    }
+    let mounts = ninja_mounts_of(tree, file, name, kind, depth, visited);
+    visited.remove(&key);
+    mounts
+}
+
+fn ninja_mounts_of(tree: &Tree, file: &str, name: &str, kind: Ninja, depth: usize, visited: &mut HashSet<(String, String)>) -> Result<Vec<(String, String)>, ()> {
+    if kind == Ninja::Api {
+        let included = django_routes(tree, &Target { file, wanted: Wanted::Urls(name) });
+        if included.is_empty() {
+            return Err(());
+        }
+        return Ok(included.into_iter().map(|(route, _)| (route, String::new())).collect());
+    }
+    // A router: the prefix of every `add_router` of it, on an API or on another router.
+    let mut mounts = Vec::new();
+    for (other, other_text) in tree.containing("add_router", Some(file)) {
+        let imports = py_imports(&other, &other_text);
+        for call in calls(&other_text, &["add_router"], Syntax::Python) {
+            let args = split_top(call.args, ",", Syntax::Python);
+            let Some(router) = py_argument(&args, 1, "router") else { continue };
+            // The router itself, or its dotted path (`"events.api.router"`).
+            let added = match literal(router, Syntax::Python) {
+                Some(dotted) => dotted.rsplit_once('.').is_some_and(|(module, last)| {
+                    last == name && names_file(&Module { parts: module.split('.').map(str::to_string).collect(), anchored: false }, file)
+                }),
+                None => py_refers(router, &imports, &other, file, name),
+            };
+            if !added {
+                continue;
+            }
+            let (parent_file, parent, parent_kind) = ninja_object(tree, &other, call.receiver).ok_or(())?;
+            let prefix = py_value(tree, py_argument(&args, 0, "prefix").ok_or(())?)?;
+            for (django, above) in ninja_mounts(tree, &parent_file, &parent, parent_kind, depth + 1, visited)? {
+                let prefix = match parent_kind {
+                    Ninja::Api => prefix.clone(),
+                    Ninja::Router => ninja_normalize(&format!("{above}/{prefix}")).trim_start_matches('/').to_string(),
+                };
+                mounts.push((django, prefix));
+            }
+        }
+    }
+    if mounts.is_empty() {
+        return Err(());
+    }
+    Ok(mounts)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2317,6 +2478,39 @@ mod tests {
         assert_eq!(route_at(&root, "docs/views.py", "os.listdir"), pair("GET", "/api/documents/"));
         assert_eq!(route_at(&root, "docs/views.py", "eval("), pair("POST", "/api/documents/<slug>/render/"));
         assert_eq!(route_at(&root, "notes/views.py", "os.remove"), pair("DELETE", "/v2/notes/<pk>"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn django_ninja_operations_are_routed_through_routers_and_url_confs() {
+        let root = crate::util::temp_dir("spector-ninja").unwrap();
+        write(&root, "manage.py", "\n");
+        write(&root, "mysite/settings.py", "ROOT_URLCONF = 'mysite.urls'\n");
+        write(
+            &root,
+            "mysite/urls.py",
+            "from django.urls import path\nfrom ninja import NinjaAPI\nfrom events.api import router as events_router\nfrom core.api import api as core_api\n\napi = NinjaAPI()\napi.add_router(\"/events/\", events_router)\napi.add_router(\"/reports\", \"reports.api.router\")\n\n\n@api.get(\"/add\")\ndef add(request, a: str):\n    return eval(a)\n\n\nurlpatterns = [\n    path(\"admin/\", admin.site.urls),\n    path(\"api/\", api.urls),\n    path(\"v2/\", core_api.urls),\n]\n",
+        );
+        write(
+            &root,
+            "events/api.py",
+            "from ninja import Router\nfrom .tools import router as tools_router\n\nrouter = Router()\nrouter.add_router(\"/tools/\", tools_router)\n\n\n@router.get(\"/{int:event_id}\")\ndef event(request, event_id: int, path: str):\n    return open(path).read()\n\n\n@router.post(\"/\")\ndef create(request, url: str):\n    return requests.get(url).text\n",
+        );
+        write(&root, "events/tools.py", "from ninja import Router\n\nrouter = Router()\n\n\n@router.get(\"/run\")\ndef run(request, cmd: str):\n    return os.system(cmd)\n");
+        write(&root, "reports/api.py", "from ninja import Router\n\nrouter = Router()\n\n\n@router.get(\"/{name}\")\ndef report(request, name: str):\n    return open(name).read()\n");
+        // An API made in one module, its operations declared in another.
+        write(&root, "core/api.py", "from ninja import NinjaAPI\n\napi = NinjaAPI(version=\"2.0.0\", urls_namespace=\"v2\")\n");
+        write(&root, "core/views.py", "from core.api import api\n\n\n@api.post(\"/ping\")\ndef ping(request, host: str):\n    os.system(host)\n");
+        write(&root, "orphan/api.py", "from ninja import Router\n\nrouter = Router()\n\n\n@router.get(\"/x\")\ndef x(request, f: str):\n    return open(f).read()\n");
+        assert_eq!(route_at(&root, "mysite/urls.py", "eval(a)"), pair("GET", "/api/add"));
+        assert_eq!(route_at(&root, "events/api.py", "open(path)"), pair("GET", "/api/events/<int:event_id>"));
+        // Ninja keeps an operation's trailing slash.
+        assert_eq!(route_at(&root, "events/api.py", "requests.get"), pair("POST", "/api/events/"));
+        assert_eq!(route_at(&root, "events/tools.py", "os.system"), pair("GET", "/api/events/tools/run"));
+        assert_eq!(route_at(&root, "reports/api.py", "open(name)"), pair("GET", "/api/reports/<name>"));
+        assert_eq!(route_at(&root, "core/views.py", "os.system"), pair("POST", "/v2/ping"));
+        // A router no API adds is not served: no route.
+        assert_eq!(route_at(&root, "orphan/api.py", "open(f)"), None);
         let _ = std::fs::remove_dir_all(root);
     }
 

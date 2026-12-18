@@ -466,9 +466,13 @@ fn python_route(root: &Path, file: &str, lines: &[&str], index: usize) -> Option
         } else {
             method_of(word)?
         };
+        let receiver = target.rsplit_once('.').map_or("", |(receiver, _)| receiver);
+        // A Django Ninja API or router: its routers' prefixes, under the url conf's.
+        if let Some(routes) = route_files::ninja(root, file, receiver, &path) {
+            return route_files::most_specific(routes?.into_iter().map(|route| (method.to_string(), route)).collect());
+        }
         // The prefixes of the router or blueprint (`router = APIRouter(prefix=…)`) and of every
         // include of it, here or in another module.
-        let receiver = target.rsplit_once('.').map_or("", |(receiver, _)| receiver);
         return match route_files::python_prefixes(root, file, receiver) {
             Mounted::At(prefixes) => under(method, &path, &prefixes),
             Mounted::Unresolvable => None,
