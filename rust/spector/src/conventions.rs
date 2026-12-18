@@ -336,23 +336,49 @@ fn python(root: &Path, base: &Path, findings: &[String]) -> Option<BuildPlan> {
     Some(plan)
 }
 
+/// The project's build wrapper (`gradlew`, `mvnw`) as a command, from the program's directory
+/// or a directory above it that is still part of the build (it holds a build file): the build
+/// tool's version the project pins (Spring Boot 4 refuses the stack's Gradle 8.10).
+fn build_wrapper(base: &Path, name: &str, build_files: &[&str]) -> Option<String> {
+    let mut directory = base.to_path_buf();
+    let mut up = String::new();
+    for _ in 0..4 {
+        if directory.join(name).is_file() {
+            return Some(format!("sh {}{name}", if up.is_empty() { "./".to_string() } else { up }));
+        }
+        let parent = directory.parent()?.to_path_buf();
+        if !build_files.iter().any(|file| parent.join(file).is_file()) {
+            return None;
+        }
+        directory = parent;
+        up.push_str("../");
+    }
+    None
+}
+
 fn java(base: &Path) -> Option<BuildPlan> {
     let env = [("SERVER_PORT", "8080"), ("PORT", "8080")];
     if base.join("pom.xml").is_file() {
+        let mvn = build_wrapper(base, "mvnw", &["pom.xml"]).unwrap_or_else(|| "mvn".to_string());
         // Every plugin and dependency downloaded, nothing compiled, then the jar built offline.
         return Some(plan_of(
             "java-maven",
-            &["mvn -B -q dependency:go-offline", "mvn -B -q -Dmaven.test.skip=true -Dmaven.main.skip=true -Dspring-boot.repackage.skip=true package"],
-            &["mvn -B -o -q -Dmaven.test.skip=true package"],
+            &[
+                &format!("{mvn} -B -q dependency:go-offline"),
+                &format!("{mvn} -B -q -Dmaven.test.skip=true -Dmaven.main.skip=true -Dspring-boot.repackage.skip=true package"),
+            ],
+            &[&format!("{mvn} -B -o -q -Dmaven.test.skip=true package")],
             "java -jar $(ls target/*.jar | grep -v -e '-sources' -e '-javadoc' -e '\\.original$' | head -n 1)",
             &env,
         ));
     }
     if base.join("build.gradle").is_file() || base.join("build.gradle.kts").is_file() {
+        let gradle_files = ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"];
+        let gradle = build_wrapper(base, "gradlew", &gradle_files).unwrap_or_else(|| "gradle".to_string());
         return Some(plan_of(
             "java-gradle",
-            &["gradle --no-daemon -q -x test assemble"],
-            &["gradle --no-daemon --offline -q -x test assemble"],
+            &[&format!("{gradle} --no-daemon -q -x test assemble")],
+            &[&format!("{gradle} --no-daemon --offline -q -x test assemble")],
             "java -jar $(ls build/libs/*.jar | grep -v -e '-plain' | head -n 1)",
             &env,
         ));
@@ -943,6 +969,25 @@ mod tests {
         write(&library, "Tool.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>exe</OutputType></PropertyGroup></Project>");
         assert!(plan(&library, Language::CSharp, &["Lib.cs".to_string()]).unwrap().start.ends_with("Tool.dll"));
         for directory in [sharp, tests, library] {
+            let _ = std::fs::remove_dir_all(directory);
+        }
+
+        // The project's wrapper pins its build tool (Spring Boot 4 refuses the stack's Gradle).
+        let wrapped = crate::util::temp_dir("spector-conventions-gradlew").unwrap();
+        write(&wrapped, "build.gradle", "plugins { id 'org.springframework.boot' version '4.1.1' }\n");
+        write(&wrapped, "gradlew", "#!/bin/sh\n");
+        let gradle = plan(&wrapped, Language::Java, &["src/main/java/App.java".to_string()]).unwrap();
+        assert_eq!(gradle.fetch[0], "sh ./gradlew --no-daemon -q -x test assemble");
+        let multi = crate::util::temp_dir("spector-conventions-gradlew-multi").unwrap();
+        write(&multi, "settings.gradle", "include 'api'\n");
+        write(&multi, "gradlew", "#!/bin/sh\n");
+        write(&multi, "api/build.gradle", "plugins { id 'java' }\n");
+        let api = plan(&multi, Language::Java, &["api/src/main/java/App.java".to_string()]).unwrap();
+        assert_eq!((api.workdir.as_str(), api.build[0].as_str()), ("api", "cd api && sh ../gradlew --no-daemon --offline -q -x test assemble"));
+        let plain = crate::util::temp_dir("spector-conventions-gradle").unwrap();
+        write(&plain, "build.gradle", "plugins { id 'java' }\n");
+        assert!(plan(&plain, Language::Java, &["src/main/java/App.java".to_string()]).unwrap().fetch[0].starts_with("gradle "));
+        for directory in [wrapped, multi, plain] {
             let _ = std::fs::remove_dir_all(directory);
         }
 
