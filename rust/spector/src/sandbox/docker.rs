@@ -1138,6 +1138,21 @@ impl Sandbox for DockerSandbox {
         }
     }
 
+    fn plant_dir(&mut self, name: &str) -> Result<String, String> {
+        let path = format!("/spector-canary/{name}");
+        let made = self.exec(&["mkdir", "-p", "--", &path], None, QUICK);
+        if made.ok() {
+            Ok(path)
+        } else {
+            Err(format!("could not plant `{path}`: {}", made.combined()))
+        }
+    }
+
+    fn list_dir(&mut self, path: &str) -> Option<Vec<String>> {
+        let listed = self.exec(&["ls", "-1A", "--", path], None, QUICK);
+        listed.ok().then(|| listed.out().lines().map(str::to_string).filter(|name| !name.is_empty()).collect())
+    }
+
     fn plant_in_app(&mut self, relative: &str, content: &str) -> Result<(), String> {
         let path = format!("{}/{relative}", self.app_dir());
         let script = "mkdir -p \"$(dirname \"$1\")\" && cat > \"$1\"";

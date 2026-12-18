@@ -638,6 +638,32 @@ pub fn path_effect(api: &str) -> PathEffect {
     }
 }
 
+/// What a filesystem sink that only works on a directory does with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectoryOp {
+    /// Lists it, or tells whether it is one (`read_dir`, `is_dir`, `os.listdir`).
+    List,
+    /// Deletes it with everything in it (`remove_dir_all`, `shutil.rmtree`).
+    Delete,
+    /// Deletes it only when it is empty (`remove_dir`, `os.rmdir`).
+    DeleteEmpty,
+}
+
+/// The directory operation of a filesystem API, by its last path segment; `None` for one that
+/// takes a file (or either). Given a file, such a sink fails and leaves it as it was.
+pub fn directory_op(api: &str) -> Option<DirectoryOp> {
+    let name = api.trim_end_matches("()").rsplit("::").next().unwrap_or(api);
+    let name = name.rsplit('.').next().unwrap_or(name);
+    match name {
+        "read_dir" | "is_dir" | "listdir" | "scandir" | "readdir" | "readdirSync" | "ReadDir" | "isdir" | "isDirectory" => {
+            Some(DirectoryOp::List)
+        }
+        "remove_dir_all" | "rmtree" => Some(DirectoryOp::Delete),
+        "remove_dir" | "rmdir" | "rmdirSync" => Some(DirectoryOp::DeleteEmpty),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,6 +696,19 @@ mod tests {
         assert_eq!(path_effect("tokio::fs::remove_file::remove_file"), PathEffect::Delete);
         assert_eq!(path_effect("std::fs::write"), PathEffect::Write);
         assert_eq!(path_effect("something::else"), PathEffect::Other);
+    }
+
+    #[test]
+    fn directory_sinks_are_told_apart_from_file_sinks() {
+        assert_eq!(directory_op("std::fs::read_dir"), Some(DirectoryOp::List));
+        assert_eq!(directory_op("tokio::fs::read_dir::read_dir"), Some(DirectoryOp::List));
+        assert_eq!(directory_op("<std::path::Path>::is_dir"), Some(DirectoryOp::List));
+        assert_eq!(directory_op("tokio::fs::remove_dir_all::remove_dir_all"), Some(DirectoryOp::Delete));
+        assert_eq!(directory_op("std::fs::remove_dir"), Some(DirectoryOp::DeleteEmpty));
+        assert_eq!(directory_op("shutil.rmtree"), Some(DirectoryOp::Delete));
+        assert_eq!(directory_op("std::fs::remove_file"), None);
+        assert_eq!(directory_op("std::fs::read_to_string"), None);
+        assert_eq!(directory_op("<std::path::Path>::exists"), None, "exists takes a file as well");
     }
 
     #[test]

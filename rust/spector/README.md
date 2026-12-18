@@ -95,6 +95,8 @@ reported as `skipped`.
 | `path-traversal` (read) | 22 | A canary file planted outside the tree comes back in the response. Its content is minted per attempt; its path never contains it. | A sibling path that was never planted; a harmless name |
 | `path-traversal` (write) | 22, 73 | A file with a per-attempt name appears in a canary directory outside the tree | A harmless name writes nothing there |
 | `path-traversal` (delete) | 22 | A canary outside the tree disappears while its sibling survives | A harmless name |
+| `path-traversal` (directory listed) | 22 | A sink that only takes a directory (`read_dir`, `is_dir`) is pointed at a directory planted outside the tree; the response names its entry (or a file beside it), whose name is minted per attempt and is not in the request | A sibling path that was never planted; a harmless name |
+| `path-traversal` (directory deleted) | 22 | A directory planted outside the tree (with a file in it, empty for `remove_dir`) disappears while a sibling directory survives | A harmless name deletes no planted directory |
 | `command-injection` | 78 | A file holds the product of two numbers minted for the attempt; the product is not in the request. Nine shell contexts and the program position are tried. | A harmless value runs nothing |
 | `sql-injection` | 89 | The response holds a string the database concatenated in an injected `UNION SELECT`; or an always-true condition returns rows that two always-false ones do not | A harmless value |
 | `ssrf` | 918 | The marker service records a token minted for the attempt | A value that is not a URL causes no request |

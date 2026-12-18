@@ -259,7 +259,9 @@ NEW_RULES = (
     "The oracles are: `canary-file-read` (a file planted outside the application's directory, with content minted for "
     "this run, came back in the response); `canary-file-written` (a file with a per-run name appeared in a canary "
     "directory outside the application's directory); `canary-file-deleted` (a planted canary disappeared while its "
-    "sibling stayed); `command-effect` (an injected command wrote the product of two per-run random numbers to a "
+    "sibling stayed); `canary-directory-listed` (the response named an entry, with a per-run name, of a directory "
+    "planted outside the application's directory); `canary-directory-deleted` (a planted directory disappeared while "
+    "its sibling directory stayed); `command-effect` (an injected command wrote the product of two per-run random numbers to a "
     "canary file); `computed-query-value` (the response carried a string the database concatenated from per-run "
     "parts); `query-differential` (an always-true condition returned rows that two always-false conditions did not); "
     "`marker-hit` (the isolated marker service received a per-run token from the application).",

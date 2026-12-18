@@ -344,6 +344,17 @@ impl Sandbox for LocalSandbox {
         Ok(path.to_string_lossy().into_owned())
     }
 
+    fn plant_dir(&mut self, name: &str) -> Result<String, String> {
+        let path = self.work.join("canary").join(name);
+        std::fs::create_dir_all(&path).map_err(|error| format!("could not plant `{}`: {error}", path.display()))?;
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    fn list_dir(&mut self, path: &str) -> Option<Vec<String>> {
+        let entries = std::fs::read_dir(path).ok()?;
+        Some(entries.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect())
+    }
+
     fn plant_in_app(&mut self, relative: &str, content: &str) -> Result<(), String> {
         let path = PathBuf::from(self.app_dir()).join(relative);
         if let Some(parent) = path.parent() {

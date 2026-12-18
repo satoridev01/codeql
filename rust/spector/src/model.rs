@@ -319,8 +319,9 @@ pub struct Exploitation {
     pub how: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tried: Option<usize>,
-    /// The signal that proved it: canary-file-read, canary-file-written, command-effect,
-    /// computed-query-value, query-differential, marker-hit.
+    /// The signal that proved it: canary-file-read, canary-file-written, canary-directory-listed,
+    /// canary-directory-deleted, command-effect, computed-query-value, query-differential,
+    /// marker-hit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oracle: Option<String>,
     /// unique_per_run, distinctive_system, state_differential. Never `generic`.

@@ -6,6 +6,8 @@
 //! environment (a Satori job, a CI container).
 
 pub mod docker;
+#[cfg(test)]
+pub mod fake;
 pub mod local;
 pub mod scan;
 pub mod services;
@@ -234,8 +236,17 @@ pub trait Sandbox {
     /// The program's working directory.
     fn app_dir(&self) -> String;
 
-    /// Writes a file under the canary directory and returns its absolute path.
+    /// Writes a file under the canary directory and returns its absolute path. `name` may name
+    /// a file in a directory planted with `plant_dir`.
     fn plant(&mut self, name: &str, content: &str, executable: bool) -> Result<String, String>;
+
+    /// Creates a directory (and its parents) under the canary directory, as the program's own
+    /// user, and returns its absolute path.
+    fn plant_dir(&mut self, name: &str) -> Result<String, String>;
+
+    /// The names of the entries in a directory; `None` when it could not be listed (it does not
+    /// exist, or the runtime did not answer).
+    fn list_dir(&mut self, path: &str) -> Option<Vec<String>>;
 
     /// Writes a file under the program's working directory.
     fn plant_in_app(&mut self, relative: &str, content: &str) -> Result<(), String>;
