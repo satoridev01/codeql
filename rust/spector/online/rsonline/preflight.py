@@ -7,6 +7,7 @@ sandbox image, the built query packs, GitHub, the model CLI and the Satori accou
 from __future__ import annotations
 
 import os
+import time
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -63,6 +64,25 @@ def built_packs(directory: str) -> Optional[str]:
     return None
 
 
+#: How many times the Satori account is asked for before the pass is not ready, and the wait
+#: between two asks (growing).
+SATORI_ATTEMPTS = 3
+SATORI_RETRY_S = 20.0
+
+
+def satori_account(client: Any, *, wait: Optional[float] = None) -> str:
+    """The Satori account's name. A request that timed out is asked again: Satori answers
+    slowly now and then, and a pass that does not start waits for the next revision."""
+    for attempt in range(SATORI_ATTEMPTS):
+        try:
+            return client.whoami()
+        except satori.SatoriError as error:
+            if "timed out" not in str(error).lower() or attempt + 1 == SATORI_ATTEMPTS:
+                raise
+            time.sleep((SATORI_RETRY_S if wait is None else wait) * (attempt + 1))
+    raise satori.SatoriError("Satori did not answer")
+
+
 def run(options: Any, *, client: Optional[github.GitHubClient], satori_client: Optional[satori.SatoriClient],
         claude: Optional[ClaudeCLI] = None, build_image: bool = True) -> Report:
     """Every check of a pass with `options` (a `pipeline.Options`)."""
@@ -112,7 +132,7 @@ def run(options: Any, *, client: Optional[github.GitHubClient], satori_client: O
             report.add("satori", False, "no Satori client")
         else:
             try:
-                name = satori_client.whoami()
+                name = satori_account(satori_client)
                 report.add("satori", True, "profile %s (%s)" % (options.satori_profile or os.environ.get("SATORI_PROFILE") or "default", name))
             except satori.SatoriError as error:
                 report.add("satori", False, str(error))

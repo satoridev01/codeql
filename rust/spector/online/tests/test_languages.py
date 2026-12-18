@@ -228,3 +228,33 @@ class ScanCost(unittest.TestCase):
         for seconds in (1200, 1300, 1250):
             pipeline.note_scan_seconds("Python", seconds)
         self.assertLess(pipeline.scan_cost_factor("Python"), 0.6)
+
+
+class SatoriPreflight(unittest.TestCase):
+    def test_a_timed_out_account_request_is_asked_again(self):
+        from rsonline import preflight, satori
+
+        class Slow:
+            def __init__(self, failures):
+                self.failures, self.calls = failures, 0
+
+            def whoami(self):
+                self.calls += 1
+                if self.calls <= self.failures:
+                    raise satori.SatoriError("ERROR: request to Satori timed out (ReadTimeout)")
+                return "Demo"
+
+        self.assertEqual(preflight.satori_account(Slow(2), wait=0), "Demo")
+        with self.assertRaises(satori.SatoriError):
+            preflight.satori_account(Slow(5), wait=0)
+
+        class Refused:
+            calls = 0
+
+            def whoami(self):
+                Refused.calls += 1
+                raise satori.SatoriError("not authenticated")
+
+        with self.assertRaises(satori.SatoriError):
+            preflight.satori_account(Refused(), wait=0)
+        self.assertEqual(Refused.calls, 1, "only a timeout is asked again")
