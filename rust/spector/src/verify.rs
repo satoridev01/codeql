@@ -1017,7 +1017,7 @@ fn run_group_steps(
             started = sandbox.start("original");
         }
         if let Err(error) = started {
-            let reason = format!("the application could not be launched: {}", util::clip(error.message(), 700));
+            let reason = format!("the application could not be launched: {}", util::clip_head_tail(error.message(), 250, 600));
             progress.event("candidate_finished", Some(&candidate.fingerprint), Some("skipped"), Some(candidate_started.elapsed()));
             verdicts.insert(*index, Verdict { exploitation: Exploitation::skipped(reason.clone()), fix: None });
             start_failure = Some(reason);

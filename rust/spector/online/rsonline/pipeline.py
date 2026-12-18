@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import contacts as contacts_module
 from . import github, languages, peer_review, prefilter, recipes, resources, satori, screen, state, util
+from . import claude as claude_module
 from .claude import ClaudeCLI
 from .discover import RepoCandidate
 
@@ -818,6 +819,11 @@ class Pipeline:
                   reasons=dict(reasons), build=build, build_errors=build_errors[:3] or None)
         if job.verified:
             return None
+        # The model was at its usage limit during this verification: the plans, request shapes
+        # and start hints a language other than Rust relies on were not there, so the repository
+        # is not settled but taken up again later.
+        if job.language != "Rust" and claude_module.shared_pause() > time.time() - seconds:
+            return "model-paused"
         if build == "failed" or build == "fetch" or build == "timeout":
             return "not-buildable"
         if build == "start":

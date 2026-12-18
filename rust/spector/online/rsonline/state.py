@@ -43,7 +43,7 @@ SYNC_NAME = "sync.json"
 RUNS_DIR = "runs"
 
 #: Outcomes that were this host's fault or a budget's: the repository is tried again.
-RETRY_OUTCOMES = frozenset({"clone-failed", "infrastructure", "interrupted", "sync-failed", "review-failed",
+RETRY_OUTCOMES = frozenset({"clone-failed", "infrastructure", "interrupted", "sync-failed", "review-failed", "model-paused",
                             "contactability-unknown", "timeout", "rate-limited"})
 #: Outcomes decided without a scan: cheap to decide again when the repository is pushed again.
 CHEAP_OUTCOMES = frozenset({"no-web-framework", "unsupported-framework", "no-sink-apis", "empty", "oversized", "library",

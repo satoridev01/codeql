@@ -29,14 +29,26 @@ pub fn plan(root: &Path, language: Language, files: &[String]) -> Option<BuildPl
     let base = root.join(&directory);
     let mut plan = match language {
         Language::JavaScript => node(&base)?,
-        Language::Python => return python(root, &base),
+        Language::Python => return python(root, &base, files).map(run_in_workdir),
         Language::Java => java(&base)?,
         Language::Ruby => ruby(&base)?,
         Language::CSharp => dotnet(&base)?,
         _ => return None,
     };
     plan.workdir = if directory.is_empty() { ".".to_string() } else { directory };
-    Some(plan)
+    Some(run_in_workdir(plan))
+}
+
+/// A convention's commands are written for its program's directory; a plan's fetch and build
+/// run from the repository's root (each in its own subshell), so they go there first.
+fn run_in_workdir(mut plan: BuildPlan) -> BuildPlan {
+    if plan.workdir != "." && !plan.workdir.is_empty() {
+        let into = format!("cd {} && ", crate::util::shell_quote(&plan.workdir));
+        for command in plan.fetch.iter_mut().chain(plan.build.iter_mut()) {
+            *command = format!("{into}{command}");
+        }
+    }
+    plan
 }
 
 /// Directories whose code is not the deployed program: its examples, samples, tests and docs.
@@ -141,9 +153,9 @@ fn python_files(base: &Path) -> Vec<(PathBuf, String)> {
 /// Where the app object of `constructor` is: `pkg.app:app` for a module-level `app = <constructor>(`,
 /// or `pkg.app:create_app` with `true` for one made in a module-level function that takes no
 /// required argument (an application factory), which the server calls.
-fn app_object(files: &[(PathBuf, String)], constructor: &str) -> Option<(PathBuf, String, bool)> {
+fn app_object(files: &[(PathBuf, String)], constructor: &str) -> Vec<(PathBuf, String, bool)> {
     let made = format!("= {constructor}(");
-    files.iter().find_map(|(path, text)| {
+    files.iter().filter_map(|(path, text)| {
         let lines: Vec<&str> = text.lines().collect();
         lines.iter().enumerate().find_map(|(index, line)| {
             let trimmed = line.trim_start();
@@ -171,6 +183,41 @@ fn app_object(files: &[(PathBuf, String)], constructor: &str) -> Option<(PathBuf
             (!required && !name.is_empty()).then(|| (path.clone(), name.to_string(), true))
         })
     })
+    .collect()
+}
+
+/// Directories and file names of a repository's scripts, tools and tests, whose app objects
+/// (a converter's, an exporter's, a checker's) are not the server the findings are in.
+const NOT_THE_SERVER: &[&str] = &["scripts", "script", "tools", "tool", "bin", "migrations", "examples", "example", "samples", "tests", "test", "docs", "benchmarks", "bench"];
+
+/// The app among `found` that serves the findings: not a script's or a tool's, and the one that
+/// names the findings' modules (it includes their routers) before one that merely exists.
+fn choose_app(found: Vec<(PathBuf, String, bool)>, base: &Path, sources: &[(PathBuf, String)], findings: &[String]) -> Option<(PathBuf, String, bool)> {
+    let stems: Vec<String> = findings
+        .iter()
+        .filter_map(|file| Path::new(file).file_stem().map(|stem| stem.to_string_lossy().into_owned()))
+        .filter(|stem| !["__init__", "main", "app", "server", "views", "routes", "api"].contains(&stem.as_str()))
+        .collect();
+    let text_of = |path: &Path| sources.iter().find(|(source, _)| source == path).map(|(_, text)| text.as_str()).unwrap_or("");
+    found
+        .into_iter()
+        .filter(|(path, _, _)| {
+            let relative = path.strip_prefix(base).unwrap_or(path);
+            let tool_dir = relative.components().any(|part| NOT_THE_SERVER.contains(&part.as_os_str().to_string_lossy().as_ref()));
+            let stem = relative.file_stem().map(|stem| stem.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            let tool_name = ["convert", "export", "check", "migrat", "seed", "setup", "cli", "bench", "script"].iter().any(|word| stem.contains(word));
+            !tool_dir && !tool_name
+        })
+        .enumerate()
+        .max_by_key(|(order, (path, _, _))| {
+            let text = text_of(path);
+            let names_findings = stems.iter().any(|stem| text.contains(stem.as_str()));
+            let stem = path.file_stem().map(|stem| stem.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            let usual = ["main", "app", "server", "asgi", "wsgi", "api", "application"].contains(&stem.as_str());
+            // Ties go to the first found (the shallowest file).
+            (names_findings as u8 * 2 + usual as u8, std::cmp::Reverse(*order))
+        })
+        .map(|(_, chosen)| chosen)
 }
 
 /// Where a Python module is imported from, and its name there: the first directory above `file`
@@ -201,10 +248,12 @@ fn relative_to(from: &Path, to: &Path) -> String {
 /// an ASGI/WSGI app object (FastAPI, Flask) started where its package is importable, else a
 /// script with a `__main__`. Dependencies are installed from every requirements file between
 /// the program and the directory it starts in.
-fn python(root: &Path, base: &Path) -> Option<BuildPlan> {
+fn python(root: &Path, base: &Path, findings: &[String]) -> Option<BuildPlan> {
     let env = [("PORT", "8080"), ("HOST", "0.0.0.0"), ("DEBUG", "1"), ("DJANGO_DEBUG", "1"), ("PYTHONUNBUFFERED", "1")];
     let files = python_files(base);
-    let app = app_object(&files, "FastAPI").map(|found| ("FastAPI", found)).or_else(|| app_object(&files, "Flask").map(|found| ("Flask", found)));
+    let app = choose_app(app_object(&files, "FastAPI"), base, &files, findings)
+        .map(|found| ("FastAPI", found))
+        .or_else(|| choose_app(app_object(&files, "Flask"), base, &files, findings).map(|found| ("Flask", found)));
     let (start_dir, server) = match (&app, base.join("manage.py").is_file()) {
         (Some((kind, (file, object, factory))), false) => {
             let (start_dir, module) = import_root(base, file);
@@ -550,7 +599,8 @@ mod tests {
         write(&root, "api/package-lock.json", "{}");
         write(&root, "api/routes/files.js", "module.exports = {}");
         let node = plan(&root, Language::JavaScript, &["api/routes/files.js".to_string()]).unwrap();
-        assert_eq!((node.workdir.as_str(), node.fetch[0].as_str(), node.start.as_str()), ("api", "npm ci", "npm start"));
+        // Its commands run from the repository's root: into the program's directory first.
+        assert_eq!((node.workdir.as_str(), node.fetch[0].as_str(), node.start.as_str()), ("api", "cd api && npm ci", "npm start"));
 
         write(&root, "svc/requirements.txt", "fastapi\n");
         write(&root, "svc/app/main.py", "from fastapi import FastAPI\napi = FastAPI(title='x')\n");
@@ -588,6 +638,18 @@ mod tests {
         assert!(packaged.fetch.contains(&".venv/bin/pip install -q -r adapters/requirements.txt".to_string()), "{:?}", packaged.fetch);
         assert!(packaged.fetch.contains(&".venv/bin/pip install -q -r adapters/serving/requirements.txt".to_string()), "{:?}", packaged.fetch);
         let _ = std::fs::remove_dir_all(package_root);
+
+        // The app that serves the findings: not a converter's or a script's, and the one naming
+        // the findings' module first.
+        let apps_root = crate::util::temp_dir("spector-conventions-apps").unwrap();
+        write(&apps_root, "requirements.txt", "fastapi\n");
+        write(&apps_root, "converter.py", "from fastapi import FastAPI\napp = FastAPI()\n");
+        write(&apps_root, "scripts/export_openapi.py", "from fastapi import FastAPI\napp = FastAPI()\n");
+        write(&apps_root, "admin/server.py", "from fastapi import FastAPI\nfrom admin import mobileclaw\napp = FastAPI()\napp.include_router(mobileclaw.router)\n");
+        write(&apps_root, "admin/mobileclaw.py", "router = None\n");
+        let served = plan(&apps_root, Language::Python, &["admin/mobileclaw.py".to_string()]).unwrap();
+        assert!(served.start.contains("uvicorn admin.server:app"), "{}", served.start);
+        let _ = std::fs::remove_dir_all(apps_root);
 
         // An application factory: the server calls it (no module-level app to name).
         let factory_root = crate::util::temp_dir("spector-conventions-factory").unwrap();

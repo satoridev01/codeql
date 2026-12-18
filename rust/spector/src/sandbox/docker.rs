@@ -517,7 +517,7 @@ impl DockerSandbox {
         let Some(plan) = self.target.launch.plan.clone() else { return Err(StageError::Build("no plan".to_string())) };
         let remaining = || budget.saturating_sub(started.elapsed()).max(Duration::from_secs(30));
         if !self.fetched && !plan.fetch.is_empty() {
-            let fetched = self.planned(&plan.stack, &plan.fetch.join(" && "), true, remaining());
+            let fetched = self.planned(&plan.stack, &in_subshells(&plan.fetch), true, remaining());
             if !fetched.ok() {
                 return Err(StageError::Build(format!("the plan's dependencies could not be downloaded:\n{}", util::tail(&fetched.combined(), 30))));
             }
@@ -529,7 +529,7 @@ impl DockerSandbox {
             "printf '#!/bin/sh\\n%s\\n' {start} > \"/spector-bin/.{variant}.new\" && chmod 755 \"/spector-bin/.{variant}.new\" && mv -f \"/spector-bin/.{variant}.new\" \"/spector-bin/{variant}\"",
             start = util::shell_quote(&start_script_body(&plan.start))
         ));
-        let built = self.planned(&plan.stack, &steps.join(" && "), false, remaining());
+        let built = self.planned(&plan.stack, &in_subshells(&steps), false, remaining());
         if built.ok() {
             return Ok(());
         }
@@ -926,7 +926,21 @@ fn ensure_image(tag: &str, kind: &str, files: &[(&str, &str)]) -> Result<String,
 /// is: `exec` in front of it would run its first command alone.
 fn start_script_body(start: &str) -> String {
     let compound = ["&&", "||", ";", "|", "\n", "`", "$("].iter().any(|operator| start.contains(operator));
-    if compound { start.to_string() } else { format!("exec {start}") }
+    if compound {
+        return start.to_string();
+    }
+    // `exec VAR=value cmd` would look for a program named `VAR=value`: settings go through env.
+    let first = start.split_whitespace().next().unwrap_or_default();
+    let assignment = first.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !name.starts_with(|c: char| c.is_ascii_digit())
+    });
+    if assignment { format!("exec env {start}") } else { format!("exec {start}") }
+}
+
+/// A plan's commands, each in its own subshell from the repository's root: a `cd` in one does
+/// not move the next.
+fn in_subshells(commands: &[String]) -> String {
+    commands.iter().map(|command| format!("( {command} )")).collect::<Vec<_>>().join(" && ")
 }
 
 impl Sandbox for DockerSandbox {
@@ -1533,6 +1547,14 @@ pub fn clean(caches: bool) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_start_with_settings_and_plan_commands_each_in_their_shell() {
+        assert_eq!(super::start_script_body("PYTHONPATH=.deps python3 -m obs"), "exec env PYTHONPATH=.deps python3 -m obs");
+        assert_eq!(super::start_script_body("node server.js"), "exec node server.js");
+        assert_eq!(super::start_script_body("cd app && node server.js"), "cd app && node server.js");
+        assert_eq!(super::in_subshells(&["cd a && make".to_string(), "cd a && make install".to_string()]), "( cd a && make ) && ( cd a && make install )");
+    }
+
     use super::*;
 
     #[test]

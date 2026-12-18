@@ -297,6 +297,18 @@ pub fn last_json<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {
     json_objects(text).into_iter().rev().find_map(|object| serde_json::from_str(object).ok())
 }
 
+/// The first `head` and the last `tail` characters of `text` when it is longer: a failure's
+/// command and its last lines (where an exception is), not only its banner.
+pub fn clip_head_tail(text: &str, head: usize, tail: usize) -> String {
+    let count = text.chars().count();
+    if count <= head + tail + 5 {
+        return text.to_string();
+    }
+    let first: String = text.chars().take(head).collect();
+    let last: String = text.chars().skip(count - tail).collect();
+    format!("{first}\n…\n{last}")
+}
+
 pub fn clip(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.to_string();
