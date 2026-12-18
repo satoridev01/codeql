@@ -1017,7 +1017,17 @@ fn key_after(rest: &str) -> Option<(String, bool)> {
     };
     let first_argument = |text: &str, close: char| -> Option<(String, bool)> { clean(text.split([close, ',']).next()?) };
     if let Some(inner) = rest.strip_prefix('[') {
-        return first_argument(inner, ']');
+        let first = first_argument(inner, ']')?;
+        // Rails's nested parameters: `params[:user][:id]` is the form field `user[id]`.
+        if inner.trim_start().starts_with(':') {
+            if let Some(next) = inner.split_once(']').and_then(|(_, after)| after.trim_start().strip_prefix("[:")) {
+                let key: String = next.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if !key.is_empty() && next[key.len()..].trim_start().starts_with(']') {
+                    return Some((format!("{}[{key}]", first.0), true));
+                }
+            }
+        }
+        return Some(first);
     }
     if let Some(inner) = rest.strip_prefix('(') {
         return first_argument(inner, ')');
@@ -1762,6 +1772,9 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         assert_eq!(collection_location("request.body", "app/views.py"), Some(InputLocation::Form));
         assert_eq!(collection_location("req.query", "a.ts"), Some(InputLocation::Query));
         assert_eq!(key_after(".to_s"), None);
+        assert_eq!(key("[:user][:id]").as_deref(), Some("user[id]"), "a Rails nested parameter");
+        assert_eq!(key("[:user]").as_deref(), Some("user"));
+        assert_eq!(key("[\"a\"][\"b\"]").as_deref(), Some("a"), "string keys are a JSON body's, not a form's nesting");
         assert_eq!(key_after(")"), None);
         assert!(COLLECTIONS.contains(&request_input_name("params").as_str()));
     }
