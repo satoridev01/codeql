@@ -55,6 +55,22 @@ fn run_in_workdir(mut plan: BuildPlan) -> BuildPlan {
 const NOT_THE_PROGRAM: &[&str] =
     &["examples", "example", "_examples", "samples", "sample", "demo", "demos", "test", "tests", "testdata", "__tests__", "spec", "docs", "benchmarks", "fixtures"];
 
+/// Whether a path component names code that is not the deployed program, whatever its case
+/// (`Samples`, `Tests`), and the .NET way of naming such a project (`Ocelot.AcceptanceTests`,
+/// `App.Tests`, `Api.Benchmarks`, `Web.ManualTest`).
+fn not_the_program(part: &str) -> bool {
+    let lower = part.to_ascii_lowercase();
+    if NOT_THE_PROGRAM.contains(&lower.as_str()) {
+        return true;
+    }
+    lower.contains('.')
+        && lower.rsplit('.').next().is_some_and(|last| {
+            last.ends_with("tests")
+                || ["test", "spec", "specs", "benchmark", "benchmarks", "sample", "samples", "example", "examples", "demo", "e2e", "manualtest"]
+                    .contains(&last)
+        })
+}
+
 /// The directory of the program: the nearest one above the findings' first file that holds one
 /// of the stack's manifests, else the repository root. A file under an example, sample, test or
 /// docs directory does not say where the program is.
@@ -69,7 +85,7 @@ fn program_directory(root: &Path, manifests: &[&str], files: &[String]) -> Strin
         })
     };
     for file in files {
-        if Path::new(file).components().any(|part| NOT_THE_PROGRAM.contains(&part.as_os_str().to_string_lossy().as_ref())) {
+        if Path::new(file).components().any(|part| not_the_program(&part.as_os_str().to_string_lossy())) {
             continue;
         }
         let mut directory = Path::new(file).parent().map(Path::to_path_buf).unwrap_or_default();
@@ -359,12 +375,22 @@ fn ruby(base: &Path) -> Option<BuildPlan> {
 }
 
 fn dotnet(base: &Path) -> Option<BuildPlan> {
-    // The web project: the one that uses the web SDK, else the only one.
-    let projects: Vec<PathBuf> = std::fs::read_dir(base).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|extension| extension == "csproj")).collect();
-    let project = projects
-        .iter()
-        .find(|path| std::fs::read_to_string(path).is_ok_and(|text| text.contains("Microsoft.NET.Sdk.Web")))
-        .or_else(|| (projects.len() == 1).then(|| &projects[0]))?;
+    // The web project: the one that uses the web SDK, else the only one that builds a program
+    // (`<OutputType>Exe</OutputType>`). A library, a test or a sample project starts nothing:
+    // no convention then (a model plans the program that hosts it).
+    let projects: Vec<PathBuf> = std::fs::read_dir(base)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "csproj"))
+        .filter(|path| !path.file_stem().is_some_and(|stem| not_the_program(&stem.to_string_lossy())))
+        .collect();
+    let text_of = |path: &PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+    let project = projects.iter().find(|path| text_of(path).contains("Microsoft.NET.Sdk.Web")).or_else(|| {
+        let programs: Vec<&PathBuf> = projects.iter().filter(|path| text_of(path).replace(' ', "").to_ascii_lowercase().contains("<outputtype>exe</outputtype>")).collect();
+        (programs.len() == 1).then(|| programs[0])
+    })?;
     let text = std::fs::read_to_string(project).ok()?;
     let assembly = text
         .split("<AssemblyName>")
@@ -897,6 +923,28 @@ mod tests {
         write(&cs_root, "Web.Tests.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>");
         let dotnet = plan(&cs_root, Language::CSharp, &["Program.cs".to_string()]).unwrap();
         assert_eq!(dotnet.start, "dotnet bin/spector-publish/Web.dll");
+
+        // A sample plugin is not the program, whatever the case of its directory (SharpPress), and
+        // a test or library project starts nothing (Ocelot.AcceptanceTests, a class library).
+        let sharp = crate::util::temp_dir("spector-conventions-cs-samples").unwrap();
+        write(&sharp, "Samples/SamplePlugin/SamplePlugin.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>");
+        write(&sharp, "Samples/SamplePlugin/Plugin.cs", "class P {}");
+        write(&sharp, "Server/SharpPress.csproj", "<Project Sdk=\"Microsoft.NET.Sdk.Web\"></Project>");
+        write(&sharp, "Server/Api.cs", "class A {}");
+        let server = plan(&sharp, Language::CSharp, &["Samples/SamplePlugin/Plugin.cs".to_string(), "Server/Api.cs".to_string()]).unwrap();
+        assert_eq!((server.workdir.as_str(), server.start.as_str()), ("Server", "dotnet bin/spector-publish/SharpPress.dll"));
+        let tests = crate::util::temp_dir("spector-conventions-cs-tests").unwrap();
+        write(&tests, "Ocelot.AcceptanceTests/Ocelot.AcceptanceTests.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup></Project>");
+        write(&tests, "Ocelot.AcceptanceTests/Steps.cs", "class S {}");
+        assert!(plan(&tests, Language::CSharp, &["Ocelot.AcceptanceTests/Steps.cs".to_string()]).is_none());
+        let library = crate::util::temp_dir("spector-conventions-cs-lib").unwrap();
+        write(&library, "Lib.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>");
+        assert!(plan(&library, Language::CSharp, &["Lib.cs".to_string()]).is_none(), "a library starts nothing");
+        write(&library, "Tool.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>exe</OutputType></PropertyGroup></Project>");
+        assert!(plan(&library, Language::CSharp, &["Lib.cs".to_string()]).unwrap().start.ends_with("Tool.dll"));
+        for directory in [sharp, tests, library] {
+            let _ = std::fs::remove_dir_all(directory);
+        }
 
         let rb_root = crate::util::temp_dir("spector-conventions-rb").unwrap();
         write(&rb_root, "Gemfile", "gem 'sinatra'\n");
