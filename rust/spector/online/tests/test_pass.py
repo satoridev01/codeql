@@ -55,6 +55,7 @@ FAKE_SCANNER = textwrap.dedent('''\
     if args[:1] == ["verify"]:
         assert os.environ.get("SPECTOR_RUN_LABEL", "").startswith("rso-"), os.environ.get("SPECTOR_RUN_LABEL")
         assert "GITHUB_TOKEN" not in os.environ
+        assert os.environ.get("SPECTOR_BUILD_BOOK", "").endswith("learned-builds.json"), os.environ.get("SPECTOR_BUILD_BOOK")
         print('@@SPECTOR_PROGRESS@@{"schema":1,"event":"runtime_started","elapsed_ms":1}', file=sys.stderr)
         print("building", file=sys.stderr)
         findings = []
@@ -79,7 +80,11 @@ FAKE_SCANNER = textwrap.dedent('''\
             findings.append(finding)
         document = {"tool": {"name": "rustspector", "version": "0.0.0-test", "adapter": "codeql-rust"},
                     "git": {"repository": "o/shop", "revision": "%(revision)s", "dirty": False}, "complete": True,
-                    "notes": [], "findings": findings}
+                    "notes": [], "findings": findings,
+                    "started_build": {"language": "javascript", "stack": "node", "source": "model", "manifests": ["package.json"],
+                                      "manifests_digest": "d", "listened": True,
+                                      "plan": {"stack": "node", "fetch": ["npm ci"], "build": [], "start": "node server.js",
+                                               "env": {"PORT": "8080"}, "workdir": "."}}}
         for name in ("--out", "--output"):
             json.dump(document, open(opt(name), "w"))
         sys.exit(0)
@@ -281,6 +286,10 @@ class PassTests(unittest.TestCase):
         self.assertIn("CVSS 4.0", published[0]["description"])
         self.assertEqual(execution["report"]["git"]["revision"], REVISION)
         self.assertNotIn(str(self.directory), json.dumps(execution["report"]), "no path of this host is published")
+        self.assertNotIn("started_build", execution["report"], "how the program was built is the engine's, not published")
+        learned = json.loads((self.directory / "state" / "learned-builds.json").read_text(encoding="utf-8"))["builds"]
+        self.assertEqual(learned["o/shop|javascript|."]["plan"]["start"], "node server.js")
+        self.assertTrue(any(event["type"] == "build_learned" and event["repository"] == "o/shop" for event in events))
 
         self.assertEqual(len(reviewer.prompts), 1)
         self.assertIn("canary-file-read", reviewer.prompts[0])

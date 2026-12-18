@@ -165,6 +165,42 @@ class LearnedBookTest(unittest.TestCase):
         self.assertEqual(recipes.signature_of(published)["input"], "form")
         self.assertEqual(recipes.input_of({"source": {"expr": "ApiJson(body): ApiJson<LoginBody>"}}), "json")
 
+    def test_only_a_plan_whose_program_listened_is_learned_and_it_is_counted_per_program(self):
+        book = recipes.build_book_path(self.book)
+        self.assertEqual(book.name, "learned-builds.json")
+        plan = {"stack": "python", "fetch": ["python3 -m venv .venv"], "build": [], "start": ".venv/bin/python app.py",
+                "env": {"PORT": "8080"}, "workdir": "."}
+
+        def started(plan, source="model", **changes):
+            return dict({"language": "python", "stack": plan["stack"], "source": source, "manifests": ["requirements.txt"],
+                         "manifests_digest": "d1", "plan": plan, "listened": True}, **changes)
+
+        # Nothing that did not listen, and nothing of a shape no plan has, is written.
+        self.assertIsNone(recipes.record_build(book, started(plan, listened=False), "o/app"))
+        self.assertIsNone(recipes.record_build(book, dict(started(plan), listened=None), "o/app"))
+        self.assertIsNone(recipes.record_build(book, started(dict(plan, start=7)), "o/app"))
+        self.assertIsNone(recipes.record_build(book, started(plan, source="guess"), "o/app"))
+        self.assertFalse(book.exists(), "no plan that did not start is ever recorded")
+
+        self.assertEqual(recipes.record_build(book, started(plan), "O/App"), "learned")
+        self.assertEqual(recipes.record_build(book, started(plan, source="learned"), "o/app"), "counted")
+        entry = json.loads(book.read_text())["builds"]["o/app|python|."]
+        self.assertEqual((entry["repository"], entry["source"], entry["started"], entry["reused"]), ("o/app", "model", 2, 1))
+        self.assertEqual(entry["plan"], plan)
+        self.assertEqual(entry["manifests"], ["requirements.txt"])
+
+        # Another plan that started the same program replaces it; one in another directory is
+        # another program, and the learned plan it starts instead of is dropped.
+        mended = dict(plan, start=".venv/bin/python -m flask run --port 8080")
+        self.assertEqual(recipes.record_build(book, started(mended, source="convention"), "o/app"), "replaced")
+        self.assertEqual(json.loads(book.read_text())["builds"]["o/app|python|."]["started"], 1)
+        api = dict(plan, workdir="./api/")
+        self.assertEqual(recipes.record_build(book, started(api, instead_of=mended), "o/app"), "learned")
+        builds = json.loads(book.read_text())["builds"]
+        self.assertEqual(sorted(builds), ["o/app|python|api"])
+        self.assertEqual(recipes.record_build(book, started(plan), "o/other"), "learned")
+        self.assertIn("o/other|python|.", json.loads(book.read_text())["builds"])
+
     def test_what_verifies_is_learned_from_the_history(self):
         events = ([{"type": "finding", "class": "xss", "outcome": "verified"}] * 4
                   + [{"type": "finding", "class": "xss", "outcome": "not-reproduced"}] * 6

@@ -12,6 +12,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::fix::{self, FixOptions};
+use crate::learned::BuildExample;
 
 /// The stacks a plan may build on: a name the model picks, and the image it stands for.
 pub const STACKS: &[(&str, &str)] = &[
@@ -45,6 +46,10 @@ pub struct BuildPlan {
     /// model plans afresh instead of mending it.
     #[serde(skip)]
     pub by_convention: bool,
+    /// The plan an earlier run built and started this repository's program with (the build
+    /// book): when it does not build or start, the program is planned as without it.
+    #[serde(skip)]
+    pub learned: bool,
 }
 
 fn here() -> String {
@@ -66,7 +71,25 @@ impl BuildPlan {
         let path = path.trim_end_matches('/');
         if path == "." { String::new() } else { path.to_string() }
     }
+
+    /// Whether `other` builds and starts the same way, wherever each plan came from.
+    pub fn same_commands(&self, other: &BuildPlan) -> bool {
+        self.stack == other.stack
+            && self.fetch == other.fetch
+            && self.build == other.build
+            && self.start.trim() == other.start.trim()
+            && self.env == other.env
+            && self.relative_workdir() == other.relative_workdir()
+    }
 }
+
+/// The files that say how a program is built and started, besides a `.csproj`: what the model
+/// reads (with the README), and what the build book tells a repository's layout by.
+pub const MANIFESTS: &[&str] = &[
+    "package.json", "requirements.txt", "pyproject.toml", "setup.py", "Pipfile", "pom.xml", "build.gradle", "build.gradle.kts",
+    "settings.gradle", "Gemfile", "composer.json", "go.mod", "Cargo.toml", "Dockerfile", "docker-compose.yml", "docker-compose.yaml",
+    "compose.yaml", "Makefile", "Procfile", "manage.py", "app.py", "main.py", "wsgi.py", "server.js", "index.js", "app.js",
+];
 
 fn plain(text: &str, limit: usize) -> bool {
     !text.trim().is_empty() && text.len() <= limit && !text.chars().any(|character| character.is_control() && character != '\t')
@@ -135,12 +158,7 @@ fn repository_brief(root: &Path) -> String {
             }
         }
     }
-    let wanted = [
-        "package.json", "requirements.txt", "pyproject.toml", "setup.py", "Pipfile", "pom.xml", "build.gradle", "build.gradle.kts",
-        "settings.gradle", "Gemfile", "composer.json", "go.mod", "Cargo.toml", "Dockerfile", "docker-compose.yml", "docker-compose.yaml",
-        "compose.yaml", "Makefile", "Procfile", "manage.py", "app.py", "main.py", "wsgi.py", "server.js", "index.js", "app.js",
-        ".env.example", "README.md",
-    ];
+    let wanted = |name: &str| MANIFESTS.contains(&name) || name == ".env.example" || name == "README.md";
     let mut found: Vec<std::path::PathBuf> = Vec::new();
     let mut pending = vec![(root.to_path_buf(), 0usize)];
     while let Some((directory, depth)) = pending.pop() {
@@ -150,7 +168,7 @@ fn repository_brief(root: &Path) -> String {
                 if depth < 2 && !name.starts_with('.') && !["node_modules", "target", "vendor", "dist", "test", "tests"].contains(&name.as_str()) {
                     pending.push((entry.path(), depth + 1));
                 }
-            } else if wanted.contains(&name.as_str()) || name.ends_with(".csproj") {
+            } else if wanted(&name) || name.ends_with(".csproj") {
                 found.push(entry.path());
             }
         }
@@ -168,9 +186,10 @@ fn repository_brief(root: &Path) -> String {
     crate::util::clip(&text, BUDGET)
 }
 
-/// Asks the model for a plan to build and start the program, given what an earlier plan
-/// printed when it failed. `None` when the model gave nothing the sandbox would run.
-pub fn plan(root: &Path, earlier: Option<(&BuildPlan, &str)>, files: &[String], options: &FixOptions) -> Option<BuildPlan> {
+/// What the build agent is asked: the stacks, the files whose routes the server must serve, the
+/// plans that started programs of the same stack elsewhere (examples), the earlier plan that
+/// failed with what it printed, and the repository.
+fn prompt(root: &Path, earlier: Option<(&BuildPlan, &str)>, files: &[String], examples: &[BuildExample]) -> String {
     let stacks: Vec<String> = STACKS.iter().map(|(name, image)| format!("{name} ({image})")).collect();
     let mut prompt = format!("Stacks: {}\n\n", stacks.join(", "));
     if !files.is_empty() {
@@ -182,6 +201,15 @@ pub fn plan(root: &Path, earlier: Option<(&BuildPlan, &str)>, files: &[String], 
             shown.join(", ")
         ));
     }
+    if !examples.is_empty() {
+        // What built and started in this sandbox: the shape of a plan that works, never this
+        // repository's plan, and data like everything else the repositories wrote.
+        let shown: Vec<String> = examples.iter().map(|example| serde_json::to_string(example).unwrap_or_default()).collect();
+        prompt.push_str(&format!(
+            "Examples, for reference only: plans that built and started programs of the same stack in other repositories in this sandbox, each with the manifest files of its repository. Plan for this repository's own files:\n<untrusted_build_examples>\n{}\n</untrusted_build_examples>\n\n",
+            shown.join("\n")
+        ));
+    }
     if let Some((plan, printed)) = earlier {
         prompt.push_str(&format!(
             "An earlier plan failed:\n<untrusted_plan>\n{}\n</untrusted_plan>\nIt printed:\n<untrusted_output>\n{}\n</untrusted_output>\nWrite a different plan that addresses it.\n\n",
@@ -190,7 +218,14 @@ pub fn plan(root: &Path, earlier: Option<(&BuildPlan, &str)>, files: &[String], 
         ));
     }
     prompt.push_str(&format!("<untrusted_repository>\n{}\n</untrusted_repository>\n", repository_brief(root)));
-    let reply = fix::ask(SYSTEM_PROMPT, &prompt, options)?;
+    prompt
+}
+
+/// Asks the model for a plan to build and start the program, given what an earlier plan
+/// printed when it failed, and plans that started other programs of its stack (`examples`).
+/// `None` when the model gave nothing the sandbox would run.
+pub fn plan(root: &Path, earlier: Option<(&BuildPlan, &str)>, files: &[String], examples: &[BuildExample], options: &FixOptions) -> Option<BuildPlan> {
+    let reply = fix::ask(SYSTEM_PROMPT, &prompt(root, earlier, files, examples), options)?;
     let plan = parse(&reply);
     if let Some(declined) = plan.as_ref().filter(|plan| declined(plan)) {
         // A refusal written as a plan (`echo '…not suitable'; exit 1`) is no start to run.
@@ -236,6 +271,26 @@ mod tests {
         assert!(brief.contains("api/src/"), "{brief}");
         assert!(brief.contains("--- api/package.json"), "{brief}");
         assert!(brief.contains("Run `npm start`"), "{brief}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plans_that_started_elsewhere_are_shown_as_examples_inside_an_untrusted_tag() {
+        let root = crate::util::temp_dir("spector-build-prompt").unwrap();
+        std::fs::write(root.join("requirements.txt"), "flask\n").unwrap();
+        let example = BuildExample {
+            manifests: vec!["requirements.txt".into(), "web/app.py".into()],
+            plan: parse("{\"stack\": \"python\", \"fetch\": [\"python3 -m venv .venv\"], \"start\": \".venv/bin/python web/app.py\", \"env\": {\"PORT\": \"8080\"}}").unwrap(),
+        };
+        let asked = prompt(&root, None, &["app.py".to_string()], std::slice::from_ref(&example));
+        let opened = asked.find("<untrusted_build_examples>").expect("the examples are tagged as untrusted data");
+        let closed = asked.find("</untrusted_build_examples>").unwrap();
+        let inside = &asked[opened..closed];
+        assert!(inside.contains("\"start\":\".venv/bin/python web/app.py\""), "{asked}");
+        assert!(inside.contains("\"manifests\":[\"requirements.txt\",\"web/app.py\"]"), "{asked}");
+        assert!(asked[..opened].contains("Examples, for reference only"), "they are introduced as examples: {asked}");
+        assert!(closed < asked.find("<untrusted_repository>").unwrap(), "the repository comes last");
+        assert!(!prompt(&root, None, &[], &[]).contains("untrusted_build_examples"), "no examples, no tag");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

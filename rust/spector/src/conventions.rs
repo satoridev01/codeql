@@ -81,6 +81,7 @@ fn plan_of(stack: &str, fetch: &[&str], build: &[&str], start: &str, env: &[(&st
         env: env.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect(),
         workdir: ".".to_string(),
         by_convention: true,
+        learned: false,
     }
 }
 

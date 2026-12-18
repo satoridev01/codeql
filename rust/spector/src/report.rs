@@ -178,6 +178,7 @@ mod tests {
                 exploitation: Exploitation::not_reproduced(12),
                 fix: None,
             }],
+            started_build: None,
         }
     }
 

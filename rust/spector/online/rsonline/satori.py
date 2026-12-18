@@ -397,10 +397,11 @@ def sync_report(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
                 checkout: Optional[util.PathLike]) -> Dict[str, Any]:
     """The report Satori ingests: the scan's document with only the given findings, which
     must all be approved (`approved_findings`), each with its CVSS line, and with every
-    checkout path made relative. The host's `scan_root` and `root` are left out; everything
+    checkout path made relative. The host's `scan_root` and `root`, and the plan the program
+    was built with (`started_build`, for the engine's build book), are left out; everything
     else, each finding's review included, is kept as it is. The arguments are not modified."""
     report: Dict[str, Any] = {key: value for key, value in document.items()
-                              if key not in ("findings", "scan_root", "root")}
+                              if key not in ("findings", "scan_root", "root", "started_build")}
     report["findings"] = [rated_finding(finding) for finding in approved_findings(findings)]
     if checkout is not None:
         report = _relativize(report, checkout_prefixes(checkout))

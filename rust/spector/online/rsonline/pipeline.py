@@ -348,6 +348,21 @@ class Pipeline:
         self.emit(kind, repository=job.name, fingerprint=fingerprint,
                   recipe=proposal.get("id"), **{"class": proposal.get("class")}, reason=why)
 
+    def _learn_build(self, job: Job, build: Any) -> None:
+        """The plan the verify report says the repository's program listened with, into the
+        build book; a report without one (nothing started, or no plan was needed) changes nothing."""
+        if not isinstance(build, dict):
+            return
+        try:
+            change = recipes.record_build(recipes.build_book_path(self.recipe_book()), build, job.name)
+        except OSError as error:
+            self.log("warning", "the learned build book could not be updated: %s" % error)
+            return
+        if change in ("learned", "replaced"):
+            plan = build.get("plan") if isinstance(build.get("plan"), dict) else {}
+            self.emit("build_learned", repository=job.name, **{"class": build.get("language")}, recipe=plan.get("stack"),
+                      reason="%s: the %s plan started the program" % (change, build.get("source")))
+
     def scanner_env(self, job: Job, extra: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
         env = util.child_env({
             "SPECTOR_RUN_LABEL": job.label,
@@ -370,6 +385,9 @@ class Pipeline:
             env["SPECTOR_CLASS_YIELD"] = json.dumps(yields, sort_keys=True)
         # What verified findings of the same structure in other repositories teaches the verifier.
         env["SPECTOR_EXPLOIT_RECIPE_BOOK"] = str(recipes.exploit_book_path(self.recipe_book()))
+        # The plans that built and started programs: a repository's own is tried first, and the
+        # build agent is shown those of the same stack.
+        env["SPECTOR_BUILD_BOOK"] = str(recipes.build_book_path(self.recipe_book()))
         # Satori's callback service names the SSRF marker (`src/callback.rs`): the adapter
         # registers callbacks as the account the findings are published with.
         token = self.callback_token()
@@ -657,6 +675,7 @@ class Pipeline:
                                                    self.secrets), 200))
             return outcome
         job.document = document
+        self._learn_build(job, document.get("started_build"))
         findings = [item for item in document["findings"] if isinstance(item, dict)]
         driven = [item for item in findings if str(item.get("fingerprint")) in set(job.drivable)]
         outcomes: Counter = Counter()

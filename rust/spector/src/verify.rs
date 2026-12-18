@@ -167,6 +167,8 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
         );
     }
 
+    // The plan a planned program listened with, for the build book.
+    let mut started_build = None;
     if !drivable.is_empty() {
         match choose_runtime(options) {
             Ok(runtime) => {
@@ -183,7 +185,7 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
                     let found = match options.language.unwrap_or_else(|| crate::language::Language::detect(root)) {
                         crate::language::Language::Go => crate::project::go_launch_for(root, &candidate.sink.file),
                         crate::language::Language::Rust => workspace.launch_for(root, &candidate.sink.file),
-                        other => planned_launch(root, other, &sink_files, options),
+                        other => planned_launch(root, other, &sink_files, repository_of(file), options),
                     };
                     match found {
                         Ok(launch) => match groups.iter_mut().find(|(known, _)| *known == launch) {
@@ -203,7 +205,7 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
                         }
                         continue;
                     }
-                    let group = run_group(root, file, &launch, &members, &same_vulnerability, runtime, options, progress, &mut notes);
+                    let group = run_group(root, file, &launch, &members, &same_vulnerability, runtime, options, progress, &mut notes, &mut started_build);
                     stop = options.until_first && group.values().any(|verdict| verdict.exploitation.is_verified());
                     verdicts.extend(group);
                 }
@@ -226,26 +228,48 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
         });
         findings.push(finding(root, candidate.clone(), verdict.exploitation, verdict.fix));
     }
-    Ok(Report { tool: Tool::current(), git: file.git.clone(), complete: file.complete, notes, findings })
+    Ok(Report { tool: Tool::current(), git: file.git.clone(), complete: file.complete, notes, findings, started_build })
+}
+
+/// The repository's name (`owner/name`, from the checkout's origin), when the scan recorded one.
+fn repository_of(file: &CandidateFile) -> Option<&str> {
+    file.git.as_ref().and_then(|git| git.repository.as_deref())
+}
+
+/// The plans that started programs of the same stack in other repositories, which the build
+/// agent is shown as examples.
+fn build_examples(root: &Path, language: crate::language::Language, repository: Option<&str>) -> Vec<crate::learned::BuildExample> {
+    crate::learned::build_examples(crate::learned::build_book().as_deref(), language.codeql(), repository, &crate::learned::manifests(root))
 }
 
 /// The program of a language no deterministic recipe builds: one the build agent planned, from
 /// the repository's manifests, container recipes and README, once per repository.
-fn planned_launch(root: &Path, language: crate::language::Language, files: &[String], options: &VerifyOptions) -> Result<Launch, String> {
+fn planned_launch(
+    root: &Path,
+    language: crate::language::Language,
+    files: &[String],
+    repository: Option<&str>,
+    options: &VerifyOptions,
+) -> Result<Launch, String> {
     static PLANNED: std::sync::OnceLock<Result<Launch, String>> = std::sync::OnceLock::new();
     PLANNED
         .get_or_init(|| {
-            // The stack's convention first; the model plans only where none fits.
-            let plan = match crate::conventions::plan(root, language, files) {
+            // The plan an earlier run built and started this repository's program with first;
+            // then the stack's convention; the model plans only where none fits.
+            let book = crate::learned::build_book();
+            let learned = crate::learned::learned_build(book.as_deref(), language.codeql(), repository, &crate::learned::manifests(root), files);
+            let plan = match learned.or_else(|| crate::conventions::plan(root, language, files)) {
                 Some(plan) => {
-                    eprintln!("[verify] planned by convention: {}", serde_json::to_string(&plan).unwrap_or_default());
+                    let how = if plan.learned { "as an earlier run started this repository's program" } else { "by convention" };
+                    eprintln!("[verify] planned {how}: {}", serde_json::to_string(&plan).unwrap_or_default());
                     plan
                 }
                 None => {
                     let Some(model) = options.fix.as_ref().filter(|fix| fix.llm) else {
                         return Err(format!("no convention of the {} stacks fits this program, and no model to plan one", language.codeql()));
                     };
-                    let plan = crate::build_agent::plan(root, None, files, model)
+                    let examples = build_examples(root, language, repository);
+                    let plan = crate::build_agent::plan(root, None, files, &examples, model)
                         .ok_or_else(|| format!("the build agent wrote no plan the sandbox would run for this {} program", language.codeql()))?;
                     eprintln!("[verify] the build agent planned: {}", serde_json::to_string(&plan).unwrap_or_default());
                     plan
@@ -264,6 +288,31 @@ fn planned_launch(root: &Path, language: crate::language::Language, files: &[Str
             })
         })
         .clone()
+}
+
+/// The plan to build and start the program with after `plan` did not, having printed `printed`:
+/// a learned plan falls through to what the program would have had without the book (its
+/// convention, else the model's own plan); a convention is the model's to plan afresh, as with
+/// no convention; a model's plan is mended with what it printed. `None` when nothing new is
+/// planned.
+fn next_plan(
+    root: &Path,
+    language: crate::language::Language,
+    plan: &crate::build_agent::BuildPlan,
+    printed: &str,
+    files: &[String],
+    examples: &[crate::learned::BuildExample],
+    model: Option<&FixOptions>,
+) -> Option<crate::build_agent::BuildPlan> {
+    let next = if plan.learned {
+        crate::conventions::plan(root, language, files)
+            .filter(|convention| !convention.same_commands(plan))
+            .or_else(|| model.and_then(|model| crate::build_agent::plan(root, None, files, examples, model)))
+    } else {
+        let earlier = (!plan.by_convention).then_some((plan, printed));
+        crate::build_agent::plan(root, earlier, files, examples, model?)
+    };
+    next.filter(|next| !next.same_commands(plan))
 }
 
 /// The group of each drivable candidate: the first candidate (in `drivable`'s order) of the same
@@ -303,7 +352,7 @@ pub fn unverified(root: &Path, file: &CandidateFile) -> Report {
             finding(root, candidate.clone(), Exploitation::skipped(reason), None)
         })
         .collect();
-    Report { tool: Tool::current(), git: file.git.clone(), complete: file.complete, notes: file.notes.clone(), findings }
+    Report { tool: Tool::current(), git: file.git.clone(), complete: file.complete, notes: file.notes.clone(), findings, started_build: None }
 }
 
 fn not_attempted_after_first() -> Exploitation {
@@ -341,7 +390,9 @@ fn choose_runtime(options: &VerifyOptions) -> Result<Runtime, String> {
 /// The model steps a group's candidates went through (`build-agent`, `model-marker`,
 /// `model-request`), entered in each verdict's ledger: tried by every candidate that went
 /// through them, enabling the ones that verified. The ledger is how the hourly analysis tells
-/// which model step, in which language, fails and needs its prompt or a recipe.
+/// which model step, in which language, fails and needs its prompt or a recipe. A planned
+/// program's ledger also says which plan started it (`learned-build`, `convention-build`,
+/// `model-build`), and that plan is what the build book learns (`started_build`).
 #[allow(clippy::too_many_arguments)]
 fn run_group(
     root: &Path,
@@ -353,6 +404,7 @@ fn run_group(
     options: &VerifyOptions,
     progress: &Progress,
     notes: &mut Vec<String>,
+    started_build: &mut Option<crate::learned::StartedBuild>,
 ) -> BTreeMap<usize, Verdict> {
     let mut steps: BTreeMap<usize, Vec<&'static str>> = BTreeMap::new();
     if launch.plan.is_some() {
@@ -360,7 +412,12 @@ fn run_group(
             steps.entry(*index).or_default().push("build-agent");
         }
     }
-    let mut verdicts = run_group_steps(root, file, launch, members, groups, runtime, options, progress, notes, &mut steps);
+    let mut listened: Option<crate::build_agent::BuildPlan> = None;
+    let mut verdicts = run_group_steps(root, file, launch, members, groups, runtime, options, progress, notes, &mut steps, &mut listened);
+    if started_build.is_none() && listened.is_some() {
+        let language = options.language.unwrap_or_else(|| crate::language::Language::detect(root));
+        *started_build = crate::learned::started_build(launch.plan.as_ref(), listened.as_ref(), language.codeql(), crate::learned::manifests(root));
+    }
     for (index, verdict) in verdicts.iter_mut() {
         for step in steps.get(index).into_iter().flatten() {
             let exploitation = &mut verdict.exploitation;
@@ -387,6 +444,7 @@ fn run_group_steps(
     progress: &Progress,
     notes: &mut Vec<String>,
     steps: &mut BTreeMap<usize, Vec<&'static str>>,
+    listened: &mut Option<crate::build_agent::BuildPlan>,
 ) -> BTreeMap<usize, Verdict> {
     let mut verdicts = BTreeMap::new();
     let skip_all = |reason: String, verdicts: &mut BTreeMap<usize, Verdict>| {
@@ -550,8 +608,9 @@ fn run_group_steps(
             example_env.push((name.clone(), value.clone()));
         }
     }
+    let language = options.language.unwrap_or_else(|| crate::language::Language::detect(root));
     let target = Target {
-        language: options.language.unwrap_or_else(|| crate::language::Language::detect(root)),
+        language,
         source: work.clone(),
         launch: launch.clone(),
         env: example_env,
@@ -576,29 +635,50 @@ fn run_group_steps(
     progress.debug(format!("building `{}` (binary `{}`) in the {} runtime", launch.package, launch.bin, sandbox.runtime()));
     // A planned program that does not build or start is planned once more, with what it
     // printed; that plan is the one in use from then on, for every candidate of the group.
+    let model = options.fix.as_ref().filter(|fix| fix.llm);
+    let mut plan_files: Vec<String> = members.iter().map(|index| file.candidates[*index].sink.file.clone()).collect();
+    plan_files.sort();
+    plan_files.dedup();
+    let examples = match (&launch.plan, model) {
+        (Some(_), Some(_)) => build_examples(root, language, repository_of(file)),
+        _ => Vec::new(),
+    };
     let mut replans = 0;
     // A convention that fails leaves the model as many plans as it had without one.
-    let max_replans = MAX_REPLANS + usize::from(launch.plan.as_ref().is_some_and(|plan| plan.by_convention));
+    let mut max_replans = MAX_REPLANS + usize::from(launch.plan.as_ref().is_some_and(|plan| plan.by_convention));
     let mut current_plan = launch.plan.clone();
     let mut built = sandbox.build("original");
-    if let (Err(StageError::Build(output)), Some(plan), Some(model)) = (&built, current_plan.clone(), options.fix.as_ref().filter(|fix| fix.llm)) {
+    // A learned plan that does not build falls through to the plan the program would have had
+    // without the book, and that plan gets the replan any plan gets here.
+    for _ in 0..2 {
+        let (Err(StageError::Build(output)), Some(plan)) = (&built, current_plan.clone()) else { break };
+        let learned = plan.learned;
+        if !learned && model.is_none() {
+            break;
+        }
         replans += 1;
-        let mut files: Vec<String> = members.iter().map(|index| file.candidates[*index].sink.file.clone()).collect();
-        files.sort();
-        files.dedup();
-        // A convention that does not build is the model's to plan afresh, as with no convention;
-        // its own plan is mended with what the build printed.
-        let earlier = (!plan.by_convention).then_some((&plan, output.as_str()));
-        if let Some(next) = crate::build_agent::plan(root, earlier, &files, model).filter(|next| next != &plan) {
+        let Some(next) = next_plan(root, language, &plan, output, &plan_files, &examples, model) else { break };
+        if learned {
+            // From here on, as many plans as the program would have had without the book.
+            max_replans = replans + MAX_REPLANS + usize::from(next.by_convention);
+            eprintln!("[verify] the learned plan did not build; planned without it: {}", serde_json::to_string(&next).unwrap_or_default());
+        } else {
             eprintln!("[verify] the build agent planned again: {}", serde_json::to_string(&next).unwrap_or_default());
-            for (name, value) in &next.env {
-                sandbox.set_env(name, value);
-            }
-            built = sandbox.replan(&next).and_then(|_| sandbox.build("original"));
-            if built.is_ok() {
-                notes.push("the build agent planned the program again with what its first build printed".to_string());
-                current_plan = Some(next);
-            }
+        }
+        for (name, value) in &next.env {
+            sandbox.set_env(name, value);
+        }
+        built = sandbox.replan(&next).and_then(|_| sandbox.build("original"));
+        if built.is_ok() {
+            notes.push(if learned {
+                "the plan an earlier run started this repository's program with did not build, and it was planned without it".to_string()
+            } else {
+                "the build agent planned the program again with what its first build printed".to_string()
+            });
+        }
+        current_plan = Some(next);
+        if !learned {
+            break;
         }
     }
     if let Err(error) = built {
@@ -825,15 +905,18 @@ fn run_group_steps(
                 // setting named in prose): a model reads the program's entry point, settings
                 // code and README and suggests arguments and settings. It only suggests; the
                 // program serving, and every oracle after it, decide as for any start.
-                if let (Some(plan), Some(model), true) = (current_plan.clone(), options.fix.as_ref().filter(|fix| fix.llm), replans < max_replans) {
+                // A learned plan that does not start falls through to the plan the program would
+                // have had without the book.
+                if let (Some(plan), true) = (current_plan.clone().filter(|plan| plan.learned || model.is_some()), replans < max_replans) {
                     replans += 1;
-                    let mut files: Vec<String> = members.iter().map(|index| file.candidates[*index].sink.file.clone()).collect();
-                    files.sort();
-                    files.dedup();
-                    let earlier = (!plan.by_convention).then_some((&plan, message.as_str()));
-                    match crate::build_agent::plan(root, earlier, &files, model) {
-                        Some(next) if next != plan => {
-                            eprintln!("[verify] the build agent planned again: {}", serde_json::to_string(&next).unwrap_or_default());
+                    match next_plan(root, language, &plan, message, &plan_files, &examples, model) {
+                        Some(next) => {
+                            if plan.learned {
+                                max_replans = replans + MAX_REPLANS + usize::from(next.by_convention);
+                                eprintln!("[verify] the learned plan did not start the program; planned without it: {}", serde_json::to_string(&next).unwrap_or_default());
+                            } else {
+                                eprintln!("[verify] the build agent planned again: {}", serde_json::to_string(&next).unwrap_or_default());
+                            }
                             for (name, value) in &next.env {
                                 sandbox.set_env(name, value);
                             }
@@ -841,12 +924,16 @@ fn run_group_steps(
                                 progress.debug(format!("start remedy: the new plan did not build: {}", util::clip(error.message(), 400)));
                                 break;
                             }
-                            notes.push("the build agent planned the program again with what its first start printed".to_string());
+                            notes.push(if plan.learned {
+                                "the plan an earlier run started this repository's program with did not start it, and it was planned without it".to_string()
+                            } else {
+                                "the build agent planned the program again with what its first start printed".to_string()
+                            });
                             current_plan = Some(next);
                             started = sandbox.start("original");
                             continue;
                         }
-                        _ => progress.debug("start remedy: the build agent planned nothing new"),
+                        None => progress.debug("start remedy: the build agent planned nothing new"),
                     }
                 }
                 if current_plan.is_some() {
@@ -920,6 +1007,14 @@ fn run_group_steps(
             continue;
         }
         progress.event("app_ready", Some(&candidate.fingerprint), None, None);
+        if let Some(plan) = &current_plan {
+            // The plan that started the program, and where it came from: the only plans the
+            // build book learns are those the program listened with.
+            steps.entry(*index).or_default().push(crate::learned::build_step(plan));
+            if listened.is_none() {
+                *listened = Some(plan.clone());
+            }
+        }
         if exploit::family_of(candidate) == Ok(crate::classes::Family::Ssrf) && callbacks && !lease.as_ref().is_some_and(callback::Lease::fresh) {
             // The marker answers under a registered Satori callback host for this attack, so
             // the request the program makes can be mirrored to Satori once it is proven.
@@ -1994,6 +2089,29 @@ mod tests {
         assert!(others.is_empty(), "{others:?}");
     }
 
+
+    #[test]
+    fn a_learned_plan_that_fails_falls_through_to_the_plan_the_program_had_without_it() {
+        use crate::language::Language;
+        let root = util::temp_dir("rustspector-learned-plan").unwrap();
+        std::fs::write(root.join("package.json"), "{\"scripts\": {\"start\": \"node server.js\"}}").unwrap();
+        let files = vec!["server.js".to_string()];
+        let convention = crate::conventions::plan(&root, Language::JavaScript, &files).unwrap();
+        let mut learned = crate::build_agent::parse("{\"stack\": \"node\", \"fetch\": [\"npm install\"], \"start\": \"node old/server.js\"}").unwrap();
+        learned.learned = true;
+        // Its convention, which needs no model.
+        let next = next_plan(&root, Language::JavaScript, &learned, "Cannot find module", &files, &[], None).unwrap();
+        assert!(next.by_convention && !next.learned);
+        assert_eq!(next.start, "npm start");
+        // A learned plan that was the convention leaves the model to plan; without one, nothing.
+        let mut learned_convention = convention.clone();
+        learned_convention.by_convention = false;
+        learned_convention.learned = true;
+        assert!(next_plan(&root, Language::JavaScript, &learned_convention, "", &files, &[], None).is_none());
+        // Without a model, a convention or a model's plan is not planned again.
+        assert!(next_plan(&root, Language::JavaScript, &convention, "", &files, &[], None).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn a_member_that_reads_files_of_its_workspace_is_started_there() {

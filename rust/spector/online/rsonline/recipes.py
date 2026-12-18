@@ -71,14 +71,15 @@ def valid(proposal: Mapping[str, Any]) -> Optional[str]:
 
 
 @contextlib.contextmanager
-def _locked(path: Path) -> Generator[Dict[str, Any], None, None]:
-    """The book at `path`, held exclusively and written back when the block ends."""
+def _locked(path: Path, loader: Optional[Callable[[Path], Dict[str, Any]]] = None) -> Generator[Dict[str, Any], None, None]:
+    """The book at `path` (read by `loader`, the fix book's by default), held exclusively and
+    written back when the block ends."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(str(path) + ".lock", "a+") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         try:
-            book = load(path)
+            book = (loader or load)(path)
             yield book
             temporary = path.with_suffix(".tmp")
             temporary.write_text(json.dumps(book, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -350,6 +351,117 @@ def record_exploit(path: Path, finding: Mapping[str, Any], repository: str) -> O
             entry["maturity"] = "executable"
             return key
     return None
+
+
+# -- build plans -----------------------------------------------------------------------------
+#
+# How a repository's program was built and started: the plan the adapter reports in its verify
+# report (`started_build`) once the program listened with it (the stack, the commands that fetch
+# and build, the start, the settings, the working directory) and where it came from (the stack's
+# convention, a model, or this book). Kept per repository, language and working directory: the
+# adapter tries a repository's own plan before the convention and the model, and shows the build
+# agent the plans that started other repositories' programs of the same language as examples.
+# A plan whose program did not listen is never written; a learned plan that did not start it is
+# dropped when the plan that did start it is reported in its place (`instead_of`).
+
+#: Plans the build book keeps at most; the ones that started longest ago go first.
+MAX_BUILDS = 5000
+BUILD_SOURCES = ("learned", "convention", "model")
+
+
+def build_book_path(recipe_book: Path) -> Path:
+    return Path(recipe_book).with_name("learned-builds.json")
+
+
+def load_builds(path: Path) -> Dict[str, Any]:
+    try:
+        book = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        book = {}
+    if not isinstance(book, dict):
+        book = {}
+    if not isinstance(book.get("builds"), dict):
+        book["builds"] = {}
+    return book
+
+
+def build_plan(value: Any) -> Optional[Dict[str, Any]]:
+    """The plan's fields, when `value` has the shape of a plan; else `None`. The adapter checks
+    a learned plan as it checks a model's before it runs one."""
+    if not isinstance(value, Mapping):
+        return None
+    stack, start, workdir = value.get("stack"), value.get("start"), value.get("workdir", ".")
+    fetch, build, env = value.get("fetch", []), value.get("build", []), value.get("env", {})
+    if not (isinstance(stack, str) and stack.strip() and isinstance(start, str) and start.strip() and isinstance(workdir, str)):
+        return None
+    if not (isinstance(fetch, list) and isinstance(build, list) and all(isinstance(command, str) for command in fetch + build)):
+        return None
+    if not (isinstance(env, Mapping) and all(isinstance(name, str) and isinstance(setting, str) for name, setting in env.items())):
+        return None
+    return {"stack": stack, "fetch": list(fetch), "build": list(build), "start": start, "env": dict(env), "workdir": workdir}
+
+
+def build_workdir(plan: Mapping[str, Any]) -> str:
+    """The plan's working directory, relative to the repository root, `.` for the root."""
+    path = str(plan.get("workdir") or ".").strip()
+    while path.startswith("./"):
+        path = path[2:]
+    path = path.rstrip("/")
+    return path or "."
+
+
+def build_key(repository: str, language: str, plan: Mapping[str, Any]) -> str:
+    return "%s|%s|%s" % (repository.casefold(), language, build_workdir(plan))
+
+
+def record_build(path: Path, build: Mapping[str, Any], repository: str) -> Optional[str]:
+    """Keeps the plan the adapter reports `repository`'s program listened with. What changed:
+    `learned` (the book had no plan for this program), `replaced` (it replaces the plan the book
+    had), `counted` (the book's plan started it again), or `None` when the report holds no plan
+    that started a program."""
+    if not isinstance(build, Mapping) or build.get("listened") is not True or not repository:
+        return None
+    plan = build_plan(build.get("plan"))
+    language = build.get("language")
+    source = build.get("source")
+    if plan is None or not isinstance(language, str) or not language or source not in BUILD_SOURCES:
+        return None
+    manifests = [str(name) for name in build.get("manifests") or [] if isinstance(name, str)][:200]
+    now = round(time.time(), 1)
+    key = build_key(repository, language, plan)
+    def field(name: str, what: str) -> Any:
+        entry = builds.get(name)
+        return entry.get(what) if isinstance(entry, dict) else None
+
+    with _locked(Path(path), load_builds) as book:
+        builds = book["builds"]
+        stale = build_plan(build.get("instead_of"))
+        if stale is not None:
+            stale_key = build_key(repository, language, stale)
+            if stale_key != key and field(stale_key, "plan") == stale:
+                del builds[stale_key]
+        entry = builds.get(key)
+        if isinstance(entry, dict) and entry.get("plan") == plan:
+            entry["started"] = int(entry.get("started") or 0) + 1
+            if source == "learned":
+                entry["reused"] = int(entry.get("reused") or 0) + 1
+            change = "counted"
+        else:
+            change = "learned" if entry is None else "replaced"
+            entry = {"repository": repository.casefold(), "language": language, "stack": plan["stack"], "plan": plan,
+                     "source": source, "started": 1, "reused": 0, "learned_at": now}
+            builds[key] = entry
+        entry["manifests"] = manifests
+        entry["manifests_digest"] = str(build.get("manifests_digest") or "")
+        entry["last_started_at"] = now
+        if len(builds) > MAX_BUILDS:
+            def started_at(name: str) -> float:
+                value = field(name, "last_started_at")
+                return float(value) if isinstance(value, (int, float)) else 0.0
+
+            for oldest in sorted(builds, key=started_at)[:len(builds) - MAX_BUILDS]:
+                del builds[oldest]
+    return change
 
 
 # -- what verifies ---------------------------------------------------------------------------

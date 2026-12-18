@@ -471,4 +471,7 @@ pub struct Report {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
     pub findings: Vec<Finding>,
+    /// The plan a planned program listened with, for the controller's build book.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_build: Option<crate::learned::StartedBuild>,
 }
