@@ -235,12 +235,22 @@ fn planned_launch(root: &Path, language: crate::language::Language, files: &[Str
     static PLANNED: std::sync::OnceLock<Result<Launch, String>> = std::sync::OnceLock::new();
     PLANNED
         .get_or_init(|| {
-            let Some(model) = options.fix.as_ref().filter(|fix| fix.llm) else {
-                return Err(format!("no build recipe for {} programs, and no model to plan one", language.codeql()));
+            // The stack's convention first; the model plans only where none fits.
+            let plan = match crate::conventions::plan(root, language, files) {
+                Some(plan) => {
+                    eprintln!("[verify] planned by convention: {}", serde_json::to_string(&plan).unwrap_or_default());
+                    plan
+                }
+                None => {
+                    let Some(model) = options.fix.as_ref().filter(|fix| fix.llm) else {
+                        return Err(format!("no convention of the {} stacks fits this program, and no model to plan one", language.codeql()));
+                    };
+                    let plan = crate::build_agent::plan(root, None, files, model)
+                        .ok_or_else(|| format!("the build agent wrote no plan the sandbox would run for this {} program", language.codeql()))?;
+                    eprintln!("[verify] the build agent planned: {}", serde_json::to_string(&plan).unwrap_or_default());
+                    plan
+                }
             };
-            let plan = crate::build_agent::plan(root, None, files, model)
-                .ok_or_else(|| format!("the build agent wrote no plan the sandbox would run for this {} program", language.codeql()))?;
-            eprintln!("[verify] the build agent planned: {}", serde_json::to_string(&plan).unwrap_or_default());
             let digest = util::sha256_hex(serde_json::to_string(&plan).unwrap_or_default().as_bytes());
             let workdir = plan.relative_workdir();
             Ok(Launch {
