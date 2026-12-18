@@ -1640,12 +1640,6 @@ fn run_group_steps(
                 }
             }
         }
-        if exploitation.is_verified() && !session.auth.is_empty() {
-            if let Some(plan) = &signin_plan {
-                let operator = session.signed_by.clone().unwrap_or_else(|| "sign-in".to_string());
-                exploitation.how = exploitation.how.take().map(|how| format!("{how}; the requests carried {}", crate::signin::session_how(&operator, plan)));
-            }
-        }
         // A route a configuration switch turns on refuses the attack until it is set: once
         // more with the switches the source compares to literals, and only then. An attack
         // that ran the sink was not refused before it: a switch does not change what the sink
@@ -1771,6 +1765,13 @@ fn run_group_steps(
                 }
             }
         }
+        if exploitation.is_verified() && !session.auth.is_empty() {
+            // Whichever retry verified it, its requests carried the session in effect: what
+            // opened it enabled the verification, and the report says so.
+            let operator = session.signed_by.clone().unwrap_or_else(|| "sign-in".to_string());
+            let account = session.flow.as_ref().filter(|flow| flow.operator == operator).map(|flow| flow.account.clone());
+            credit_session(&mut exploitation, &mut enabled_by, &mut tried_by, &operator, account.as_deref(), signin_plan.as_ref());
+        }
         if exploitation.is_verified() {
             if shape_by == Some("learned-request") && !enabled_by.iter().any(|step| step == "learned-request") {
                 enabled_by.push("learned-request".to_string());
@@ -1884,6 +1885,24 @@ fn token_flow(operator: &str, framework: &str, headers: &[(String, String)]) -> 
         session: crate::signin::session_names(headers),
         ..crate::signin::Flow::default()
     }
+}
+
+/// Credits a verification made while a session was in effect to the operator that opened it
+/// (`django-superuser`, `spring-default-user`, `sign-in`, `seeded-token` ...), whichever retry
+/// verified it (the model's request shape, a repaired body, a switch): the operator is among what
+/// enabled and was tried for it, and `how` says the requests carried its session, once.
+fn credit_session(exploitation: &mut Exploitation, enabled_by: &mut Vec<String>, tried_by: &mut Vec<String>, operator: &str, account: Option<&str>, plan: Option<&crate::signin::Plan>) {
+    for ledger in [&mut *tried_by, &mut *enabled_by] {
+        if !ledger.iter().any(|known| known == operator) {
+            ledger.push(operator.to_string());
+        }
+    }
+    let carried = format!("the requests carried {}", crate::signin::session_how(operator, account, plan));
+    exploitation.how = Some(match exploitation.how.take() {
+        Some(how) if how.contains(&carried) => how,
+        Some(how) => format!("{how}; {carried}"),
+        None => carried,
+    });
 }
 
 /// Presents a token signed with a secret the verifier knows, for a program that checks signed
@@ -2585,6 +2604,51 @@ pub fn read_candidates(path: &Path) -> Result<CandidateFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_verification_made_with_a_session_names_what_opened_it_whichever_retry_verified() {
+        // pygoat: the superuser's session was opened after a 302 to the login, its retry did not
+        // verify, and a model's request shape then did, with the session still in effect.
+        let mut exploitation = Exploitation::not_reproduced(14);
+        exploitation.outcome = "verified".to_string();
+        exploitation.how = Some(
+            "an injected command wrote a per-run computed value to a canary file, and the planned sink ran during that request; the request's shape (route, input, other fields) was suggested by a model after the built-in shapes did not reach the sink"
+                .to_string(),
+        );
+        let mut enabled_by = vec!["model-hint".to_string(), "hint:method".to_string()];
+        let mut tried_by = vec!["convention-route".to_string(), "django-superuser".to_string(), "model-hint".to_string()];
+        let plan = crate::signin::Plan {
+            login: crate::signin::Step { method: "POST".into(), path: "/admin/login/".into(), ..Default::default() },
+            accounts: vec![crate::signin::Known {
+                username: None,
+                password: crate::signin::Secret::Run,
+                by_email: false,
+                operator: "django-superuser".into(),
+                provision: Some(crate::signin::Provision { dir: String::new(), required: Vec::new() }),
+                admin: true,
+            }],
+            ..Default::default()
+        };
+        credit_session(&mut exploitation, &mut enabled_by, &mut tried_by, "django-superuser", Some("known"), Some(&plan));
+        assert_eq!(enabled_by, vec!["model-hint", "hint:method", "django-superuser"]);
+        assert_eq!(tried_by.iter().filter(|step| *step == "django-superuser").count(), 1);
+        let how = exploitation.how.clone().unwrap();
+        assert!(how.ends_with("; the requests carried the session of a superuser the verifier created with the program's `manage.py createsuperuser` (manage.py createsuperuser, POST /admin/login/)"), "{how}");
+        // Credited once, however many paths pass by.
+        credit_session(&mut exploitation, &mut enabled_by, &mut tried_by, "django-superuser", Some("known"), Some(&plan));
+        assert_eq!(exploitation.how.as_deref(), Some(how.as_str()));
+        assert_eq!(enabled_by.len(), 3);
+        // A token, with no sign-in plan: what carried it.
+        let mut token = Exploitation::not_reproduced(3);
+        token.how = Some("the marker service received the per-run token from the application".to_string());
+        let (mut enabled, mut tried) = (Vec::new(), vec!["seeded-token".to_string()]);
+        credit_session(&mut token, &mut enabled, &mut tried, "seeded-token", None, None);
+        assert_eq!((enabled.as_slice(), tried.len()), (["seeded-token".to_string()].as_slice(), 1));
+        assert!(token.how.unwrap().ends_with("the requests carried the access token the verifier gave the program in its own token settings"));
+        // An account of the program's own routes is named by its kind.
+        assert!(crate::signin::session_how("sign-in", Some("seeded"), None).contains("from the settings the verifier seeded"));
+        assert!(crate::signin::session_how("sign-in", Some("registered"), None).contains("registered and signed in"));
+    }
 
     #[test]
     fn one_input_of_one_route_reaching_several_sinks_is_one_group() {

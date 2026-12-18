@@ -556,15 +556,26 @@ impl Plan {
     }
 }
 
-/// What the report says of the session an operator opened, after "the requests carried".
-pub fn session_how(operator: &str, plan: &Plan) -> String {
-    let routes = plan.describe();
+/// What the report says of the session an operator opened, after "the requests carried":
+/// `account` is the kind of account of the program's own routes it signed in (`Flow::account`),
+/// `plan` the sign-in whose routes it went through.
+pub fn session_how(operator: &str, account: Option<&str>, plan: Option<&Plan>) -> String {
+    let routes = plan.map(|plan| format!(" ({})", plan.describe())).unwrap_or_default();
     match operator {
-        "spring-default-user" => format!("the session of the user Spring Boot configures, with the password the program printed at start ({routes})"),
-        "spring-configured-user" => format!("the session of the user the program's own Spring Security configuration sets ({routes})"),
-        "django-superuser" => format!("the session of a superuser the verifier created with the program's `manage.py createsuperuser` ({routes})"),
-        "identity-register" | "identity-api" => format!("the session of an account the verifier registered through ASP.NET Core Identity ({routes})"),
-        _ => format!("the session of an account the verifier registered and signed in with ({routes})"),
+        "spring-default-user" => format!("the session of the user Spring Boot configures, with the password the program printed at start{routes}"),
+        "spring-configured-user" => format!("the session of the user the program's own Spring Security configuration sets{routes}"),
+        "django-superuser" => format!("the session of a superuser the verifier created with the program's `manage.py createsuperuser`{routes}"),
+        "identity-register" | "identity-api" => format!("the session of an account the verifier registered through ASP.NET Core Identity{routes}"),
+        "seeded-token" => "the access token the verifier gave the program in its own token settings".to_string(),
+        "written-token" => "the token the program wrote at its start for its own clients, as an operator of its host reads it".to_string(),
+        "forged-token" => "a token signed with a secret the verifier knows (one the program was given, or a key its source writes), with no account".to_string(),
+        _ => match account {
+            Some("seeded") => format!("the session of the account the program created from the settings the verifier seeded{routes}"),
+            Some("setup") => format!("the session of the administrator the verifier created through the program's first-run setup{routes}"),
+            Some("source-default") => format!("the session of an account with the default password the program's source gives it{routes}"),
+            Some("default") => format!("the session of an account with a published first-run default password{routes}"),
+            _ => format!("the session of an account the verifier registered and signed in with{routes}"),
+        },
     }
 }
 
@@ -2521,7 +2532,7 @@ mod tests {
         // One login request: a login without a user-name field is not tried again by e-mail.
         assert_eq!(sandbox.sent.iter().filter(|spec| spec.method == "POST" && spec.path == "/Identity/Account/Login").count(), 1);
         assert_eq!(plan.operators(), vec!["identity-register".to_string()]);
-        assert!(session_how("identity-register", &plan).contains("ASP.NET Core Identity"));
+        assert!(session_how("identity-register", Some("registered"), Some(&plan)).contains("ASP.NET Core Identity"));
     }
 
     /// A program whose login opens a session for the account registered as `name` only.
