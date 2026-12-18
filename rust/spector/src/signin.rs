@@ -1871,6 +1871,12 @@ mod tests {
     }
 
     impl Sandbox for Scripted {
+        fn plant_dir(&mut self, _name: &str) -> Result<String, String> {
+            Err("not used by these tests".to_string())
+        }
+        fn list_dir(&mut self, _path: &str) -> Option<Vec<String>> {
+            None
+        }
         fn runtime(&self) -> &'static str {
             "scripted"
         }
