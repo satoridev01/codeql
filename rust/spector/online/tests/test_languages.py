@@ -53,6 +53,19 @@ class Names(unittest.TestCase):
         self.assertEqual(Options(scanner="x", out=Path("."), language="Go", terms=("api",)).terms_for("Go"), ("api",))
 
 
+class CommandLine(unittest.TestCase):
+    def test_the_list_and_the_default_words_go_through_the_command_line(self):
+        from rsonline import cli
+        out = tempfile.mkdtemp()
+        options = cli.options_from(cli.parser().parse_args(["--out", out, "--language", "Go,C#,TypeScript"]))
+        self.assertEqual((options.languages, options.terms), (("Go", "C#", "TypeScript"), None))
+        self.assertEqual(options.terms_for("C#"), ("aspnetcore", "webapi"))
+        given = cli.options_from(cli.parser().parse_args(["--out", out, "--terms", "api"]))
+        self.assertEqual((given.languages, given.terms_for("Rust")), (("Rust",), ("api",)))
+        with self.assertRaises(ValueError):
+            cli.options_from(cli.parser().parse_args(["--out", out, "--language", "Rust,Fortran"]))
+
+
 class Turns(unittest.TestCase):
     def controller(self, **changes):
         base = dict(scanner="x", out=Path(tempfile.mkdtemp()) / "state", skip_preflight=True, min_free_gb=0.0,

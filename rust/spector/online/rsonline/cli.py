@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional, Sequence
 
-from . import VERSION, discover, resources, state, status, util
+from . import VERSION, discover, languages, resources, state, status, util
 from .pipeline import SEVERITIES, Options
 
 DEFAULT_OUT = "runs/rustspector-online"
