@@ -883,6 +883,9 @@ fn key_after(rest: &str) -> Option<(String, bool)> {
             first_argument(after.strip_prefix('(').or_else(|| after.strip_prefix(' '))?, ')')
         }
         "" | "to_s" | "to_i" | "to_h" | "to_unsafe_h" | "keys" | "items" | "each" | "length" | "size" | "toString" => None,
+        // A method the value is given to or called on (`schema.parse(body)`, `z.object({...})`,
+        // `body.trim()`), not a field read from it.
+        _ if after.starts_with('(') => None,
         _ => Some((word, true)),
     }
 }
@@ -1603,6 +1606,10 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         assert_eq!(field_read("data[\"target\"]", "").as_deref(), Some("target"));
         assert_eq!(field_read("payload.get('url')", "").as_deref(), Some("url"));
         assert_eq!(field_read("other", "const x = 1"), None);
+        assert_eq!(field_read("schema.parse(req.body)", ""), None, "a method, not a field");
+        assert_eq!(field_read("z.object({ url: z.string() })", ""), None);
+        assert_eq!(field_read("body.trim()", ""), None);
+        assert_eq!(field_read("body.url.trim()", "").as_deref(), Some("url"));
         assert_eq!(collection_location("request.body", "src/server.js"), Some(InputLocation::Json));
         assert_eq!(collection_location("request.body", "app/views.py"), Some(InputLocation::Form));
         assert_eq!(collection_location("req.query", "a.ts"), Some(InputLocation::Query));
