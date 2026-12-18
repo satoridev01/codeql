@@ -123,13 +123,37 @@ impl Service {
         }
     }
 
-    /// URL schemes that name this service in a configuration value.
-    fn schemes(self) -> &'static [&'static str] {
-        match self {
-            Service::Postgres => &["postgres://", "postgresql://"],
-            Service::Mysql => &["mysql://", "mariadb://"],
-            Service::Redis => &["redis://", "rediss://"],
-            Service::Mongo => &["mongodb://", "mongodb+srv://"],
+    /// The service a configuration value's URL names, and the scheme that reaches the sandbox's
+    /// one: the value's own, driver included (`postgresql+asyncpg`, `mysql+pymysql`: the library
+    /// that reads it picks its driver by it), except TLS (`rediss`) and DNS discovery
+    /// (`mongodb+srv`), which the sandbox's services do not offer.
+    fn of_url(value: &str) -> Option<(Service, String)> {
+        let (scheme, _) = value.split_once("://")?;
+        let scheme = scheme.to_ascii_lowercase();
+        if scheme.is_empty() || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+.-_".contains(c)) {
+            return None;
+        }
+        let service = match scheme.split('+').next().unwrap_or_default() {
+            "postgres" | "postgresql" => Service::Postgres,
+            "mysql" | "mariadb" => Service::Mysql,
+            "redis" | "rediss" => Service::Redis,
+            "mongodb" => Service::Mongo,
+            _ => return None,
+        };
+        let kept = match service {
+            Service::Postgres | Service::Mysql => scheme,
+            Service::Redis => "redis".to_string(),
+            Service::Mongo => "mongodb".to_string(),
+        };
+        Some((service, kept))
+    }
+
+    /// The service's URL with `scheme`.
+    pub fn url_as(self, scheme: &str) -> String {
+        let url = self.url();
+        match url.split_once("://") {
+            Some((_, rest)) => format!("{scheme}://{rest}"),
+            None => url,
         }
     }
 
@@ -318,8 +342,8 @@ pub fn needed(root: &Path, package_dir: &str, workspace_dir: &str, example_env: 
         }
     }
     for (_, value) in example_env {
-        for service in Service::ALL {
-            if service.schemes().iter().any(|scheme| value.starts_with(scheme)) && !found.contains(&service) {
+        if let Some((service, _)) = Service::of_url(value) {
+            if !found.contains(&service) {
                 found.push(service);
             }
         }
@@ -334,9 +358,9 @@ pub fn needed(root: &Path, package_dir: &str, workspace_dir: &str, example_env: 
 /// `DATABASE_URL` goes to the first relational service.
 pub fn apply(services: &[Service], environment: &mut Vec<(String, String)>) {
     for (_, value) in environment.iter_mut() {
-        for service in services {
-            if service.schemes().iter().any(|scheme| value.starts_with(scheme)) {
-                *value = service.url();
+        if let Some((service, scheme)) = Service::of_url(value) {
+            if services.contains(&service) {
+                *value = service.url_as(&scheme);
             }
         }
     }
@@ -352,6 +376,48 @@ pub fn apply(services: &[Service], environment: &mut Vec<(String, String)>) {
             }
         }
     }
+}
+
+/// The scheme a Python program's SQLAlchemy URL needs, when its example environment names no
+/// database URL: the driver its own source writes (`postgresql+asyncpg://`), else the dialect's
+/// plain name (`postgresql://`: SQLAlchemy refuses `postgres://`). A line that rewrites a plain
+/// URL into a driver's (`url.replace("postgresql://", "postgresql+asyncpg://")`) says the program
+/// wants the plain one. `None` for a program without SQLAlchemy.
+pub fn python_database_scheme(files: &[(std::path::PathBuf, String)], service: Service) -> Option<String> {
+    let dialects: &[&str] = match service {
+        Service::Postgres => &["postgresql", "postgres"],
+        Service::Mysql => &["mysql", "mariadb"],
+        _ => return None,
+    };
+    let mut uses_sqlalchemy = false;
+    let mut drivers: Vec<(String, usize)> = Vec::new();
+    for (_, text) in files {
+        uses_sqlalchemy |= text.contains("sqlalchemy") || text.contains("sqlmodel");
+        for line in text.lines() {
+            if line.contains("replace(") {
+                continue;
+            }
+            for dialect in dialects {
+                let mut rest = line;
+                while let Some(at) = rest.find(&format!("{dialect}+")) {
+                    let after = &rest[at + dialect.len() + 1..];
+                    let driver: String = after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if !driver.is_empty() && after[driver.len()..].starts_with("://") {
+                        let scheme = format!("{}+{driver}", dialects[0]);
+                        match drivers.iter_mut().find(|(known, _)| *known == scheme) {
+                            Some((_, count)) => *count += 1,
+                            None => drivers.push((scheme, 1)),
+                        }
+                    }
+                    rest = &after[driver.len()..];
+                }
+            }
+        }
+    }
+    if !uses_sqlalchemy {
+        return None;
+    }
+    drivers.into_iter().max_by_key(|(_, count)| *count).map(|(scheme, _)| scheme).or_else(|| Some(dialects[0].to_string()))
 }
 
 /// The value for a variable the program said it lacks, when a provided service answers it.
@@ -453,6 +519,30 @@ mysql = "25"
         let mut only_mysql = Vec::new();
         apply(&[Service::Mysql], &mut only_mysql);
         assert!(only_mysql.iter().any(|(key, value)| key == "DATABASE_URL" && value.starts_with("mysql://")));
+    }
+
+    #[test]
+    fn a_url_keeps_its_driver_when_pointed_at_the_sandbox() {
+        let mut environment = vec![
+            ("DATABASE_URL".to_string(), "postgresql+asyncpg://app:secret@localhost:5432/app".to_string()),
+            ("SYNC_URL".to_string(), "mysql+pymysql://root@db/app".to_string()),
+            ("CACHE".to_string(), "rediss://cache:6380".to_string()),
+            ("SITE".to_string(), "https://example.com".to_string()),
+        ];
+        apply(&[Service::Postgres, Service::Mysql, Service::Redis], &mut environment);
+        let value = |key: &str| environment.iter().find(|(known, _)| known == key).map(|(_, value)| value.clone()).unwrap();
+        assert_eq!(value("DATABASE_URL"), "postgresql+asyncpg://spector:spector-sandbox@spector-postgres:5432/spector");
+        assert!(value("SYNC_URL").starts_with("mysql+pymysql://spector:"), "{}", value("SYNC_URL"));
+        assert_eq!(value("CACHE"), "redis://spector-redis:6379/0");
+        assert_eq!(value("SITE"), "https://example.com");
+        assert_eq!(needed(std::path::Path::new("/nonexistent"), "", "", &[("U".to_string(), "postgresql+psycopg://x@y/z".to_string())]), [Service::Postgres]);
+
+        let file = |text: &str| vec![(std::path::PathBuf::from("app/db.py"), text.to_string())];
+        let asyncpg = file("from sqlalchemy.ext.asyncio import create_async_engine\nURL = 'postgresql+asyncpg://u:p@localhost/db'\n");
+        assert_eq!(python_database_scheme(&asyncpg, Service::Postgres).as_deref(), Some("postgresql+asyncpg"));
+        let rewritten = file("import sqlalchemy\nurl = url.replace('postgresql://', 'postgresql+asyncpg://')\n");
+        assert_eq!(python_database_scheme(&rewritten, Service::Postgres).as_deref(), Some("postgresql"));
+        assert_eq!(python_database_scheme(&file("import psycopg2\n"), Service::Postgres), None);
     }
 
     #[test]

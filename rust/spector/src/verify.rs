@@ -604,8 +604,19 @@ fn run_group_steps(
         return verdicts;
     }
 
-    let example_env = project::example_env(root, &launch.package_dir);
+    let mut example_env = project::example_env(root, &launch.package_dir);
     let wanted = services::needed(root, &launch.package_dir, &launch.workspace_dir, &example_env);
+    // A Python program's database URL in the scheme its SQLAlchemy needs (`postgresql+asyncpg`),
+    // when its example environment names none: the sandbox's own is `postgres://`.
+    let python = options.language.unwrap_or_else(|| crate::language::Language::detect(root)) == crate::language::Language::Python;
+    if python && !example_env.iter().any(|(name, _)| name == "DATABASE_URL") {
+        if let Some(service) = wanted.iter().copied().find(|service| matches!(service, services::Service::Postgres | services::Service::Mysql)) {
+            let files = crate::conventions::python_files(&root.join(&launch.package_dir));
+            if let Some(scheme) = services::python_database_scheme(&files, service) {
+                example_env.push(("DATABASE_URL".to_string(), service.url_as(&scheme)));
+            }
+        }
+    }
     if runtime == Runtime::Local && !wanted.is_empty() {
         let names: Vec<&str> = wanted.iter().map(|service| service.name()).collect();
         notes.push(format!("`{}` uses {}, which the local runtime does not provide", launch.package, names.join(" and ")));

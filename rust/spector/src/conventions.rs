@@ -128,7 +128,7 @@ fn node(base: &Path) -> Option<BuildPlan> {
 }
 
 /// Python files below `base`, a few levels deep, with their text.
-fn python_files(base: &Path) -> Vec<(PathBuf, String)> {
+pub(crate) fn python_files(base: &Path) -> Vec<(PathBuf, String)> {
     let mut found = Vec::new();
     let mut pending = vec![(base.to_path_buf(), 0usize)];
     while let Some((directory, depth)) = pending.pop() {
