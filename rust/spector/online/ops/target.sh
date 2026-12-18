@@ -20,6 +20,10 @@ export PYTHONUNBUFFERED=1 RUSTSPECTOR_CODEQL=$HOME/rustspector/codeql/codeql
 export SPECTOR_DOWNLOADS=${SPECTOR_DOWNLOADS:-3}
 unset GITHUB_TOKEN GH_TOKEN GITHUB_TOKENS
 cd "$D"
+# TARGET_SYNC=0 keeps a target's results out of Satori (benchmarks of training apps, whose
+# findings are on purpose and would only be noise there).
+SATORI_ARGS="--satori-sync --satori-profile satoridev04"
+[ "${TARGET_SYNC:-1}" = 0 ] && SATORI_ARGS=""
 # RUSTSPECTOR_BIN selects the binary: the canary targets run bin-canary/rustspector.
 BIN=${RUSTSPECTOR_BIN:-$D/bin/rustspector}
 printf '%q ' "$@" > "$T/args"
@@ -28,7 +32,7 @@ printf '%q ' "$@" > "$T/args"
   seen="$(cat "$BIN.rev" packs.rev 2>/dev/null | tr '\n' ' ')"
   echo "$(date -u +%FT%TZ) start $seen" >> "$T/passes.log"
   "$BIN" online --out "$T/state" --packs "$D/packs" --no-tui --recipe-book "$D/learned-recipes.json" \
-    --satori-sync --satori-profile satoridev04 --analyze-uncontactable --analyze-reported \
+    $SATORI_ARGS --analyze-uncontactable --analyze-reported \
     --parallel-static 2 --parallel-verify 2 --clone-timeout 600 --static-timeout 3600 \
     --build-timeout 2700 --verify-timeout 4500 --max-candidates 20 "$@"
   rc=$?
