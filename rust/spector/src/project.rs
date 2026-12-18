@@ -394,7 +394,8 @@ pub fn example_env(root: &Path, dir: &str) -> Vec<(String, String)> {
             }
             let value = value.trim().trim_matches('"').trim_matches('\'');
             let value = if value.is_empty() || value.contains("<") || value.to_ascii_lowercase().contains("changeme") {
-                "codeql-placeholder".to_string()
+                // Where the program listens has a shape (an address, a host, a port).
+                crate::verify::listen_value(key).unwrap_or_else(|| "codeql-placeholder".to_string())
             } else {
                 value.to_string()
             };

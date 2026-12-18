@@ -2253,12 +2253,37 @@ pub(crate) fn start_remedy(message: &str, used: usize, provided: &[services::Ser
         "sqlite::memory:".to_string()
     } else if name.ends_with("_URL") || name.ends_with("_URI") {
         "http://127.0.0.1:9".to_string()
-    } else if name.ends_with("_PORT") {
-        "8080".to_string()
+    } else if let Some(value) = listen_value(&name) {
+        value
     } else {
         "codeql-placeholder-0123456789abcdef".to_string()
     };
     Some((name, value))
+}
+
+/// A value of the right shape for a setting that says where the program listens, by its name:
+/// a port (`*_PORT`), a host (`SERVER_HOST`), or an address (`HTTP_BINDING_ADDRESS`,
+/// `LISTEN_ADDR`): the sandbox's port, 8443 for a TLS listener beside it. `None` for any other
+/// name (an e-mail address is not one).
+pub(crate) fn listen_value(name: &str) -> Option<String> {
+    let name = name.to_ascii_uppercase();
+    if name.contains("MAIL") {
+        return None;
+    }
+    let tls = ["HTTPS", "TLS", "SSL"].iter().any(|word| name.contains(word));
+    let port = if tls { "8443" } else { "8080" };
+    if name == "PORT" || name.ends_with("_PORT") {
+        return Some(port.to_string());
+    }
+    let served = ["HTTP", "SERVER", "LISTEN", "BIND", "WEB", "API", "APP", "SERVE"].iter().any(|word| name.contains(word));
+    let address = name.contains("BIND") || name.contains("LISTEN") || name.ends_with("ADDR") || name.ends_with("ADDRESS");
+    if address && (served || name == "ADDR" || name == "ADDRESS") {
+        return Some(format!("0.0.0.0:{port}"));
+    }
+    if name == "HOST" || (name.ends_with("_HOST") && served) {
+        return Some("0.0.0.0".to_string());
+    }
+    None
 }
 
 /// The variable a startup failure names, with the text around it (its line and the three
@@ -3293,6 +3318,20 @@ mod tests {
         assert!(with_missing_server(&plan, "ModuleNotFoundError: No module named 'sqlalchemy'").is_none(), "not a server: the model replans");
         let gunicorn = crate::build_agent::BuildPlan { start: "gunicorn app:app".into(), ..plan.clone() };
         assert!(with_missing_server(&gunicorn, "No module named gunicorn").is_none(), "no interpreter to install it with");
+    }
+
+    #[test]
+    fn a_listen_setting_gets_a_value_of_its_shape() {
+        assert_eq!(listen_value("SUPERSECRETMESSAGE_HTTP_BINDING_ADDRESS").as_deref(), Some("0.0.0.0:8080"));
+        assert_eq!(listen_value("SUPERSECRETMESSAGE_HTTPS_BINDING_ADDRESS").as_deref(), Some("0.0.0.0:8443"));
+        assert_eq!(listen_value("LISTEN_ADDR").as_deref(), Some("0.0.0.0:8080"));
+        assert_eq!(listen_value("SERVER_HOST").as_deref(), Some("0.0.0.0"));
+        assert_eq!(listen_value("APP_PORT").as_deref(), Some("8080"));
+        assert_eq!(listen_value("ADMIN_EMAIL_ADDRESS"), None);
+        assert_eq!(listen_value("REDIS_HOST"), None, "a service's host is not where the program listens");
+        assert_eq!(listen_value("JWT_SECRET"), None);
+        let (name, value) = start_remedy("HTTP Binding Address must be set: SERVER_BIND_ADDRESS is required", 0, &[]).unwrap();
+        assert_eq!((name.as_str(), value.as_str()), ("SERVER_BIND_ADDRESS", "0.0.0.0:8080"));
     }
 
     #[test]
