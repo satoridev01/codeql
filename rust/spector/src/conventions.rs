@@ -497,13 +497,15 @@ fn express_route(root: &Path, file: &str, lines: &[&str], index: usize) -> Optio
         let word = head.trim().rsplit('.').next()?;
         let method = if word == "all" { "GET" } else { method_of(word).filter(|_| ["get", "post", "put", "patch", "delete"].contains(&word))? };
         let receiver = head.trim().rsplit_once('.')?.0.trim();
-        if receiver.is_empty() || receiver.contains(' ') {
+        if receiver.contains(' ') {
             return None;
         }
         // The path is the first argument, on the line or (`router.get(\n  '/x',`) the next.
         let written = if rest.trim().is_empty() { lines.get(at + 1).map(|next| next.trim_start()).filter(|next| next.starts_with(['\'', '"', '`']))? } else { rest };
         let path = first_literal(written).filter(|path| path.starts_with('/'))?;
-        Some((method, path, receiver.to_string()))
+        // A link of a chain (`new Hono()\n  .get(…)\n  .post(…)`): the object the chain is on.
+        let receiver = if receiver.is_empty() { route_files::chain_receiver(root, file, at)? } else { receiver.to_string() };
+        Some((method, path, receiver))
     })?;
     // The paths the router is mounted at (`app.use('/api', router)`), here or in the files that
     // require or import it, nested routers followed to the application.

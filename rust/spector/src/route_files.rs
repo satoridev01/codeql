@@ -1535,6 +1535,23 @@ pub fn script_prefixes(root: &Path, file: &str, receiver: &str) -> Mounted {
     }
 }
 
+/// The object a chained registration on line `line` (0-based) of `file` belongs to: `app` for
+/// `.post(…)` after `app.get(…)`, `users` after `const users = new Hono()` (`chain_owner`).
+pub fn chain_receiver(root: &Path, file: &str, line: usize) -> Option<String> {
+    let path = root.join(file);
+    if std::fs::metadata(&path).ok()?.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let text = blank_comments(&std::fs::read_to_string(path).ok()?, Syntax::Script);
+    let start: usize = text.split_inclusive('\n').take(line).map(str::len).sum();
+    let row = text.get(start..)?.lines().next()?;
+    let dot = start + row.len() - row.trim_start().len();
+    if text.as_bytes().get(dot) != Some(&b'.') {
+        return None;
+    }
+    chain_owner(&text, dot + 1)
+}
+
 /// The receiver that stands for a module's anonymous default export
 /// (`export default Router().use(…)`); no identifier can be spelled so.
 const DEFAULT_EXPORT: &str = "export default";
@@ -1565,8 +1582,19 @@ fn chain_owner(text: &str, at: usize) -> Option<String> {
             dot = start;
             continue;
         }
-        // The chain's head (`Router()`, `express.Router()`): what it is assigned to.
+        // The chain's head: a call on a named object (`app.get(…)`) belongs to the object; a
+        // constructor's (`Router()`, `express.Router()`, `new Hono()`) to what it is assigned to.
+        if let Some((object, rest)) = text[start..open].split_once('.') {
+            let constructor = rest.rsplit('.').next().is_some_and(|last| last.starts_with(|c: char| c.is_ascii_uppercase()));
+            if !constructor {
+                return (!object.is_empty() && object != "this").then(|| object.to_string());
+            }
+        }
         let before = text[..start].trim_end();
+        let before = match before.strip_suffix("new") {
+            Some(rest) if !rest.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$') => rest.trim_end(),
+            _ => before,
+        };
         if before.ends_with(DEFAULT_EXPORT) || before.ends_with("module.exports =") {
             return Some(DEFAULT_EXPORT.to_string());
         }
@@ -1597,7 +1625,9 @@ fn script_assignment<'t>(text: &'t str, name: &str) -> Option<&'t str> {
         let value = rest.strip_prefix('=')?.trim_start();
         let offset = offset_in(text, value);
         let mut end = offset;
-        while end < bytes.len() && !matches!(bytes[end], b';' | b'\n') {
+        // To the end of the statement: a `;`, or a line break no chained `.call` follows.
+        let continued = |at: usize| bytes[at] == b'\n' && text[at..].trim_start().starts_with('.') && !text[at..].trim_start().starts_with("...");
+        while end < bytes.len() && (!matches!(bytes[end], b';' | b'\n') || continued(end)) {
             if let Some(after) = literal_end(bytes, end, Syntax::Script) {
                 end = after;
                 continue;
@@ -1899,19 +1929,34 @@ fn script_prefixes_in(tree: &Tree, base: &str, file: &str, receiver: &str, depth
     if application {
         return Ok(Some(vec![String::new()]));
     }
-    if !compact.contains("Router(") && !compact.contains("Router<") {
+    // Hono: an application (`new Hono()`, with its own `basePath`), mounted on another with
+    // `route(path, app)`; or one another derives with `basePath` (`const api =
+    // app.basePath('/api')`), whose routes that other one serves.
+    let hono = compact.starts_with("newHono(") || compact.starts_with("newHono<");
+    let base_paths = || -> Result<String, ()> {
+        calls(made, &["basePath"], Syntax::Script).iter().try_fold(String::new(), |path, call| Ok(join_route(&path, &script_value(tree, &text, call.args, 0)?)))
+    };
+    if let Some(parent) = compact.split_once(".basePath(").map(|(head, _)| head).filter(|head| !hono && !head.is_empty() && head.bytes().all(is_ident)) {
+        let own = base_paths()?;
+        let parents = script_prefixes_in(tree, base, file, parent, depth + 1, visited)?.unwrap_or_else(|| vec![String::new()]);
+        return Ok(Some(parents.iter().map(|parent| join_route(parent, &own)).collect()));
+    }
+    if !hono && !compact.contains("Router(") && !compact.contains("Router<") {
         return Ok(None);
     }
-    // A Koa router's own prefix: `new Router({ prefix: '/x' })` or `router.prefix('/x')`.
-    let own = made
-        .split("prefix")
-        .nth(1)
-        .and_then(|rest| rest.trim_start().strip_prefix(':'))
-        .map(|rest| rest.split([',', '}']).next().unwrap_or(""))
-        .map(|expression| script_value(tree, &text, expression, 0))
-        .or_else(|| calls(&text, &["prefix"], Syntax::Script).into_iter().find(|call| call.receiver == receiver).map(|call| script_value(tree, &text, call.args, 0)))
-        .transpose()?
-        .unwrap_or_default();
+    let own = if hono {
+        base_paths()?
+    } else {
+        // A Koa router's own prefix: `new Router({ prefix: '/x' })` or `router.prefix('/x')`.
+        made.split("prefix")
+            .nth(1)
+            .and_then(|rest| rest.trim_start().strip_prefix(':'))
+            .map(|rest| rest.split([',', '}']).next().unwrap_or(""))
+            .map(|expression| script_value(tree, &text, expression, 0))
+            .or_else(|| calls(&text, &["prefix"], Syntax::Script).into_iter().find(|call| call.receiver == receiver).map(|call| script_value(tree, &text, call.args, 0)))
+            .transpose()?
+            .unwrap_or_default()
+    };
     // A router a function makes and returns (a factory, `createApiRouter()`): it is mounted where
     // that function is called.
     let factory = enclosing_functions(&text, offset_in(&text, made))
@@ -1929,7 +1974,9 @@ fn script_prefixes_in(tree: &Tree, base: &str, file: &str, receiver: &str, depth
     let stem = Path::new(file).file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
     let named = if stem == "index" { Path::new(file).parent().and_then(Path::file_name).map(|name| name.to_string_lossy().into_owned()).unwrap_or_default() } else { stem };
     let mut prefixes = Vec::new();
-    for (other, other_text) in tree.containing(".use(", Some(file)) {
+    // Express and Koa mount with `use([path,] router…)`, Hono with `route(path, app)`.
+    let (needle, mount) = if hono { (".route(", "route") } else { (".use(", "use") };
+    for (other, other_text) in tree.containing(needle, Some(file)) {
         let same = other == file;
         if !same && !other_text.contains(&named) {
             continue;
@@ -1957,13 +2004,17 @@ fn script_prefixes_in(tree: &Tree, base: &str, file: &str, receiver: &str, depth
             };
             refers_to(tree, base, &other, &bindings, &sought, argument)
         };
-        for call in calls(&other_text, &["use"], Syntax::Script) {
+        for call in calls(&other_text, &[mount], Syntax::Script) {
             // `app.use(…)`, or a link of a chain (`Router().use(a).use(b)`) whose owner is named.
             let owner = if call.receiver.is_empty() { chain_owner(&other_text, call.at) } else { Some(call.receiver.to_string()) };
             let Some(owner) = owner else { continue };
             let args = split_top(call.args, ",", Syntax::Script);
             let Some(first) = args.first() else { continue };
-            let pathlike = first.starts_with(['\'', '"', '`', '['])
+            if hono && args.len() != 2 {
+                continue;
+            }
+            let pathlike = hono
+                || first.starts_with(['\'', '"', '`', '['])
                 || args.len() > 1
                     && first.bytes().all(|byte| is_ident(byte) || byte == b'.')
                     && !mounts(first)
@@ -2822,6 +2873,37 @@ mod tests {
         for directory in [root, es, koa] {
             let _ = std::fs::remove_dir_all(directory);
         }
+    }
+
+    #[test]
+    fn hono_sub_applications_are_served_under_their_route_and_base_path() {
+        let root = crate::util::temp_dir("spector-hono").unwrap();
+        write(&root, "package.json", "{\"dependencies\": {\"hono\": \"4\"}}");
+        write(
+            &root,
+            "src/index.ts",
+            "import { Hono } from 'hono';\nimport users from './routes/users';\nimport { files } from './routes/files';\nimport { createAdmin } from './routes/admin';\n\nconst app = new Hono().basePath('/api');\napp.route('/users', users);\napp.route('/files', files);\napp.route('/admin', createAdmin());\napp.get('/ping', (c) => {\n  exec(c.req.query('host'));\n  return c.text('ok');\n});\nexport default app;\n",
+        );
+        write(&root, "src/routes/users.ts", "import { Hono } from 'hono';\nconst users = new Hono();\nusers.get('/:id/avatar', async (c) => {\n  return c.body(readFileSync(c.req.query('path')));\n});\nexport default users;\n");
+        // A chain of registrations on a sub-application with its own base path.
+        write(
+            &root,
+            "src/routes/files.ts",
+            "import { Hono } from 'hono';\nexport const files = new Hono()\n  .basePath('/v2')\n  .get('/list', (c) => c.json([]))\n  .post('/:name', async (c) => {\n    writeFileSync(c.req.param('name'), 'x');\n    return c.text('ok');\n  });\n",
+        );
+        // A sub-application a function makes.
+        write(&root, "src/routes/admin.ts", "import { Hono } from 'hono';\nexport function createAdmin() {\n  const admin = new Hono();\n  admin.delete('/cache/:key', (c) => {\n    rmSync(c.req.param('key'));\n    return c.text('ok');\n  });\n  return admin;\n}\n");
+        // One derived from another with `basePath`: the other serves its routes.
+        write(&root, "src/legacy.ts", "import { Hono } from 'hono';\nconst root = new Hono();\nconst v1 = root.basePath('/v1');\nv1.post('/run', (c) => {\n  exec(c.req.query('cmd'));\n});\nexport default root;\n");
+        assert_eq!(route_at(&root, "src/index.ts", "exec("), pair("GET", "/api/ping"));
+        assert_eq!(route_at(&root, "src/routes/users.ts", "readFileSync"), pair("GET", "/api/users/:id/avatar"));
+        assert_eq!(route_at(&root, "src/routes/files.ts", "writeFileSync"), pair("POST", "/api/files/v2/:name"));
+        assert_eq!(route_at(&root, "src/routes/admin.ts", "rmSync"), pair("DELETE", "/api/admin/cache/:key"));
+        assert_eq!(route_at(&root, "src/legacy.ts", "exec("), pair("POST", "/v1/run"));
+        // A mount path that is no known constant: no route is certain.
+        write(&root, "src/index.ts", "import { Hono } from 'hono';\nimport users from './routes/users';\nconst app = new Hono();\napp.route(USERS_PREFIX, users);\n");
+        assert_eq!(route_at(&root, "src/routes/users.ts", "readFileSync"), None);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
