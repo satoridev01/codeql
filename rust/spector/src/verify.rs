@@ -420,8 +420,9 @@ fn next_plan(
             .filter(|convention| !convention.same_commands(plan))
             .or_else(|| model.and_then(|model| crate::build_agent::plan(root, None, files, examples, model)))
     } else {
-        let earlier = (!plan.by_convention).then_some((plan, printed));
-        crate::build_agent::plan(root, earlier, files, examples, model?)
+        // A convention that failed is shown with what it printed too: the model plans with what
+        // it tried and why it failed (a project's wrapper that did not run), not blind.
+        crate::build_agent::plan(root, Some((plan, printed)), files, examples, model?)
     };
     next.filter(|next| !next.same_commands(plan))
 }
@@ -894,6 +895,7 @@ fn run_group_steps(
             break;
         }
         replans += 1;
+        eprintln!("[verify] the plan did not build: {}", util::clip_head_tail(output, 400, 1200).replace('\n', " | "));
         let Some(next) = next_plan(root, language, &plan, output, &plan_files, &examples, model) else { break };
         if learned {
             // From here on, as many plans as the program would have had without the book.
