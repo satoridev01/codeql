@@ -54,7 +54,8 @@ const IDLE_POLL: Duration = Duration::from_secs(30);
 const MAX_OPEN: u64 = 256;
 /// The largest read forwarded at once.
 const CHUNK: usize = 16 * 1024;
-/// A proxy with no connection for this long ends; the next download starts another.
+/// A proxy with no connection for this long, and no download slot held, ends; the next download
+/// starts another.
 const IDLE_EXIT: Duration = Duration::from_secs(2 * 3600);
 /// Where the Maven settings that name the proxy are written in a networked container (`/tmp` is a
 /// tmpfs in every one).
@@ -1211,7 +1212,10 @@ impl Proxy {
                 quiet_since = (!moved).then(Instant::now);
             }
             let idle = now_secs().saturating_sub(self.counters.last.load(Ordering::Relaxed));
-            if open == 0 && idle >= IDLE_EXIT.as_secs() {
+            // A container that holds a download slot may be told this proxy and not have
+            // connected yet (it waits for cargo's package-cache lock): the proxy stays for it.
+            let downloading = crate::sandbox::slots::Slots::host().in_use(crate::sandbox::slots::Pool::Downloads) > 0;
+            if open == 0 && !downloading && idle >= IDLE_EXIT.as_secs() {
                 log(&format!("no connection for {} h; the proxy ends (the next download starts another)", idle / 3600));
                 return;
             }
