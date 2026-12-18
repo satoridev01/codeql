@@ -213,15 +213,31 @@ fn install_root() -> PathBuf {
     util::cache_dir().join("codeql").join(CODEQL_VERSION)
 }
 
+/// The first `name` on PATH.
+fn on_path(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|directory| directory.join(name)).find(|path| path.is_file())
+}
+
+/// Whether `path` is this program (through any link).
+fn is_this_program(path: &std::path::Path) -> bool {
+    let canonical = |path: &std::path::Path| std::fs::canonicalize(path).ok();
+    match (canonical(path), std::env::current_exe().ok().as_deref().and_then(canonical)) {
+        (Some(found), Some(this)) => found == this,
+        _ => false,
+    }
+}
+
 impl CodeQl {
-    /// Finds a CLI: `RUSTSPECTOR_CODEQL`, then the adapter's own install, then `PATH`.
+    /// Finds a CLI: `RUSTSPECTOR_CODEQL`, then the adapter's own install, then `PATH` (never this
+    /// adapter, which a playbook may install as `codeql`).
     pub fn locate() -> Option<CodeQl> {
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Some(path) = std::env::var_os("RUSTSPECTOR_CODEQL") {
             candidates.push(PathBuf::from(path));
         }
         candidates.push(install_root().join("codeql").join("codeql"));
-        candidates.push(PathBuf::from("codeql"));
+        // `codeql` on PATH, unless it is this adapter itself, installed under that name.
+        candidates.extend(on_path("codeql").filter(|found| !is_this_program(found)));
         candidates.into_iter().find_map(|binary| {
             let output = util::run(
                 Command::new(&binary).args(["version", "--format=terse"]),
@@ -500,6 +516,21 @@ pub fn fact<'a>(message: &'a str, key: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn this_adapter_is_never_taken_for_the_codeql_cli() {
+        let this = std::env::current_exe().unwrap();
+        assert!(super::is_this_program(&this));
+        let directory = crate::util::temp_dir("spector-codeql-link").unwrap();
+        #[cfg(unix)]
+        {
+            let link = directory.join("codeql");
+            std::os::unix::fs::symlink(&this, &link).unwrap();
+            assert!(super::is_this_program(&link));
+        }
+        assert!(!super::is_this_program(&directory.join("missing")));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
     use super::*;
 
     #[test]
