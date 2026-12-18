@@ -113,6 +113,22 @@ fn kind_of(literal: &str) -> Option<Kind> {
 
 /// Whether a line declares a route (a registration call, a decorator, an annotation, an
 /// attribute, a URL pattern, a Sinatra or Rails verb), rather than only naming one.
+/// A declaration's text: its line and, when it opens a parenthesis it does not close there (a
+/// black-formatted `@router.post(\n    "/register",`), the lines up to the one that closes it.
+fn declaration(lines: &[&str], index: usize) -> String {
+    let mut text = lines[index].to_string();
+    let mut depth: i32 = lines[index].matches('(').count() as i32 - lines[index].matches(')').count() as i32;
+    for line in lines.iter().skip(index + 1).take(8) {
+        if depth <= 0 {
+            break;
+        }
+        text.push(' ');
+        text.push_str(line.trim());
+        depth += line.matches('(').count() as i32 - line.matches(')').count() as i32;
+    }
+    text
+}
+
 fn declares(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     [".post(", ".route(", ".all(", "mapping(", "@post", "[http", "[route(", "path(", "url(", ".map", "post '", "post \"", "post(", "match '", "match \""]
@@ -577,7 +593,7 @@ pub fn plan(root: &Path, language: Language) -> Option<Plan> {
             if !declares(line) {
                 continue;
             }
-            for literal in literals(line) {
+            for literal in literals(&declaration(&lines, index)) {
                 let Some(kind) = kind_of(&literal) else { continue };
                 if looked >= MAX_DECLARATIONS {
                     break 'files;
@@ -697,7 +713,7 @@ mod tests {
         write(
             &root,
             "app/apis/auth/__init__.py",
-            "from fastapi import APIRouter, Depends\nfrom typing import Annotated\nfrom fastapi.security import OAuth2PasswordRequestForm\nfrom .schemas import UserRegister, Token\n\nrouter = APIRouter()\n\n@router.post(\"/register\", status_code=201)\ndef register_user(user: UserRegister, db: Session = Depends(get_db)):\n    return create_user(db, user)\n\n@router.post(\"/token\", response_model=Token)\ndef login(form_data: Annotated[OAuth2PasswordRequestForm, Depends()], db: Session = Depends(get_db)):\n    return {\"access_token\": token, \"token_type\": \"bearer\"}\n\n@router.get(\"/logout\")\ndef logout():\n    return {}\n",
+            "from fastapi import APIRouter, Depends\nfrom typing import Annotated\nfrom fastapi.security import OAuth2PasswordRequestForm\nfrom .schemas import UserRegister, Token\n\nrouter = APIRouter()\n\n@router.post(\n    \"/register\",\n    status_code=201,\n)\ndef register_user(user: UserRegister, db: Session = Depends(get_db)):\n    return create_user(db, user)\n\n@router.post(\"/token\", response_model=Token)\ndef login(form_data: Annotated[OAuth2PasswordRequestForm, Depends()], db: Session = Depends(get_db)):\n    return {\"access_token\": token, \"token_type\": \"bearer\"}\n\n@router.get(\"/logout\")\ndef logout():\n    return {}\n",
         );
         let plan = plan(&root, Language::Python).expect("a register-then-login plan");
         assert_eq!((plan.login.method.as_str(), plan.login.path.as_str(), plan.login.json), ("POST", "/token", false));
