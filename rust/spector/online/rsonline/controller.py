@@ -351,6 +351,10 @@ class Controller:
                 evicted = self.pool.put(job.priority, job)
                 if evicted is not None:
                     self.store.emit("repo_deferred", repository=evicted.name, reason="pool-full")
+                    # Remembered with its priority, so a later walk does not clone it again only
+                    # for the pool to let it go again.
+                    self.store.record(evicted.name, state.DEFERRED, revision=evicted.revision or None,
+                                      pushed_at=evicted.candidate.pushed_at, priority=round(evicted.priority, 3))
                     self.pipeline.release(evicted)
 
             self._guarded("clone", job, work)
@@ -510,6 +514,7 @@ class Controller:
         self.pipeline = Pipeline(options, self.store, self.client, stop=self.stopping, hard_stop=self.hard,
                                  build=self.build, satori_client=self.satori_client, reported=reported,
                                  claude=self.claude, request_stop=self.request_stop)
+        self.pipeline.pool_floor = self.pool.floor
         self._clean_stale()
         for signum in (signal.SIGINT, signal.SIGTERM):
             signal.signal(signum, self._on_signal)

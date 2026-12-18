@@ -260,6 +260,9 @@ class Pipeline:
         self.reported = reported
         self.claude = claude or ClaudeCLI()
         self.request_stop = request_stop or (lambda reason: None)
+        #: The priority a job needs to enter the scan lane's pool (None while it has room); the
+        #: controller sets it to its pool's.
+        self.pool_floor: Callable[[], Optional[float]] = lambda: None
         self.sync_state = satori.SyncState(store.path(state.SYNC_NAME))
         self.label_prefix = "rso-%s-" % hashlib.sha256(str(store.root).encode("utf-8")).hexdigest()[:8]
         self.secrets: List[str] = list(client.secrets) if client is not None else []
@@ -418,6 +421,14 @@ class Pipeline:
             return False
         if self.reported is not None and not self.options.analyze_reported and self.reported.contains(job.name):
             self.skip(job, "discovery", "already-reported")
+            return False
+        # A repository the pool let go for better ones is not cloned again to be let go again:
+        # only when it would now enter (the pool has room, or it outranks the least promising).
+        deferred = self.store.deferred_priority(candidate.full_name, candidate.pushed_at)
+        floor = self.pool_floor()
+        if deferred is not None and floor is not None and deferred <= floor and job.name.casefold() not in self.named:
+            self.emit("repo_skipped", repository=job.name, stage="discovery", reason="ranked-below-pool",
+                      detail="%.2f <= %.2f" % (deferred, floor))
             return False
         if self.client is None or job.language != "Rust":
             # Cargo files say nothing of another language.

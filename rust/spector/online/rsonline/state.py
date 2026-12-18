@@ -53,6 +53,8 @@ CLOSED_OUTCOMES = frozenset({"synced", "already-reported"})
 #: A repository that was scanned is scanned again only after this long, and only when it
 #: was pushed since: active repositories are pushed many times a day.
 RESCAN_AFTER_S = 7 * 86400.0
+#: A repository that left the pool for more promising ones: cloned again only to enter it.
+DEFERRED = "deferred"
 
 
 class LockHeld(RuntimeError):
@@ -216,6 +218,9 @@ class StateDir:
         if entry is None or entry.get("outcome") in RETRY_OUTCOMES or entry.get("outcome") in self.reopened:
             return False
         outcome = entry.get("outcome")
+        if outcome == DEFERRED:
+            # Left the pool for better ones: whether to clone it again is the pool's to say.
+            return False
         if outcome in CLOSED_OUTCOMES:
             return True
         pushed_since = bool(pushed_at and isinstance(entry.get("pushed_at"), str) and pushed_at > entry["pushed_at"])
@@ -228,6 +233,20 @@ class StateDir:
         except ValueError:
             return False
         return (time.time() if at is None else at) - settled < RESCAN_AFTER_S
+
+    def deferred_priority(self, repository: str, pushed_at: Optional[str] = None) -> Optional[float]:
+        """The priority `repository` had when it left the pool for better ones, when that is its
+        latest outcome and it was not pushed since; None otherwise."""
+        with self._ledger_lock:
+            if self._done is None:
+                self._done = self._load_ledger()
+            entry = self._done.get(repository.casefold())
+        if entry is None or entry.get("outcome") != DEFERRED:
+            return None
+        if pushed_at and isinstance(entry.get("pushed_at"), str) and pushed_at > entry["pushed_at"]:
+            return None
+        priority = entry.get("priority")
+        return float(priority) if isinstance(priority, (int, float)) and not isinstance(priority, bool) else None
 
     def record(self, repository: str, outcome: str, **fields: Any) -> None:
         entry = {"repository": repository, "outcome": outcome, "at": util.iso(), "run": self.run_id}

@@ -138,3 +138,42 @@ class Screens(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Deferral(unittest.TestCase):
+    """A repository the pool let go is cloned again only when it would now enter it."""
+
+    def test_the_pool_floor_is_the_least_promising_priority_once_full(self):
+        from rsonline import resources
+
+        pool = resources.Pool(2)
+        self.assertIsNone(pool.floor())
+        pool.put(1.0, "low")
+        self.assertIsNone(pool.floor())
+        pool.put(5.0, "high")
+        self.assertEqual(pool.floor(), 1.0)
+        pool.put(3.0, "middle")  # "low" leaves
+        self.assertEqual(pool.floor(), 3.0)
+
+    def test_a_deferred_repository_is_not_cloned_again_below_the_floor(self):
+        from rsonline import state
+        from rsonline.discover import RepoCandidate
+        from rsonline.pipeline import Pipeline
+
+        directory = Path(tempfile.mkdtemp())
+        store = state.StateDir(directory / "state")
+        store.acquire()
+        self.addCleanup(store.release)
+        store.record("o/app", state.DEFERRED, pushed_at="2026-12-17T00:00:00Z", priority=3.0)
+        self.assertFalse(store.completed("o/app", "2026-12-17T00:00:00Z"), "the pool decides, not the ledger")
+        self.assertEqual(store.deferred_priority("o/app", "2026-12-17T00:00:00Z"), 3.0)
+        self.assertIsNone(store.deferred_priority("o/app", "2026-12-18T00:00:00Z"), "pushed since: a new revision")
+
+        pipeline = Pipeline(Options(scanner="x", out=directory / "state"), store, None, stop=lambda: False, hard_stop=lambda: False)
+        candidate = RepoCandidate(full_name="o/app", pushed_at="2026-12-17T00:00:00Z", language="Rust")
+        pipeline.pool_floor = lambda: 5.0
+        self.assertFalse(pipeline.precheck(pipeline.new_job(candidate)))
+        pipeline.pool_floor = lambda: 2.0
+        self.assertTrue(pipeline.precheck(pipeline.new_job(candidate)), "it would now enter the pool")
+        pipeline.pool_floor = lambda: None
+        self.assertTrue(pipeline.precheck(pipeline.new_job(candidate)), "the pool has room")

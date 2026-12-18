@@ -85,6 +85,14 @@ class Pool:
             self._condition.notify()
             return evicted
 
+    def floor(self) -> Optional[float]:
+        """The priority a job needs to enter the pool: the least promising one's, when the pool
+        is full; None while there is room."""
+        with self._condition:
+            if len(self._heap) < self.capacity:
+                return None
+            return -max(self._heap)[0]
+
     def pop(self, stop: Callable[[], bool]) -> Optional[Any]:
         with self._condition:
             while not self._heap:
