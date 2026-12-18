@@ -113,14 +113,14 @@ class Screens(unittest.TestCase):
         return directory
 
     def test_a_handler_reaching_a_sink_api_ranks_in_every_language(self):
-        flask = screen.screen(self.tree({"app.py": "@app.route('/ping')\ndef ping():\n    host = request.args['host']\n"
+        flask = screen.screen(self.tree({"app.py": "app = Flask(__name__)\n@app.route('/ping')\ndef ping():\n    host = request.args['host']\n"
                                                     "    return subprocess.check_output('ping ' + host, shell=True)\n"}), "python")
         self.assertEqual((flask.direct, screen.skip_reason(flask)), (("command",), None))
-        express = screen.screen(self.tree({"server.js": "app.get('/file', (req, res) => {\n  res.sendFile(req.query.name);\n});\n"}), "javascript")
+        express = screen.screen(self.tree({"server.js": "app.get('/file', (req, res) => {\n  res.sendFile(req.query.name);\n});\napp.listen(8080);\n"}), "javascript")
         self.assertEqual(express.direct, ("path",))
-        gin = screen.screen(self.tree({"main.go": "func run(c *gin.Context) {\n\tout, _ := exec.Command(\"sh\", \"-c\", c.Query(\"cmd\")).Output()\n}\n"}), "go")
+        gin = screen.screen(self.tree({"main.go": "package main\n\nfunc run(c *gin.Context) {\n\tout, _ := exec.Command(\"sh\", \"-c\", c.Query(\"cmd\")).Output()\n}\n"}), "go")
         self.assertEqual(gin.direct, ("command",))
-        spring = screen.screen(self.tree({"src/main/java/A.java": "@RestController\nclass A {\n  @GetMapping(\"/f\")\n  String f(@RequestParam String n) throws Exception {\n"
+        spring = screen.screen(self.tree({"src/main/java/A.java": "@RestController\nclass A {\n  public static void main(String[] a) { SpringApplication.run(A.class, a); }\n  @GetMapping(\"/f\")\n  String f(@RequestParam String n) throws Exception {\n"
                                                                   "    return Files.readString(Paths.get(n));\n  }\n}\n"}), "java")
         self.assertEqual(spring.direct, ("path",))
         self.assertGreater(spring.score, 0)
@@ -128,6 +128,10 @@ class Screens(unittest.TestCase):
     def test_code_that_serves_no_request_has_no_program_to_drive(self):
         library = screen.screen(self.tree({"index.js": "module.exports = (p) => require('fs').readFileSync(p);\n"}), "javascript")
         self.assertEqual(screen.skip_reason(library), "library")
+        # A framework: handlers and sink APIs in its source, no program that starts it.
+        framework = screen.screen(self.tree({"ctx.go": "package fiber\n\nfunc (c *Ctx) SendFile(p string) {\n\tos.ReadFile(p)\n}\n",
+                                             "_examples/hello/main.go": "package main\n"}), "go")
+        self.assertEqual(screen.skip_reason(framework), "library")
         tests_only = screen.screen(self.tree({"tests/test_app.py": "@app.route('/x')\ndef x():\n    open(request.args['f'])\n"}), "python")
         self.assertEqual(screen.skip_reason(tests_only), "empty")
 

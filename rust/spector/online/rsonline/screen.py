@@ -82,7 +82,22 @@ class Dialect:
 
 
 _COMMON_SKIPPED = frozenset({"node_modules", "vendor", "test", "tests", "spec", "__tests__", "testdata", "examples",
+                             "_examples", "samples", "demos", "benchmarks",
                              "docs", "dist", "build", "third_party", "third-party", "migrations", "fixtures"})
+
+#: What starts a program in each language, the counterpart of Rust's `main.rs`: a tree that
+#: serves requests without one is a framework or a library, and nothing in it can be driven.
+PROGRAMS: Dict[str, "re.Pattern[str]"] = {
+    "go": re.compile(r"^package\s+main\b", re.M),
+    "javascript": re.compile(r"\.listen\s*\(|\bNestFactory\.create\b|\bcreateServer\s*\(|\bBun\.serve\s*\(|\bDeno\.serve\s*\(|"
+                             r"\bserve\s*\(\s*\{[^}]*\bfetch\b|\bexport\s+(?:async\s+)?function\s+(?:GET|POST)\b"),
+    "python": re.compile(r"=\s*(?:Flask|FastAPI|Quart|Sanic|Starlette)\s*\(|\bget_[wa]sgi_application\s*\(|\buvicorn\.run\s*\(|"
+                         r"\bweb\.run_app\s*\(|\bexecute_from_command_line\s*\("),
+    "java": re.compile(r"\bSpringApplication\.run\b|\bpublic\s+static\s+void\s+main\s*\(|\bQuarkus\.run\b|\bMicronaut\.run\b"),
+    "ruby": re.compile(r"\bRails\.application\b|<\s*Sinatra::Base\b|^\s*require\s+['\"]sinatra['\"]|\bRack::Builder\b|"
+                       r"\bRoda\b|\bHanami::App\b", re.M),
+    "csharp": re.compile(r"\bWebApplication\.Create(?:Slim)?Builder\b|\bCreateHostBuilder\b|\bUseStartup<|\bstatic\s+(?:async\s+\w+\s+|void\s+)Main\s*\("),
+}
 
 DIALECTS: Dict[str, Dialect] = {
     "go": Dialect(
@@ -305,7 +320,7 @@ def screen(root: Path, language: str = "rust") -> Screen:
     key = {"c#": "csharp", "typescript": "javascript"}.get(language.lower(), language.lower())
     dialect = DIALECTS.get(key)
     if dialect is not None:
-        return _screen_dialect(root, dialect)
+        return _screen_dialect(root, dialect, PROGRAMS[key])
     result = Screen()
     near: set = set()
     direct: set = set()
@@ -348,9 +363,9 @@ def _dialect_files(root: Path, dialect: Dialect) -> List[Path]:
     return found
 
 
-def _screen_dialect(root: Path, dialect: Dialect) -> Screen:
-    """The screen of another language. A program that serves requests counts as one to start:
-    the build conventions and the model start it, not a `main` file."""
+def _screen_dialect(root: Path, dialect: Dialect, program: "re.Pattern[str]") -> Screen:
+    """The screen of another language: `binaries` counts the files that start a program
+    (`PROGRAMS`), and a Rack `config.ru` or a Django `manage.py` is one too."""
     result = Screen()
     near: set = set()
     direct: set = set()
@@ -362,6 +377,7 @@ def _screen_dialect(root: Path, dialect: Dialect) -> Screen:
         except OSError:
             continue
         result.files += 1
+        result.binaries += bool(program.search(text))
         marks = [match.start() for match in dialect.handler.finditer(text)]
         serves = bool(marks)
         result.handler_files += serves
@@ -378,7 +394,7 @@ def _screen_dialect(root: Path, dialect: Dialect) -> Screen:
                 direct.update(family for family in named if _names(dialect, family, window))
                 if len(direct) == len(named):
                     break
-    result.binaries = result.handler_files
+    result.binaries += sum(1 for name in ("config.ru", "manage.py") if (root / name).is_file())
     result.with_handlers = tuple(sorted(near))
     result.direct = tuple(sorted(direct))
     return result
