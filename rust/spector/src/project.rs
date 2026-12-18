@@ -160,10 +160,20 @@ pub fn go_launch_for(root: &Path, file: &str) -> Result<Launch, String> {
         .join("\n");
     let repository = root.file_name().map(|name| name.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let module_base = module_path.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+    // A main package under an example, sample, demo, test or benchmark directory demonstrates
+    // the module; it is not the program the repository deploys.
+    let demonstrates = |dir: &String| {
+        dir.split('/').any(|part| {
+            ["example", "examples", "_examples", "sample", "samples", "demo", "demos", "test", "tests", "testdata", "bench", "benchmarks"]
+                .contains(&part.to_ascii_lowercase().as_str())
+        })
+    };
     let rank = |dir: &String| -> (u8, usize) {
         let name = dir.rsplit('/').next().unwrap_or(dir).to_ascii_lowercase();
         let built = !dir.is_empty() && (recipe.contains(&format!("./{dir}")) || recipe.contains(&format!(" {dir} ")));
-        let score = if own.as_deref() == Some(dir.as_str()) {
+        let score = if demonstrates(dir) {
+            10
+        } else if own.as_deref() == Some(dir.as_str()) {
             0
         } else if built {
             1
@@ -184,6 +194,11 @@ pub fn go_launch_for(root: &Path, file: &str) -> Result<Launch, String> {
         (score, dir.matches('/').count())
     };
     let chosen = mains.iter().min_by_key(|dir| rank(dir)).cloned().unwrap_or_default();
+    if demonstrates(&chosen) {
+        return Err(format!(
+            "the Go module `{module_path}` starts only examples (`{chosen}`): it is a library or a framework, with no program of its own to attack"
+        ));
+    }
     let bin = if chosen.is_empty() { ".".to_string() } else { format!("./{chosen}") };
     let lock = std::fs::read(module_root.join("go.sum"));
     let (dependency_digest, has_lockfile) = match lock {
@@ -417,6 +432,18 @@ mod tests {
         assert_eq!(own.bin, "./cmd/migrate", "the finding's own main package comes first");
         assert!(go_launch_for(&root, "README.md").is_ok());
         let _ = std::fs::remove_dir_all(&root);
+
+        // A framework: its only main packages are examples, so there is no program to attack.
+        let framework = util::temp_dir("spector-go-framework").unwrap();
+        self::write(&framework, "go.mod", "module github.com/acme/web\n\ngo 1.22\n");
+        self::write(&framework, "context.go", "package web\n");
+        self::write(&framework, "examples/hello/main.go", "package main\n\nfunc main() {}\n");
+        let refused = go_launch_for(&framework, "context.go").unwrap_err();
+        assert!(refused.contains("only examples"), "{refused}");
+        // A program and its examples: the program.
+        self::write(&framework, "cmd/web/main.go", "package main\n\nfunc main() {}\n");
+        assert_eq!(go_launch_for(&framework, "examples/hello/main.go").unwrap().bin, "./cmd/web");
+        let _ = std::fs::remove_dir_all(&framework);
     }
 
     fn write(root: &Path, path: &str, text: &str) {
