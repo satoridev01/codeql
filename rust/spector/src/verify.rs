@@ -1812,6 +1812,8 @@ fn by_declared_route(candidate: &Candidate, method: &str, route: &str) -> Candid
     shaped.entry.route = Some(route.to_string());
     shaped.entry.file = Some(candidate.source.file.clone());
     if let Some(plan) = shaped.input.as_mut() {
+        // An input named by a placeholder of the route's template (its whole name, as the attack
+        // fills it: `:article` is not `:article_slug`, `{name}.css` is `name`) goes in the path.
         if let Some(name) = plan.names.first() {
             if route.split('/').any(|segment| crate::exploit::placeholder_name(segment) == Some(name.as_str())) {
                 plan.location = crate::model::InputLocation::Path;
