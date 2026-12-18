@@ -58,6 +58,43 @@ def scanner_build(scanner: str) -> str:
     return VERSION
 
 
+class LanguageQueues:
+    """The repositories discovery hands over, one bounded queue per language, taken in turn:
+    a language with a long backlog does not keep the others waiting behind it."""
+
+    def __init__(self, names: List[str], maxsize: int) -> None:
+        self._queues: Dict[str, "queue.Queue[Any]"] = {name: queue.Queue(maxsize=maxsize) for name in names}
+        self._order = list(names)
+        self._next = 0
+        self._lock = threading.Lock()
+
+    def queue_for(self, name: str) -> "queue.Queue[Any]":
+        return self._queues.get(name) or self._queues[self._order[0]]
+
+    def get(self, timeout: float) -> Any:
+        """The next item, the languages in turn; `queue.Empty` when all stay empty."""
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._lock:
+                for step in range(len(self._order)):
+                    name = self._order[(self._next + step) % len(self._order)]
+                    try:
+                        item = self._queues[name].get_nowait()
+                    except queue.Empty:
+                        continue
+                    self._next = (self._next + step + 1) % len(self._order)
+                    return item
+            if time.monotonic() >= deadline:
+                raise queue.Empty
+            time.sleep(0.05)
+
+    def qsize(self) -> int:
+        return sum(each.qsize() for each in self._queues.values())
+
+    def empty(self) -> bool:
+        return all(each.empty() for each in self._queues.values())
+
+
 class Controller:
     def __init__(self, options: Options, *, say: Optional[Callable[[str], None]] = None,
                  client: Optional[Any] = None, satori_client: Optional[Any] = None, claude: Optional[Any] = None) -> None:
@@ -91,18 +128,22 @@ class Controller:
         self.static_gate = resources.Gate(options.static_slots)
         self.verify_gate = resources.Gate(options.verify_slots)
         self.pool = resources.Pool(options.pool)
-        self.fresh: "queue.Queue[discover.RepoCandidate]" = queue.Queue(maxsize=400)
-        self._quota_cut = False
+        # One queue and one discovery thread per language searched.
+        self.fresh = LanguageQueues(list(options.languages), maxsize=max(50, 400 // len(options.languages)))
+        self._quota_cuts: Dict[str, bool] = {}
         self.to_clone: "queue.Queue[Job]" = queue.Queue(maxsize=40)
         self.to_verify: "queue.Queue[Job]" = queue.Queue()
         self.to_review: "queue.Queue[Job]" = queue.Queue()
         self._active: Dict[str, int] = {"precheck": 0, "clone": 0, "static": 0, "verify": 0, "review": 0}
         self._active_lock = threading.Lock()
         self._discovery_done = threading.Event()
-        self._seen: set = set()
+        #: language -> repositories offered since its last round began
+        self._seen: Dict[str, set] = {}
         self._seen_lock = threading.Lock()
         self._control_request = -1
         self._discovering = "starting"
+        self._discovering_by: Dict[str, str] = {}
+        self._discoveries_left = 0
         self.pipeline: Optional[Pipeline] = None
 
     # -- stop -------------------------------------------------------------------------
@@ -167,14 +208,16 @@ class Controller:
     def _offer(self, batch: List[discover.RepoCandidate], *, record: bool = True) -> None:
         for candidate in batch:
             key = candidate.full_name.casefold()
+            language = languages.of(candidate.language, self.options.languages)
             with self._seen_lock:
-                if key in self._seen:
+                seen = self._seen.setdefault(language, set())
+                if key in seen:
                     continue
-                self._seen.add(key)
+                seen.add(key)
             if record:
                 # Before it waits in a queue: a pass that ends now must not lose it.
                 self.store.note_handed(candidate.to_dict())
-            if not self._put(self.fresh, candidate):
+            if not self._put(self.fresh.queue_for(language), candidate):
                 return
 
     def _reoffer_guarded(self) -> None:
@@ -237,7 +280,7 @@ class Controller:
 
         def should_stop() -> bool:
             if shared and handed[0] >= WALK_QUOTA:
-                self._quota_cut = True
+                self._quota_cuts[language] = True
                 return True
             return self.stopping()
 
@@ -285,27 +328,41 @@ class Controller:
             phases += [("", license, language) for license in licenses for language in searched]
         return phases
 
-    def _discovery_loop(self) -> None:
+    def _discovery(self) -> None:
+        """Discovery: what the operator named, or one thread per language searched (each walks
+        its own searches into its own queue), beside the leftovers of an earlier pass."""
+        options = self.options
+        if options.repos_file or options.repos:
+            self._discoveries_left = 1
+            self._discovery_loop(None)
+            return
+        # Beside the walks, not before them: a long backlog must not keep the searches waiting.
+        threading.Thread(target=self._reoffer_guarded, name="reoffer", daemon=True).start()
+        self._discoveries_left = len(options.languages)
+        for language in options.languages[1:]:
+            threading.Thread(target=self._discovery_loop, args=(language,), name="discovery-%s" % languages.slug(language),
+                             daemon=True).start()
+        self._discovery_loop(options.languages[0])
+
+    def _discovery_loop(self, only: Optional[str]) -> None:
         assert self.pipeline is not None
         options = self.options
         searched = options.languages
-        phases = self._phases()
+        phases = [phase for phase in self._phases() if only is None or phase[2] == only]
+        key = only or searched[0]
         try:
-            if not (options.repos_file or options.repos):
-                # Beside the walks, not before them: a long backlog must not keep the searches
-                # (and every language after the first) waiting for hours.
-                threading.Thread(target=self._reoffer_guarded, name="reoffer", daemon=True).start()
             while not self.stopping():
                 handed = 0
                 if options.repos_file or options.repos:
                     self._named()
                 else:
-                    self._quota_cut = False
+                    self._quota_cuts[key] = False
                     for terms, license, language in phases:
                         if self.stopping():
                             break
-                        self._discovering = "%s%s %s" % ("" if len(searched) == 1 else language + ": ", terms or "every repository",
-                                                         license or "any license")
+                        self._discovering_by[key] = "%s%s %s" % ("" if len(searched) == 1 else language + ": ", terms or "every repository",
+                                                                 license or "any license")
+                        self._discovering = "; ".join(self._discovering_by.values())
                         try:
                             handed += self._walk(terms, license, language)
                         except github.RateLimited as limited:
@@ -316,21 +373,28 @@ class Controller:
                             self._stopping.wait(60.0)
                 if options.once or options.repos_file or options.repos or options.limit:
                     break
-                if self._quota_cut:
+                if self._quota_cuts.get(key):
                     # A walk stopped at its quota: the round goes on where it stopped, and what
                     # is queued is not offered twice.
                     self._stopping.wait(5.0)
                     continue
-                self._discovering = "waiting for new pushes"
+                self._discovering_by[key] = "%swaiting for new pushes" % ("" if len(searched) == 1 else key + ": ")
+                self._discovering = "; ".join(self._discovering_by.values())
                 with self._seen_lock:
                     # A repository pushed again is offered again by a later walk.
-                    self._seen.clear()
+                    self._seen.pop(key, None)
                 self._stopping.wait(REWALK_S if handed == 0 else 60.0)
         except Exception as error:  # noqa: BLE001
-            self.pipeline.log("error", "discovery stopped: %s: %s" % (type(error).__name__, error))
+            self.pipeline.log("error", "discovery of %s stopped: %s: %s" % (key, type(error).__name__, error))
         finally:
-            self._discovering = "finished"
-            self._discovery_done.set()
+            self._discovering_by[key] = "%sfinished" % ("" if len(searched) == 1 else key + ": ")
+            self._discovering = "; ".join(self._discovering_by.values())
+            with self._seen_lock:
+                self._discoveries_left -= 1
+                done = self._discoveries_left <= 0
+            if done:
+                self._discovering = "finished"
+                self._discovery_done.set()
 
     # -- lanes ------------------------------------------------------------------------
     def _precheck_loop(self) -> None:
@@ -540,7 +604,7 @@ class Controller:
                 thread.start()
                 threads.append(thread)
 
-        start(self._discovery_loop, "discovery")
+        start(self._discovery, "discovery")
         start(self._precheck_loop, "precheck", PRECHECK_WORKERS)
         start(self._clone_loop, "clone", max(1, options.clone_workers))
         start(self._static_loop, "static", LANE_THREADS)

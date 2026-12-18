@@ -91,7 +91,7 @@ class Turns(unittest.TestCase):
         # The first window is handed whole, then the walk stops for the next search's turn.
         self.assertEqual(handed, controller_module.WALK_QUOTA + 15)
         self.assertEqual(len(one.client.queries), 2)       # the split, then the newer half only
-        self.assertTrue(one._quota_cut)
+        self.assertTrue(one._quota_cuts["Go"])
         self.assertTrue(all(candidate.language == "Go" for candidate in offered))
         windows = [event for event in status.read_events(one.options.out) if event["type"] == "discovery_window"]
         self.assertEqual([event.get("language") for event in windows], ["Go"])
@@ -100,7 +100,7 @@ class Turns(unittest.TestCase):
         alone.pipeline = object()
         alone._offer = lambda batch, record=True: None
         alone._walk("", "mit", "Rust")
-        self.assertFalse(alone._quota_cut)
+        self.assertFalse(alone._quota_cuts.get("Rust"))
 
 
 class Screens(unittest.TestCase):
@@ -177,3 +177,22 @@ class Deferral(unittest.TestCase):
         self.assertTrue(pipeline.precheck(pipeline.new_job(candidate)), "it would now enter the pool")
         pipeline.pool_floor = lambda: None
         self.assertTrue(pipeline.precheck(pipeline.new_job(candidate)), "the pool has room")
+
+
+class Queues(unittest.TestCase):
+    def test_each_language_has_its_queue_and_they_are_taken_in_turn(self):
+        import queue as queue_module
+
+        from rsonline.controller import LanguageQueues
+
+        queues = LanguageQueues(["Rust", "Go"], maxsize=10)
+        for index in range(3):
+            queues.queue_for("Rust").put("rust-%d" % index)
+        queues.queue_for("Go").put("go-0")
+        self.assertEqual([queues.get(0.1) for _ in range(4)], ["rust-0", "go-0", "rust-1", "rust-2"])
+        self.assertTrue(queues.empty())
+        with self.assertRaises(queue_module.Empty):
+            queues.get(0.05)
+        # A language a pass does not search goes to the first one's queue.
+        queues.queue_for("COBOL").put("x")
+        self.assertEqual(queues.qsize(), 1)
