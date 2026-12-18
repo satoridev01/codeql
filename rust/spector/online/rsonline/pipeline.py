@@ -11,11 +11,15 @@ artifacts between them.
 """
 from __future__ import annotations
 
+import collections
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import statistics
+import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -47,6 +51,16 @@ REVIEW_POLL_S = 120.0
 #: Adapter progress events worth a line in the events file (request activity is not).
 SHOWN_PROGRESS = frozenset({"runtime_started", "runtime_finished", "candidate_started", "candidate_finished",
                             "app_ready", "positive_evidence", "fix_started", "fix_finished"})
+
+
+#: Median seconds of a scan (CodeQL's database and queries) by language in the online pass,
+#: before a pass has measured its own: what the scan lane spends on one repository.
+SCAN_SECONDS: Dict[str, float] = {
+    "Rust": 420.0, "Go": 190.0, "Java": 1800.0, "C#": 1300.0,
+    "Python": 55.0, "JavaScript": 50.0, "TypeScript": 65.0, "Ruby": 35.0,
+}
+#: A typical scan: a language whose scans take this long keeps its repositories' ranking.
+REFERENCE_SCAN_SECONDS = 300.0
 
 
 @dataclass
@@ -260,6 +274,9 @@ class Pipeline:
         self.reported = reported
         self.claude = claude or ClaudeCLI()
         self.request_stop = request_stop or (lambda reason: None)
+        #: language -> the durations of its latest scans, for the cost of a scan in the ranking
+        self._scan_seconds: Dict[str, Any] = {}
+        self._scan_seconds_lock = threading.Lock()
         #: The priority a job needs to enter the scan lane's pool (None while it has room); the
         #: controller sets it to its pool's.
         self.pool_floor: Callable[[], Optional[float]] = lambda: None
@@ -297,6 +314,20 @@ class Pipeline:
                 if self._callback_token:
                     self.secrets.append(self._callback_token)
         return self._callback_token
+
+    def scan_cost_factor(self, language: str) -> float:
+        """How many scans of `language` fit in the time of a typical one, damped (the square
+        root, between 0.5 and 2): the scan lane is the pass's bottleneck, and one C# or Java
+        scan costs what ten Python or Ruby ones do. Learned from this pass's scans, from
+        measured medians until it has its own."""
+        with self._scan_seconds_lock:
+            seen = list(self._scan_seconds.get(language, ()))
+        expected = statistics.median(seen) if len(seen) >= 3 else SCAN_SECONDS.get(language, REFERENCE_SCAN_SECONDS)
+        return max(0.5, min(2.0, math.sqrt(REFERENCE_SCAN_SECONDS / max(expected, 1.0))))
+
+    def note_scan_seconds(self, language: str, seconds: float) -> None:
+        with self._scan_seconds_lock:
+            self._scan_seconds.setdefault(language, collections.deque(maxlen=50)).append(seconds)
 
     def class_yields(self) -> Dict[str, float]:
         """How often each class verified in this state's history, refreshed every half hour."""
@@ -514,7 +545,8 @@ class Pipeline:
         stars = job.candidate.stars or 0
         # Repositories with classes that verify more often in this pass's history come first.
         learned = recipes.family_yield(sorted(job.screened.families), self.class_yields()) * 200
-        job.priority = job.screened.score * 10 + (job.candidate.web_hint or 0) * 2 + min(stars, 50) / 50.0 + learned
+        job.priority = (job.screened.score * 10 + (job.candidate.web_hint or 0) * 2 + min(stars, 50) / 50.0 + learned) \
+            * self.scan_cost_factor(job.language)
         self.emit("repo_queued", repository=job.name, language=job.language, frameworks=list(job.manifests.supported), stars=stars,
                   size_kb=cloned.size_kb, pushed_at=job.candidate.pushed_at, license=job.candidate.license,
                   score=job.screened.score, families=sorted(job.screened.families), direct=list(job.screened.direct),
@@ -600,6 +632,7 @@ class Pipeline:
         # extracted): a scan that found nothing for that reason is not a clean repository.
         lacking = [util.clip(str(note), 260) for note in document.get("notes") or []
                    if isinstance(note, str) and not note.startswith("license:")]
+        self.note_scan_seconds(job.language, seconds)
         self.emit("stage_finished", repository=job.name, stage="static", ok=True, seconds=seconds,
                   reused_analysis=reused or None,
                   candidates=len(candidates), drivable=len(job.drivable), by_class=dict(by_class),

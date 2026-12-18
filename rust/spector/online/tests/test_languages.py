@@ -211,3 +211,20 @@ class OwnerCopies(unittest.TestCase):
         self.assertIsNone(store.owner_finding("Acme/node-1", "rss1-abc"), "its own repository is not a copy")
         self.assertIsNone(store.owner_finding("other/node-2", "rss1-abc"), "another owner is told separately")
         self.assertIsNone(store.owner_finding("acme/node-2", "rss1-def"))
+
+
+class ScanCost(unittest.TestCase):
+    def test_a_cheap_language_ranks_higher_and_a_costly_one_lower_within_bounds(self):
+        from rsonline import state
+        from rsonline.pipeline import Pipeline
+
+        directory = Path(tempfile.mkdtemp())
+        store = state.StateDir(directory / "state")
+        pipeline = Pipeline(Options(scanner="x", out=directory / "state"), store, None, stop=lambda: False, hard_stop=lambda: False)
+        self.assertEqual(pipeline.scan_cost_factor("Ruby"), 2.0)          # 35 s: capped at 2
+        self.assertEqual(pipeline.scan_cost_factor("Java"), 0.5)          # 30 min: floored at 0.5
+        self.assertAlmostEqual(pipeline.scan_cost_factor("Rust"), (300 / 420) ** 0.5)
+        # The pass's own measurements replace the defaults once it has a few.
+        for seconds in (1200, 1300, 1250):
+            pipeline.note_scan_seconds("Python", seconds)
+        self.assertLess(pipeline.scan_cost_factor("Python"), 0.6)
