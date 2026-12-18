@@ -104,14 +104,9 @@ impl Service {
     }
 
     /// The command, run inside the service's own container, that runs the SQL on its standard
-    /// input in the program's database and prints rows tab-separated, without headers, failing
-    /// on the first error. `None` for a service that is not a SQL database.
-    pub fn client(self) -> Option<Vec<String>> {
-        self.client_for(DATABASE)
-    }
-
-    /// `client`, in the database `database` of the service (a program may create its own,
-    /// named by its configuration rather than by the sandbox's settings).
+    /// input in the service's database `database` (the sandbox's own, or one a program created
+    /// under a name of its configuration) and prints rows tab-separated, without headers,
+    /// failing on the first error. `None` for a service that is not a SQL database.
     pub fn client_for(self, database: &str) -> Option<Vec<String>> {
         let (password, command): (&str, Vec<&str>) = match self {
             Service::Postgres => (

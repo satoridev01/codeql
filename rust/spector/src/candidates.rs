@@ -518,6 +518,18 @@ fn candidate(
             } else {
                 input = Some(InputPlan { location, names: vec![guess.clone()], position: None, siblings: Vec::new(), encoding: None, prefix: None });
             }
+            // The name of a file uploaded in that field (`file.original_filename`, `f.filename`,
+            // `req.file.originalname`, `IFormFile.FileName`, `getOriginalFilename()`): the value is
+            // the file part's name in a multipart upload, not a field's value.
+            if let Some(plan) = input.as_mut().filter(|plan| matches!(plan.location, InputLocation::Query | InputLocation::Form | InputLocation::Multipart)) {
+                let names_file = steps.iter().take(16).any(|later| sources.snippet(&later.location).is_some_and(|text| FILE_NAME_READS.iter().any(|read| text.contains(read))));
+                if let (true, Some(name)) = (names_file, plan.names.first().cloned()) {
+                    plan.location = InputLocation::Multipart;
+                    if !plan.siblings.iter().any(|sibling| sibling.location == InputLocation::Multipart && sibling.name == name) {
+                        plan.siblings.push(Sibling { location: InputLocation::Multipart, name, ty: "UploadedFile".to_string(), value: None });
+                    }
+                }
+            }
             Source {
                 kind: "http".to_string(),
                 expr,
@@ -930,6 +942,9 @@ fn field_read(text: &str, line: &str) -> Option<(Option<InputLocation>, String)>
     let (kind, key, literal) = collection_read(&text[start..])?;
     (literal && !COLLECTIONS.contains(&key.as_str())).then_some((kind, key))
 }
+
+/// Reads of an uploaded file's own name, across frameworks.
+const FILE_NAME_READS: &[&str] = &[".original_filename", ".filename", ".originalname", ".originalFilename", ".FileName", "getOriginalFilename()", "getSubmittedFileName()"];
 
 /// Names of a request's whole collections of inputs: a source that is one of them names no input.
 const COLLECTIONS: &[&str] = &[
@@ -1584,6 +1599,20 @@ mod tests {
         };
         let spec = crate::exploit::place(&upload, 0, "../x", false).unwrap();
         assert_eq!(spec.path, "/api/boards/..%2Fx/upload");
+        // A field whose uploaded file's name the flow reads (`file.original_filename`): the value
+        // is that file part's name.
+        let mut named = upload.clone();
+        named.entry.route = Some("/upload".to_string());
+        named.input = Some(InputPlan {
+            location: InputLocation::Multipart,
+            names: vec!["benefits[upload]".to_string()],
+            position: None,
+            siblings: vec![Sibling { location: InputLocation::Multipart, name: "benefits[upload]".to_string(), ty: "UploadedFile".to_string(), value: None }],
+            encoding: None,
+            prefix: None,
+        });
+        let named_spec = crate::exploit::place(&named, 0, "../../x", false).unwrap();
+        assert!(named_spec.body.as_deref().unwrap().contains("name=\"benefits[upload]\"; filename=\"../../x\""), "{:?}", named_spec.body);
         let content_type = spec.headers.iter().find(|(key, _)| key == "Content-Type").map(|(_, value)| value.clone()).unwrap();
         let boundary = content_type.strip_prefix("multipart/form-data; boundary=").unwrap();
         let body = spec.body.unwrap();
