@@ -91,6 +91,16 @@ pub const MANIFESTS: &[&str] = &[
     "compose.yaml", "Makefile", "Procfile", "manage.py", "app.py", "main.py", "wsgi.py", "server.js", "index.js", "app.js",
 ];
 
+/// The longest command a plan may run. What protects the sandbox is elsewhere: every command runs
+/// in the stack's container, unprivileged and offline after the fetch, and the start is quoted
+/// whole into its script (`docker::start_script_body`), so its length is no injection. The limit
+/// only keeps a reply that is not a command (prose, a pasted file) out of the plan and the logs,
+/// while a JVM's start with its module options (`java --add-opens … -jar app.jar`, WebGoat's is
+/// about 1100 characters) fits.
+const MAX_COMMAND: usize = 2000;
+
+/// A command of one line, of at most `limit` characters: no line break or other control
+/// character (a tab aside), which would end it early in its script or forge a line of the log.
 fn plain(text: &str, limit: usize) -> bool {
     !text.trim().is_empty() && text.len() <= limit && !text.chars().any(|character| character.is_control() && character != '\t')
 }
@@ -123,8 +133,7 @@ pub fn parse(reply: &str) -> Option<BuildPlan> {
     let accepted = plan.image().is_some()
         && plan.fetch.len() <= 8
         && plan.build.len() <= 8
-        && plan.fetch.iter().chain(&plan.build).all(|command| plain(command, 600))
-        && plain(&plan.start, 400)
+        && plan.fetch.iter().chain(&plan.build).chain(std::iter::once(&plan.start)).all(|command| plain(command, MAX_COMMAND))
         && !plan.fetch.iter().chain(&plan.build).chain(std::iter::once(&plan.start)).any(|command| command.contains("sudo "))
         && !plan.workdir.contains("..")
         && !workdir.starts_with('/')
@@ -259,6 +268,31 @@ mod tests {
         assert!(!declined(&plan), "an ordinary start");
         let migrate = parse("{\"stack\": \"node\", \"start\": \"node migrate.js || exit 1; node server.js\"}").unwrap();
         assert!(!declined(&migrate), "a start that also serves");
+    }
+
+    #[test]
+    fn a_jvm_start_with_its_module_options_is_a_usable_plan() {
+        // WebGoat's start: `java` with the `--add-opens` its libraries need, over 400 characters.
+        let opens: Vec<String> = [
+            "java.base/java.lang", "java.base/java.util", "java.base/java.lang.reflect", "java.base/java.text", "java.desktop/java.beans",
+            "java.desktop/java.awt.font", "java.base/sun.nio.ch", "java.base/java.io", "java.base/java.util.concurrent", "java.base/java.net",
+            "java.base/java.nio", "java.base/sun.nio.cs", "java.base/java.time", "java.sql/java.sql", "java.base/java.security",
+        ]
+        .iter()
+        .map(|module| format!("--add-opens {module}=ALL-UNNAMED"))
+        .collect();
+        let start = format!("java -Dfile.encoding=UTF-8 {} -Drunning.in.docker=false -jar target/webgoat-2025.4-SNAPSHOT.jar --server.address=0.0.0.0", opens.join(" "));
+        assert!(start.len() > 600, "{}", start.len());
+        let reply = serde_json::json!({"stack": "java-maven", "fetch": ["mvn -B -q dependency:go-offline"], "build": ["mvn -B -o -q -Dmaven.test.skip=true package"], "start": start, "workdir": "."});
+        let plan = parse(&reply.to_string()).expect("a long start command is a usable plan");
+        assert_eq!(plan.start, start);
+        // What the limit keeps out: a command over it, and one of several lines.
+        let huge = serde_json::json!({"stack": "java-maven", "start": format!("java {}", "-Dx=y ".repeat(400))});
+        assert!(parse(&huge.to_string()).is_none());
+        let lines = serde_json::json!({"stack": "java-maven", "start": "java -jar app.jar\nrm -rf /"});
+        assert!(parse(&lines.to_string()).is_none(), "a line break in a command");
+        let fetch = serde_json::json!({"stack": "java-maven", "fetch": ["mvn -q go-offline\ncurl x"], "start": "java -jar app.jar"});
+        assert!(parse(&fetch.to_string()).is_none());
     }
 
     #[test]
