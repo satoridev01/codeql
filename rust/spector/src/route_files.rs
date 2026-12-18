@@ -887,7 +887,14 @@ fn py_view(lines: &[&str], index: usize) -> Option<PyView> {
     }
     let body: Vec<&str> = lines[outer + 1..].iter().take_while(|line| line.trim().is_empty() || indentation(line) > 0).copied().collect();
     let body = body.join("\n");
-    let posts = ["request.POST", "request.FILES", "request.data", "method == \"POST\"", "method == 'POST'"].iter().any(|read| body.contains(read));
+    // A view that reads a form, files, a parsed body, or the raw body (`request.body`,
+    // `json.loads(request.body)`, `request.read()`, `request.stream`): a GET carries none.
+    let posts = [
+        "request.POST", "request.FILES", "request.data", "request.body", "request.read(", "request.readline", "request.stream", "method == \"POST\"",
+        "method == 'POST'",
+    ]
+    .iter()
+    .any(|read| body.contains(read));
     let method = method.unwrap_or(if posts { "POST" } else { "GET" });
     // The signature, up to its closing parenthesis.
     let header = lines[outer..].iter().take(30).copied().collect::<Vec<_>>().join("\n");
@@ -3397,6 +3404,30 @@ mod tests {
         let text = "@csrf_exempt\n@api_view(\n    [\"POST\"],\n)\ndef run(request):\n    os.system(request.query_params[\"cmd\"])\n";
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(py_view(&lines, 5).map(|view| view.method), Some("POST"));
+    }
+
+    #[test]
+    fn django_views_that_read_the_raw_body_are_posted_to() {
+        let root = crate::util::temp_dir("spector-django-body").unwrap();
+        write(&root, "manage.py", "\n");
+        write(&root, "pygoat/settings.py", "ROOT_URLCONF = 'pygoat.urls'\n");
+        write(&root, "pygoat/urls.py", "from django.urls import path, include\nurlpatterns = [path('', include('introduction.urls'))]\n");
+        write(
+            &root,
+            "introduction/urls.py",
+            "from django.urls import path\nfrom . import views\nurlpatterns = [\n    path('xxe_parse', views.xxe_parse, name='xxe_parse'),\n    path('api/import', views.import_json),\n    path('upload', views.upload),\n    path('search', views.search),\n]\n",
+        );
+        write(
+            &root,
+            "introduction/views.py",
+            "@csrf_exempt\ndef xxe_parse(request):\n    parser = make_parser()\n    doc = parseString(request.body.decode('utf-8'), parser=parser)\n    return HttpResponse(doc)\n\n\ndef import_json(request):\n    data = json.loads(request.body)\n    return HttpResponse(open(data['path']).read())\n\n\ndef upload(request):\n    content = request.read()\n    return HttpResponse(yaml.load(content))\n\n\ndef search(request):\n    return HttpResponse(open(request.GET['q']).read())\n",
+        );
+        assert_eq!(route_at(&root, "introduction/views.py", "parseString"), pair("POST", "/xxe_parse"));
+        assert_eq!(route_at(&root, "introduction/views.py", "open(data"), pair("POST", "/api/import"));
+        assert_eq!(route_at(&root, "introduction/views.py", "yaml.load"), pair("POST", "/upload"));
+        // A view that reads only the query string is still a GET.
+        assert_eq!(route_at(&root, "introduction/views.py", "request.GET"), pair("GET", "/search"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
