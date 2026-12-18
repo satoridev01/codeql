@@ -490,12 +490,10 @@ class SyncResult:
 
 # ------------------------------------------------------------------------------ the synchronization
 
-#: The name of the command that replays the report. Satori chooses the parser of a command's
-#: output from the command line itself: a command that contains the word `jsspector` and the
-#: option `--json` is read by its verification-aware parser, the one that keeps the exploit
-#: verdict, the reproduction and the proven fix of each finding. The report RustSpector
-#: writes has the shape that parser reads, so the replay carries that word in its name.
-REPLAY_NAME = "codeql-jsspector-compat"
+#: The name of the command that replays the report. Satori recognizes a spector report by its
+#: content (a `tool` that names it, findings with a class and a sink) and reads it with its
+#: verification-aware parser, whatever the command is called: the replay is the tool itself.
+REPLAY_NAME = "codeql"
 #: The name of the playbook of every execution: the tool, as the Satori catalog names it.
 PLAYBOOK_NAME = "CodeQL"
 #: Tags the synchronization sets itself; an extra tag may not replace one (the last

@@ -290,23 +290,20 @@ class StageTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
 
-    def test_the_playbook_replays_the_report_through_a_command_satori_recognizes(self):
-        self.assertEqual(satori.REPLAY_NAME, "codeql-jsspector-compat")
-        self.assertEqual(playbook_commands(Path("/x/codeql-jsspector-compat")),
-                         ["/x/codeql-jsspector-compat scan --json ."])
+    def test_the_playbook_replays_the_report_under_the_tools_own_name(self):
+        self.assertEqual(satori.REPLAY_NAME, "codeql")
+        self.assertEqual(playbook_commands(Path("/x/codeql")), ["/x/codeql scan --json ."])
         command = playbook_commands(Path("/tmp/codeql-satori-sync-abc") / satori.REPLAY_NAME)[0]
-        # what Satori looks for in a command line to choose its verification-aware parser
-        self.assertRegex(command, re.compile(r"\bjsspector\b", re.I))
-        self.assertRegex(command, re.compile(r"--json\b", re.I))
-        self.assertNotRegex(command, re.compile(r"\bpyspector\b", re.I))
+        # Satori reads the report by its content: no other tool's name in the command line
+        self.assertNotRegex(command, re.compile(r"spector", re.I))
         self.assertEqual(playbook_commands(Path("/it's here/r")), ["'/it'\"'\"'s here/r' scan --json ."])
 
     def test_the_stage_holds_the_playbook_the_report_and_an_executable_replay(self):
         stage = Path(self.tmp.name)
         report = {"tool": {"name": "rustspector"}, "findings": [{"fingerprint": "rss1-1", "title": "naïve \"quote\""}]}
         satori._stage(report, stage, "0.1.0+5a863f0")
-        self.assertEqual(sorted(os.listdir(str(stage))), [".satori.yml", "codeql-jsspector-compat", "report.json"])
-        replay = stage / "codeql-jsspector-compat"
+        self.assertEqual(sorted(os.listdir(str(stage))), [".satori.yml", "codeql", "report.json"])
+        replay = stage / "codeql"
         self.assertEqual((stage / ".satori.yml").read_text(encoding="utf-8"),
                          'settings:\n  name: "CodeQL"\n'
                          'test:\n  run:\n    - "%s scan --json ."\n' % replay)
@@ -369,10 +366,10 @@ class SynchronizeTest(StateCase):
         # what Satori ran: the proven report, replayed
         self.assertTrue(os.path.basename(fake.staged["stage"]).startswith("codeql-satori-sync-"))
         self.assertFalse(os.path.exists(fake.staged["stage"]))          # the stage is removed afterwards
-        self.assertEqual(fake.staged["files"], [".satori.yml", "codeql-jsspector-compat", "report.json"])
+        self.assertEqual(fake.staged["files"], [".satori.yml", "codeql", "report.json"])
         self.assertIn('  name: "CodeQL"\n', fake.staged["playbook"])
         self.assertEqual(len(fake.staged["commands"]), 1)
-        self.assertTrue(fake.staged["commands"][0].endswith("/codeql-jsspector-compat scan --json ."))
+        self.assertTrue(fake.staged["commands"][0].endswith("/codeql scan --json ."))
         report = fake.staged["report"]
         self.assertEqual([f["fingerprint"] for f in report["findings"]], ["rss1-1", "rss1-2"])
         self.assertEqual([f["file"] for f in report["findings"]], ["src/main.rs", "src/main.rs"])

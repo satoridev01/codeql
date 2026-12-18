@@ -4,7 +4,7 @@
 //!
 //! * `spector` is the adapter contract (`contracts/report.schema.json`): `entry` is the
 //!   structured entry point.
-//! * `json` is what Satori's findings parser reads today (the shape JSSpector prints):
+//! * `json` is what Satori's findings parser reads today (a spector report, recognized by its content):
 //!   `entry` is the readable `GET /route` string, and the structured form moves to
 //!   `entry_point`.
 

@@ -276,7 +276,7 @@ class PassTests(unittest.TestCase):
         self.assertEqual(tags["revision"], REVISION)
         self.assertEqual(tags["security_advisories"], "disabled")
         self.assertIn("dev@project.dev", tags["repository_contact_emails"])
-        self.assertIn("jsspector", execution["playbook"])
+        self.assertIn("/codeql scan --json .", execution["playbook"])
         self.assertIn("--json", execution["playbook"])
         self.assertEqual(execution["replay_mode"], 0o700)
         published = execution["report"]["findings"]
