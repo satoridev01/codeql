@@ -61,6 +61,14 @@ SCAN_SECONDS: Dict[str, float] = {
 }
 #: A typical scan: a language whose scans take this long keeps its repositories' ranking.
 REFERENCE_SCAN_SECONDS = 300.0
+#: A repository is not cloned while the pool is full and fewer than this share of the
+#: repositories like it ranked above the pool's least promising job ...
+CLONE_CHANCE_MIN = 0.05
+#: ... once that many like it were cloned (of the last `PRIORITY_HISTORY`) ...
+PRIORITY_SAMPLES = 30
+PRIORITY_HISTORY = 400
+#: ... except one in this many, which keeps measuring them.
+CLONE_EXPLORE_EVERY = 10
 
 
 @dataclass
@@ -277,6 +285,9 @@ class Pipeline:
         #: language -> the durations of its latest scans, for the cost of a scan in the ranking
         self._scan_seconds: Dict[str, Any] = {}
         self._scan_seconds_lock = threading.Lock()
+        #: likeness (or language) -> the priorities its cloned repositories ranked at
+        self._priorities: Dict[Tuple[Any, ...], Any] = {}
+        self._unlikely = 0
         #: The priority a job needs to enter the scan lane's pool (None while it has room); the
         #: controller sets it to its pool's.
         self.pool_floor: Callable[[], Optional[float]] = lambda: None
@@ -314,6 +325,38 @@ class Pipeline:
                 if self._callback_token:
                     self.secrets.append(self._callback_token)
         return self._callback_token
+
+    @staticmethod
+    def likeness(job: Job) -> Tuple[str, bool, int]:
+        """What a repository's metadata says before it is cloned: its language, whether a
+        framework search found it, and its stars (0, 1-9, 10+)."""
+        stars = job.candidate.stars or 0
+        return (job.language, bool(job.candidate.web_hint), 0 if stars == 0 else 1 if stars < 10 else 2)
+
+    def note_priority(self, job: Job) -> None:
+        """The priority a cloned repository ranked at, for the repositories like it."""
+        group = self.likeness(job)
+        with self._scan_seconds_lock:
+            for key in (group, (group[0],)):
+                self._priorities.setdefault(key, collections.deque(maxlen=PRIORITY_HISTORY)).append(job.priority)
+
+    def entry_chance(self, job: Job, floor: float) -> Optional[float]:
+        """The share of repositories like `job` that ranked above `floor`, once enough of them
+        were cloned (its language's when its own group has too few); None until then."""
+        group = self.likeness(job)
+        with self._scan_seconds_lock:
+            for key in (group, (group[0],)):
+                seen = list(self._priorities.get(key, ()))
+                if len(seen) >= PRIORITY_SAMPLES:
+                    return sum(1 for priority in seen if priority > floor) / len(seen)
+        return None
+
+    def _explore(self, job: Job) -> bool:
+        """One in `CLONE_EXPLORE_EVERY` repositories unlikely to rank is cloned all the same,
+        so what repositories like it are worth keeps being measured."""
+        with self._scan_seconds_lock:
+            self._unlikely += 1
+            return self._unlikely % CLONE_EXPLORE_EVERY == 0
 
     def scan_cost_factor(self, language: str) -> float:
         """How many scans of `language` fit in the time of a typical one, damped (the square
@@ -479,6 +522,15 @@ class Pipeline:
             self.emit("repo_skipped", repository=job.name, stage="discovery", reason="ranked-below-pool",
                       detail="%.2f <= %.2f" % (deferred, floor))
             return False
+        # Ranked before it is cloned: what repositories like it (same language, found by a
+        # framework search or not, as many stars) ranked once cloned says how likely it is to
+        # enter a full pool; one that would most likely be let go is not downloaded for that.
+        if floor is not None and job.name.casefold() not in self.named:
+            chance = self.entry_chance(job, floor)
+            if chance is not None and chance < CLONE_CHANCE_MIN and not self._explore(job):
+                self.emit("repo_skipped", repository=job.name, stage="discovery", reason="unlikely-to-rank",
+                          detail="%.0f%% of repositories like it beat %.2f" % (chance * 100, floor))
+                return False
         if self.client is None or job.language != "Rust":
             # Cargo files say nothing of another language.
             return True
@@ -547,6 +599,7 @@ class Pipeline:
         learned = recipes.family_yield(sorted(job.screened.families), self.class_yields()) * 200
         job.priority = (job.screened.score * 10 + (job.candidate.web_hint or 0) * 2 + min(stars, 50) / 50.0 + learned) \
             * self.scan_cost_factor(job.language)
+        self.note_priority(job)
         self.emit("repo_queued", repository=job.name, language=job.language, frameworks=list(job.manifests.supported), stars=stars,
                   size_kb=cloned.size_kb, pushed_at=job.candidate.pushed_at, license=job.candidate.license,
                   score=job.screened.score, families=sorted(job.screened.families), direct=list(job.screened.direct),

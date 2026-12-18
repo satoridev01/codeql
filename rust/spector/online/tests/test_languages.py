@@ -258,3 +258,35 @@ class SatoriPreflight(unittest.TestCase):
         with self.assertRaises(satori.SatoriError):
             preflight.satori_account(Refused(), wait=0)
         self.assertEqual(Refused.calls, 1, "only a timeout is asked again")
+
+
+class RankBeforeClone(unittest.TestCase):
+    def test_a_repository_unlikely_to_enter_a_full_pool_is_not_cloned_but_some_still_are(self):
+        from rsonline import pipeline as pipeline_module, state
+        from rsonline.discover import RepoCandidate
+        from rsonline.pipeline import Pipeline
+
+        directory = Path(tempfile.mkdtemp())
+        store = state.StateDir(directory / "state")
+        store.acquire()
+        self.addCleanup(store.release)
+        pipeline = Pipeline(Options(scanner="x", out=directory / "state", language="Python,Rust"), store, None,
+                            stop=lambda: False, hard_stop=lambda: False)
+
+        def job(name, stars=0):
+            return pipeline.new_job(RepoCandidate(full_name=name, pushed_at="2026-12-18T00:00:00Z", language="Python", stars=stars))
+
+        for index in range(pipeline_module.PRIORITY_SAMPLES):
+            cloned = job("o/p%d" % index)
+            cloned.priority = float(index)               # Python repositories like it ranked 0..29
+            pipeline.note_priority(cloned)
+        pipeline.pool_floor = lambda: None
+        self.assertTrue(pipeline.precheck(job("o/new-1")), "the pool has room: cloned")
+        pipeline.pool_floor = lambda: 100.0              # none like it beat the floor
+        decisions = [pipeline.precheck(job("o/new-%d" % index)) for index in range(2, 22)]
+        self.assertEqual(decisions.count(True), 2, "one in ten is cloned all the same")
+        pipeline.pool_floor = lambda: 10.0               # 19 of 30 like it beat it
+        self.assertTrue(pipeline.precheck(job("o/new-x")))
+        pipeline.named.add("o/named")
+        pipeline.pool_floor = lambda: 100.0
+        self.assertTrue(pipeline.precheck(job("o/named")), "a named repository is always cloned")
