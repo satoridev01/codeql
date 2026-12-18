@@ -1719,7 +1719,7 @@ impl DockerSandbox {
             if ended {
                 return Err(StageError::Start(format!(
                     "the program exited before it listened:\n{}",
-                    util::tail(&self.logs(), 40)
+                    crate::sandbox::failure_excerpt(&self.logs(), 40)
                 )));
             }
             listening = listening_ports(&table.out());

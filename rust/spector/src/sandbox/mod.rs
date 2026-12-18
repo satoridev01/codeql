@@ -449,6 +449,20 @@ pub fn build_failure(output: &str, exit_code: Option<i32>) -> String {
     text
 }
 
+/// The end of a program's output (`tail` lines), with the lines before it that say what failed
+/// (a traceback's exception, printed first, which a long stack pushes out of the end).
+pub(crate) fn failure_excerpt(output: &str, tail: usize) -> String {
+    let lines: Vec<&str> = output.lines().collect();
+    let end = crate::util::tail(output, tail);
+    let before = &lines[..lines.len().saturating_sub(tail)];
+    let telling = telling_lines(before, 6);
+    if telling.is_empty() {
+        end
+    } else {
+        format!("{}\n…\n{end}", telling.join("\n"))
+    }
+}
+
 /// Up to `limit` lines of a tool's output that say what failed: a command not found, npm's
 /// `ERR!`, an error, an exception, a missing file or module; in their order, without repeats.
 fn telling_lines<'a>(lines: &[&'a str], limit: usize) -> Vec<&'a str> {
@@ -665,6 +679,15 @@ pub fn credentials_in(listing: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_start_failure_keeps_the_exception_a_long_traceback_pushed_out() {
+        let output = "/app/config/application.rb:12:in `<main>': uninitialized constant Foo (NameError)\n".to_string()
+            + &"\tfrom /app/vendor/bundle/ruby/3.3.0/gems/railties/lib/rails/command.rb:63:in `invoke'\n".repeat(60);
+        let excerpt = super::failure_excerpt(&output, 40);
+        assert!(excerpt.starts_with("/app/config/application.rb:12") && excerpt.contains("(NameError)"), "{excerpt}");
+        assert_eq!(super::failure_excerpt("short\noutput", 40), "short\noutput");
+    }
+
     #[test]
     fn a_failure_says_what_was_not_found_above_a_tool_banner() {
         let output = "> nest build\n\nsh: 1: nest: not found\n┌──────────┐\n│  Update available 5.22.0 -> 8.0.0  │\n".to_string() + &"│ line │\n".repeat(30);
