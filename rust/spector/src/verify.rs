@@ -668,7 +668,35 @@ fn run_group_steps(
         // reads the handler and suggests the request that reaches it (method, route, where the
         // input goes); it suggests only, and the attack and the oracles decide as for any other.
         let recovered: Option<Candidate>;
-        let candidate: &Candidate = if candidate.entry.kind == "request" && candidate.entry.route.is_none() {
+        let by_convention = (candidate.entry.kind == "request" && candidate.entry.route.is_none())
+            .then(|| {
+                crate::conventions::route(root, &candidate.source.file, candidate.source.line)
+                    .or_else(|| crate::conventions::route(root, &candidate.sink.file, candidate.sink.line))
+            })
+            .flatten();
+        let candidate: &Candidate = if let Some((method, route)) = by_convention {
+            // The route the framework declares next to the handler: no model needed.
+            let mut shaped = candidate.clone();
+            shaped.entry.kind = "http".to_string();
+            shaped.entry.method = Some(method.clone());
+            shaped.entry.route = Some(route.clone());
+            shaped.entry.file = Some(candidate.source.file.clone());
+            if let Some(plan) = shaped.input.as_mut() {
+                // An input named in the route's template goes in the path.
+                if let Some(name) = plan.names.first() {
+                    if [format!("{{{name}}}"), format!("<{name}>"), format!(":{name}"), format!(":{name}>")].iter().any(|form| route.contains(form.as_str()))
+                        || route.contains(&format!(":{name}>"))
+                        || route.split('/').any(|segment| segment.starts_with('<') && segment.ends_with(&format!(":{name}>")))
+                    {
+                        plan.location = crate::model::InputLocation::Path;
+                    }
+                }
+            }
+            progress.debug(format!("the route by its framework's declaration: {method} {route}"));
+            steps.entry(*index).or_default().push("convention-route");
+            recovered = Some(shaped);
+            recovered.as_ref().unwrap_or(candidate)
+        } else if candidate.entry.kind == "request" && candidate.entry.route.is_none() {
             steps.entry(*index).or_default().push("model-request");
             let suggested = options
                 .fix

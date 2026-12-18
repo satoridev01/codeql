@@ -241,6 +241,179 @@ fn dotnet(base: &Path) -> Option<BuildPlan> {
     ))
 }
 
+/// The first string literal of `text` (single, double or back quotes).
+fn first_literal(text: &str) -> Option<String> {
+    let start = text.find(['"', '\'', '`'])?;
+    let quote = text[start..].chars().next()?;
+    let rest = &text[start + 1..];
+    Some(rest[..rest.find(quote)?].to_string())
+}
+
+/// The HTTP method a registration's word names (`get`, `PostMapping`, `MapPut`, `HttpDelete`).
+fn method_of(word: &str) -> Option<&'static str> {
+    let lower = word.to_ascii_lowercase();
+    ["get", "post", "put", "patch", "delete"].into_iter().find(|method| lower == *method || lower.contains(method)).map(|method| match method {
+        "get" => "GET",
+        "post" => "POST",
+        "put" => "PUT",
+        "patch" => "PATCH",
+        _ => "DELETE",
+    })
+}
+
+fn join_route(prefix: &str, path: &str) -> String {
+    let joined = format!("{}/{}", prefix.trim_end_matches('/'), path.trim_start_matches('/'));
+    let joined = if joined.starts_with('/') { joined } else { format!("/{joined}") };
+    if joined.len() > 1 { joined.trim_end_matches('/').to_string() } else { joined }
+}
+
+/// The route of the handler that holds `line` of `file`, by its framework's own declaration
+/// next to it: (method, route). `None` when the declaration is not where the convention puts it,
+/// for the model to recover.
+pub fn route(root: &Path, file: &str, line: usize) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(root.join(file)).ok()?;
+    let lines: Vec<&str> = text.lines().collect();
+    let index = line.checked_sub(1).filter(|index| *index < lines.len())?;
+    let extension = file.rsplit('.').next().unwrap_or_default();
+    match extension {
+        "py" => python_route(&lines, index),
+        "js" | "mjs" | "cjs" | "ts" | "mts" => express_route(&lines, index),
+        "java" | "kt" => spring_route(root, &lines, index),
+        "rb" => sinatra_route(&lines, index),
+        "cs" => aspnet_route(&lines, index),
+        _ => None,
+    }
+}
+
+fn indentation(line: &str) -> usize {
+    line.chars().take_while(|c| c.is_whitespace()).count()
+}
+
+fn python_route(lines: &[&str], index: usize) -> Option<(String, String)> {
+    // The enclosing function: the nearest `def` above, less indented than the line.
+    let own = indentation(lines[index]);
+    let def = (0..=index).rev().find(|at| {
+        let trimmed = lines[*at].trim_start();
+        (trimmed.starts_with("def ") || trimmed.starts_with("async def ")) && (indentation(lines[*at]) < own || *at == index)
+    })?;
+    let mut at = def;
+    while at > 0 {
+        at -= 1;
+        let decorator = lines[at].trim();
+        if !decorator.starts_with('@') {
+            break;
+        }
+        // `@app.route("/x", methods=["POST"])`, `@router.get("/x")`, `@bp.post("/x")`
+        let call = decorator.trim_start_matches('@');
+        let Some((target, rest)) = call.split_once('(') else { continue };
+        let word = target.rsplit('.').next().unwrap_or_default();
+        if !(word == "route" || method_of(word).is_some() && ["get", "post", "put", "patch", "delete"].contains(&word)) {
+            continue;
+        }
+        let path = first_literal(rest)?;
+        let method = if word == "route" {
+            rest.split("methods").nth(1).and_then(first_literal).and_then(|method| method_of(&method)).unwrap_or("GET")
+        } else {
+            method_of(word)?
+        };
+        // A prefix the same file gives its router or blueprint.
+        let prefix = lines
+            .iter()
+            .find_map(|line| ["prefix=", "url_prefix="].iter().find_map(|key| line.split(key).nth(1).and_then(first_literal)))
+            .unwrap_or_default();
+        return Some((method.to_string(), join_route(&prefix, &path)));
+    }
+    None
+}
+
+fn express_route(lines: &[&str], index: usize) -> Option<(String, String)> {
+    // The nearest registration above (or on) the line: `app.get('/x', …`, `router.post("/x", …`.
+    (0..=index).rev().take(200).find_map(|at| {
+        let line = lines[at];
+        let (head, rest) = line.split_once('(')?;
+        let word = head.trim().rsplit('.').next()?;
+        let method = if word == "all" { "GET" } else { method_of(word).filter(|_| ["get", "post", "put", "patch", "delete"].contains(&word))? };
+        let receiver = head.trim().rsplit_once('.')?.0.trim();
+        if receiver.is_empty() || receiver.contains(' ') {
+            return None;
+        }
+        let path = first_literal(rest).filter(|path| path.starts_with('/'))?;
+        Some((method.to_string(), path))
+    })
+}
+
+fn spring_route(root: &Path, lines: &[&str], index: usize) -> Option<(String, String)> {
+    let mapping = |line: &str| -> Option<(Option<&'static str>, String)> {
+        let line = line.trim();
+        let annotation = line.strip_prefix('@')?;
+        let (name, rest) = annotation.split_once('(').unwrap_or((annotation, ""));
+        if !name.ends_with("Mapping") {
+            return None;
+        }
+        let method = if name == "RequestMapping" { rest.split("RequestMethod.").nth(1).and_then(|method| method_of(method.split(|c: char| !c.is_alphabetic()).next()?)) } else { method_of(name) };
+        Some((method, first_literal(rest).unwrap_or_default()))
+    };
+    // The method's mapping: the nearest annotation above the line.
+    let (at, method, path) = (0..=index).rev().take(120).find_map(|at| mapping(lines[at]).map(|(method, path)| (at, method, path)))?;
+    // The class's mapping, above the class declaration that precedes the method's.
+    let class_prefix = (0..at)
+        .rev()
+        .find(|line| lines[*line].contains(" class ") || lines[*line].trim_start().starts_with("class "))
+        .and_then(|class| (0..class).rev().take(10).find_map(|line| mapping(lines[line]).map(|(_, path)| path)))
+        .unwrap_or_default();
+    let context = ["src/main/resources/application.properties", "src/main/resources/application.yml", "src/main/resources/application.yaml"]
+        .iter()
+        .filter_map(|file| std::fs::read_to_string(root.join(file)).ok())
+        .flat_map(|text| text.lines().map(str::to_string).collect::<Vec<_>>())
+        .find_map(|line| {
+            let line = line.trim();
+            (line.starts_with("server.servlet.context-path") || line.starts_with("context-path:")).then(|| line.split(['=', ':']).nth(1).map(|value| value.trim().trim_matches(['"', '\'']).to_string()))?
+        })
+        .unwrap_or_default();
+    Some((method.unwrap_or("GET").to_string(), join_route(&join_route(&context, &class_prefix), &path)))
+}
+
+fn sinatra_route(lines: &[&str], index: usize) -> Option<(String, String)> {
+    (0..=index).rev().take(200).find_map(|at| {
+        let line = lines[at].trim_start();
+        let (word, rest) = line.split_once([' ', '('])?;
+        let method = method_of(word).filter(|_| ["get", "post", "put", "patch", "delete"].contains(&word))?;
+        let path = first_literal(rest).filter(|path| path.starts_with('/'))?;
+        (line.ends_with(" do") || line.contains(" do |") || line.contains('{')).then(|| (method.to_string(), path))
+    })
+}
+
+fn aspnet_route(lines: &[&str], index: usize) -> Option<(String, String)> {
+    // A minimal API: `app.MapGet("/x", …` on or above the line.
+    let minimal = (0..=index).rev().take(120).find_map(|at| {
+        let line = lines[at];
+        let start = line.find(".Map")?;
+        let (word, rest) = line[start + 4..].split_once('(')?;
+        let method = method_of(word).filter(|_| ["Get", "Post", "Put", "Patch", "Delete"].contains(&word))?;
+        Some((method.to_string(), first_literal(rest)?))
+    });
+    if minimal.is_some() {
+        return minimal.map(|(method, path)| (method, join_route("", &path)));
+    }
+    // A controller: `[HttpGet("x")]` above the action, `[Route("api/[controller]")]` above the class.
+    let (at, method, path) = (0..=index).rev().take(120).find_map(|at| {
+        let line = lines[at].trim();
+        let inner = line.strip_prefix("[Http")?;
+        let (word, rest) = inner.split_once(['(', ']'])?;
+        Some((at, method_of(word)?, first_literal(rest).unwrap_or_default()))
+    })?;
+    let class = (0..at).rev().find(|line| lines[*line].contains(" class "))?;
+    let controller = lines[class].split(" class ").nth(1)?.split(|c: char| !c.is_alphanumeric() && c != '_').next()?.trim_end_matches("Controller").to_string();
+    let prefix = (0..class)
+        .rev()
+        .take(10)
+        .find_map(|line| lines[line].trim().strip_prefix("[Route(").and_then(first_literal))
+        .unwrap_or_default()
+        .replace("[controller]", &controller);
+    let full = if path.starts_with('/') { path } else { join_route(&prefix, &path) };
+    Some((method.to_string(), join_route("", &full)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,7 +460,23 @@ mod tests {
         write(&rb_root, "app.rb", "require 'sinatra'\n");
         assert_eq!(plan(&rb_root, Language::Ruby, &["app.rb".to_string()]).unwrap().start, "bundle exec ruby app.rb -o 0.0.0.0 -p 8080");
 
-        for directory in [root, flask_root, java_root, cs_root, rb_root] {
+        let routes_root = crate::util::temp_dir("spector-conventions-routes").unwrap();
+        write(&routes_root, "views.py", "from fastapi import APIRouter\nrouter = APIRouter(prefix=\"/api\")\n\n@router.post(\"/files/{name}\")\ndef read(name: str):\n    return open(name).read()\n");
+        assert_eq!(route(&routes_root, "views.py", 6), Some(("POST".to_string(), "/api/files/{name}".to_string())));
+        write(&routes_root, "flask_app.py", "@app.route('/ping', methods=['POST'])\ndef ping():\n    host = request.form['host']\n    os.system('ping ' + host)\n");
+        assert_eq!(route(&routes_root, "flask_app.py", 4), Some(("POST".to_string(), "/ping".to_string())));
+        write(&routes_root, "server.js", "app.get('/files', (req, res) => {\n  res.send(fs.readFileSync(req.query.name));\n});\n");
+        assert_eq!(route(&routes_root, "server.js", 2), Some(("GET".to_string(), "/files".to_string())));
+        write(&routes_root, "src/main/resources/application.properties", "server.servlet.context-path=/app\n");
+        write(&routes_root, "Files.java", "@RestController\n@RequestMapping(\"/api/file\")\npublic class Files {\n  @GetMapping(\"/download\")\n  public String get(@RequestParam String name) {\n    return read(name);\n  }\n}\n");
+        assert_eq!(route(&routes_root, "Files.java", 6), Some(("GET".to_string(), "/app/api/file/download".to_string())));
+        write(&routes_root, "app.rb", "get '/files' do\n  File.read(params[:name])\nend\n");
+        assert_eq!(route(&routes_root, "app.rb", 2), Some(("GET".to_string(), "/files".to_string())));
+        write(&routes_root, "DocsController.cs", "[Route(\"api/[controller]\")]\npublic class DocsController : ControllerBase\n{\n    [HttpGet(\"read\")]\n    public IActionResult Read([FromQuery] string path)\n    {\n        return Ok(System.IO.File.ReadAllText(path));\n    }\n}\n");
+        assert_eq!(route(&routes_root, "DocsController.cs", 7), Some(("GET".to_string(), "/api/Docs/read".to_string())));
+        write(&routes_root, "Program.cs", "app.MapPost(\"/ping\", (string host) =>\n{\n    Process.Start(\"sh\", host);\n});\n");
+        assert_eq!(route(&routes_root, "Program.cs", 3), Some(("POST".to_string(), "/ping".to_string())));
+        for directory in [root, flask_root, java_root, cs_root, rb_root, routes_root] {
             let _ = std::fs::remove_dir_all(directory);
         }
     }
