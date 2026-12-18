@@ -215,10 +215,32 @@ fn verify_with(
                 sink_files.sort();
                 sink_files.dedup();
                 let language = options.language.unwrap_or_else(|| crate::language::Language::detect(root));
+                // A planned language's programs: the directory each candidate's code belongs to
+                // (a repository of several apps, as a training one's labs, has one per app), the
+                // first `MAX_PROGRAMS` of them in the candidates' rank, each planned for its files.
+                let program_of = |candidate: &Candidate| crate::conventions::program_of(root, language, &candidate.sink.file).unwrap_or_default();
+                let mut programs: Vec<String> = Vec::new();
+                for index in &drivable {
+                    let program = program_of(&file.candidates[*index]);
+                    if !programs.contains(&program) {
+                        programs.push(program);
+                    }
+                }
                 let launch_of = |candidate: &Candidate| match language {
                     crate::language::Language::Go => crate::project::go_launch_for(root, &candidate.sink.file),
                     crate::language::Language::Rust => workspace.launch_for(root, &candidate.sink.file),
-                    other => planned_launch(root, other, &sink_files, repository_of(file), options),
+                    other => {
+                        let program = program_of(candidate);
+                        if programs.iter().position(|known| *known == program).is_some_and(|at| at >= MAX_PROGRAMS) {
+                            return Err(format!(
+                                "not attempted: the repository's first {MAX_PROGRAMS} programs (by their findings' rank) were built, and this finding is in another (`{}`)",
+                                if program.is_empty() { "." } else { program.as_str() }
+                            ));
+                        }
+                        let files: Vec<String> =
+                            sink_files.iter().filter(|path| crate::conventions::program_of(root, other, path).unwrap_or_default() == program).cloned().collect();
+                        planned_launch(root, other, &files, &program, repository_of(file), options)
+                    }
                 };
                 for index in drivable {
                     match launch_of(&file.candidates[index]) {
@@ -316,16 +338,28 @@ fn planned_launch(
     root: &Path,
     language: crate::language::Language,
     files: &[String],
+    program: &str,
     repository: Option<&str>,
     options: &VerifyOptions,
 ) -> Result<Launch, String> {
-    static PLANNED: std::sync::OnceLock<Result<Launch, String>> = std::sync::OnceLock::new();
-    PLANNED
-        .get_or_init(|| {
-            // The plan an earlier run built and started this repository's program with first;
-            // then the stack's convention; the model plans only where none fits.
+    // Planned once per program directory of the repository (a training repository holds an app
+    // per lab), each for the findings' files in it.
+    static PLANNED: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, Result<Launch, String>>>> = std::sync::OnceLock::new();
+    let cache = PLANNED.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Some(known) = cache.lock().ok().and_then(|known| known.get(program).cloned()) {
+        return known;
+    }
+    let planned = (|| {
+            // The plan an earlier run built and started this repository's program with first
+            // (when it is this program's); then the stack's convention; the model plans only
+            // where none fits.
             let book = crate::learned::build_book();
-            let learned = crate::learned::learned_build(book.as_deref(), language.codeql(), repository, &crate::learned::manifests(root), files);
+            let same_program = |plan: &crate::build_agent::BuildPlan| {
+                let workdir = plan.workdir.trim_start_matches("./").trim_end_matches('/');
+                (workdir == "." && program.is_empty()) || workdir == program
+            };
+            let learned = crate::learned::learned_build(book.as_deref(), language.codeql(), repository, &crate::learned::manifests(root), files)
+                .filter(same_program);
             let plan = match learned.or_else(|| crate::conventions::plan(root, language, files)) {
                 Some(plan) => {
                     let how = if plan.learned { "as an earlier run started this repository's program" } else { "by convention" };
@@ -354,9 +388,15 @@ fn planned_launch(
                 has_lockfile: false,
                 plan: Some(plan),
             })
-        })
-        .clone()
+        })();
+    if let Ok(mut known) = cache.lock() {
+        known.insert(program.to_string(), planned.clone());
+    }
+    planned
 }
+
+/// The most programs of one repository planned, built and started in a verification.
+const MAX_PROGRAMS: usize = 3;
 
 /// The plan to build and start the program with after `plan` did not, having printed `printed`:
 /// a learned plan falls through to what the program would have had without the book (its

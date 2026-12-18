@@ -17,14 +17,7 @@ const SKIPPED: &[&str] = &["node_modules", ".venv", "venv", "vendor", "target", 
 /// The plan by convention for the program that holds `files` (the findings' files), in the
 /// language the scan analyzed; `None` when no convention fits.
 pub fn plan(root: &Path, language: Language, files: &[String]) -> Option<BuildPlan> {
-    let manifests: &[&str] = match language {
-        Language::JavaScript => &["package.json"],
-        Language::Python => &["requirements.txt", "pyproject.toml", "Pipfile", "setup.py", "manage.py"],
-        Language::Java => &["pom.xml", "build.gradle", "build.gradle.kts"],
-        Language::Ruby => &["Gemfile"],
-        Language::CSharp => &[".csproj"],
-        _ => return None,
-    };
+    let manifests = manifests_of(language)?;
     let directory = program_directory(root, manifests, files);
     let base = root.join(&directory);
     let mut plan = match language {
@@ -37,6 +30,26 @@ pub fn plan(root: &Path, language: Language, files: &[String]) -> Option<BuildPl
     };
     plan.workdir = if directory.is_empty() { ".".to_string() } else { directory };
     Some(run_in_workdir(plan))
+}
+
+/// The manifests that mark a program's directory in `language`; `None` for a language built
+/// without a plan (Rust, Go).
+fn manifests_of(language: Language) -> Option<&'static [&'static str]> {
+    Some(match language {
+        Language::JavaScript => &["package.json"],
+        Language::Python => &["requirements.txt", "pyproject.toml", "Pipfile", "setup.py", "manage.py"],
+        Language::Java => &["pom.xml", "build.gradle", "build.gradle.kts"],
+        Language::Ruby => &["Gemfile"],
+        Language::CSharp => &[".csproj"],
+        _ => return None,
+    })
+}
+
+/// The directory of the program the code of `file` belongs to (`""` for the repository's root):
+/// the nearest one above it that holds a manifest of `language`. `None` for a language built
+/// without a plan.
+pub fn program_of(root: &Path, language: Language, file: &str) -> Option<String> {
+    Some(program_directory(root, manifests_of(language)?, &[file.to_string()]))
 }
 
 /// A convention's commands are written for its program's directory; a plan's fetch and build
@@ -1029,6 +1042,21 @@ mod tests {
         for directory in [wrapped, multi, plain] {
             let _ = std::fs::remove_dir_all(directory);
         }
+
+        // A repository of several apps (pygoat: Django at the root, a Flask app per lab): each
+        // finding belongs to the app whose manifest is nearest above it.
+        let labs = crate::util::temp_dir("spector-conventions-labs").unwrap();
+        write(&labs, "manage.py", "execute_from_command_line()\n");
+        write(&labs, "requirements.txt", "Django\n");
+        write(&labs, "introduction/views.py", "def a(request): pass\n");
+        write(&labs, "dockerized_labs/yaml_lab/requirements.txt", "flask\n");
+        write(&labs, "dockerized_labs/yaml_lab/app.py", "from flask import Flask\napp = Flask(__name__)\n");
+        assert_eq!(program_of(&labs, Language::Python, "introduction/views.py").as_deref(), Some(""));
+        assert_eq!(program_of(&labs, Language::Python, "dockerized_labs/yaml_lab/app.py").as_deref(), Some("dockerized_labs/yaml_lab"));
+        let lab = plan(&labs, Language::Python, &["dockerized_labs/yaml_lab/app.py".to_string()]).unwrap();
+        assert!(lab.workdir == "dockerized_labs/yaml_lab" && lab.start.contains("flask --app app"), "{lab:?}");
+        assert_eq!(program_of(&labs, Language::Rust, "src/main.rs"), None);
+        let _ = std::fs::remove_dir_all(labs);
 
         let rb_root = crate::util::temp_dir("spector-conventions-rb").unwrap();
         write(&rb_root, "Gemfile", "gem 'sinatra'\n");
