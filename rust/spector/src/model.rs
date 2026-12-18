@@ -346,7 +346,10 @@ pub struct Exploitation {
     /// `spring-configured-user`, `django-superuser`, `identity-register`, `identity-api`,
     /// `seeded-token`, `written-token`, `re-encode`, `placeholder-relocation`, `repair-fields`,
     /// `configuration-switch`) and the kind of change a model suggested (`model-hint`, with
-    /// `hint:route`, `hint:method`, `hint:location`, `hint:name`, `hint:siblings`, `hint:setup`).
+    /// `hint:route`, `hint:method`, `hint:location`, `hint:name`, `hint:siblings`, `hint:setup`),
+    /// and what the books of earlier runs of the repository gave (`learned-start`: the remedies
+    /// its program listened with; `learned-request`: a request shape that verified a finding of
+    /// the same handler; `learned-signin`: the sign-in flow that opened its sessions).
     /// Structure only: what the engine learns its exploit recipes from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enabled_by: Vec<String>,
@@ -477,4 +480,14 @@ pub struct Report {
     /// The plan a planned program listened with, for the controller's build book.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_build: Option<crate::learned::StartedBuild>,
+    /// The start remedies each program listened with, for the build book.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub start_remedies: Vec<crate::learned::StartedWith>,
+    /// The request shapes that verified findings of handlers whose route the source did not say,
+    /// for the request book.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_shapes: Vec<crate::learned::LearnedRequest>,
+    /// How sessions were opened, for the request book: names, never a password or a token.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signin_flows: Vec<crate::signin::Flow>,
 }

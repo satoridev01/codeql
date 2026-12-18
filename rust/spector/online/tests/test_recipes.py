@@ -201,6 +201,103 @@ class LearnedBookTest(unittest.TestCase):
         self.assertEqual(recipes.record_build(book, started(plan), "o/other"), "learned")
         self.assertIn("o/other|python|.", json.loads(book.read_text())["builds"])
 
+    def test_only_the_remedies_a_program_listened_with_are_kept_and_counted_per_program(self):
+        book = recipes.build_book_path(self.book)
+        remedies = {"args": ["serve", "--port", "8080", "--jwt-secret", "spector-regenerate:hex:64"],
+                    "env": {"DASHBOARD_URL": "http://127.0.0.1:9", "APP_SECRET": "spector-regenerate:text:12"},
+                    "workdir": "", "files": [{"path": "config.toml", "example": "config.example.toml"}], "writable": ["/data"]}
+
+        def started(remedies, **changes):
+            return dict({"language": "rust", "program": ".#app", "remedies": remedies, "learned": False, "listened": True}, **changes)
+
+        # Nothing of a start that failed, nothing of the wrong shape, nothing a start did not need.
+        self.assertIsNone(recipes.record_start(book, started(remedies, listened=False), "o/app"))
+        self.assertIsNone(recipes.record_start(book, started(dict(remedies, args="serve")), "o/app"))
+        self.assertIsNone(recipes.record_start(book, started({}), "o/app"))
+        self.assertIsNone(recipes.record_start(book, dict(started(remedies), program=""), "o/app"))
+        self.assertFalse(book.exists(), "no remedy of a start that failed is ever recorded")
+
+        self.assertEqual(recipes.record_start(book, started(remedies), "O/App"), "learned")
+        self.assertEqual(recipes.record_start(book, started(remedies, learned=True), "o/app"), "counted")
+        written = json.loads(book.read_text())
+        self.assertEqual(written["builds"], {}, "the plans' section is kept beside")
+        entry = written["starts"]["o/app|rust|.#app"]
+        self.assertEqual((entry["started"], entry["reused"], entry["remedies"]), (2, 1, remedies))
+        # A secret's value that slipped through is written as its shape, never as it was.
+        leaked = dict(remedies, env={"DASHBOARD_URL": "http://127.0.0.1:9", "APP_SECRET": "hunter2hunter2"},
+                      args=["serve", "--token", "abcdef123456", "--api-key=zzz999"])
+        self.assertEqual(recipes.record_start(book, started(leaked), "o/leak"), "learned")
+        kept = json.loads(book.read_text())["starts"]["o/leak|rust|.#app"]["remedies"]
+        self.assertNotIn("hunter2", json.dumps(kept))
+        self.assertEqual(kept["env"]["APP_SECRET"], "spector-regenerate:text:14")
+        self.assertEqual(kept["args"], ["serve", "--token", "spector-regenerate:text:12", "--api-key=spector-regenerate:text:6"])
+        # Other remedies that started it replace them; the book's that did not start it are dropped.
+        other = {"args": ["run"]}
+        self.assertEqual(recipes.record_start(book, started(other, instead_of=remedies), "o/app"), "replaced")
+        self.assertEqual(recipes.record_start(book, started({}, instead_of=other), "o/app"), "dropped")
+        self.assertNotIn("o/app|rust|.#app", json.loads(book.read_text())["starts"])
+        self.assertIsNone(recipes.record_start(book, started({}, instead_of=other), "o/app"), "nothing left to drop")
+
+    def test_only_request_shapes_of_verified_findings_are_kept_per_handler(self):
+        book = recipes.request_book_path(self.book)
+        self.assertEqual(book.name, "learned-requests.json")
+        shape = {"method": "POST", "route": "/api/items/{INPUT}/fetch", "location": "path", "name": "item_id",
+                 "siblings": {"kind": "image"}, "setup": [{"method": "POST", "route": "/api/items", "json": None}], "encoding": None}
+
+        def item(fingerprint, via="model-hint", **changes):
+            return dict({"fingerprint": fingerprint, "class": "ssrf", "language": "python", "file": "app/views.py", "function": None,
+                         "lines": [40, 44], "input": "item_id", "shape": shape, "via": via,
+                         "declared": {"file": "app/views.py", "line": 5, "text": "@api.route('/items/<int:item_id>/fetch')",
+                                      "pattern": "@api.route('…')"}}, **changes)
+
+        # A shape of a finding the report does not say verified, of another source, or of no shape.
+        kept = recipes.record_requests(book, [item("rss1-b"), item("rss1-a", via="guess"), item("rss1-a", shape={"route": "http://x/"})],
+                                       "o/app", ["rss1-a"])
+        self.assertEqual(kept, [])
+        self.assertFalse(book.exists())
+        kept = recipes.record_requests(book, [item("rss1-a")], "O/App", ["rss1-a"])
+        self.assertEqual([change for change, _ in kept], ["learned", "route"])
+        kept = recipes.record_requests(book, [item("rss1-a", via="learned-request", lines=[43, 47])], "o/app", ["rss1-a"])
+        self.assertEqual([change for change, _ in kept], ["counted"], "the book's shape verified again; the route line is known")
+        written = json.loads(book.read_text())
+        [entry] = written["requests"].values()
+        self.assertEqual((entry["repository"], entry["verified"], entry["reused"], entry["lines"]), ("o/app", 2, 1, [43, 47]))
+        self.assertEqual(entry["shape"], shape)
+        [route] = written["routes"].values()
+        self.assertEqual((route["language"], route["pattern"], route["extension"], route["route"]),
+                         ("python", "@api.route('…')", "py", "/api/items/{INPUT}/fetch"))
+        self.assertNotIn("o/app", json.dumps(route), "the repositories a route line came from are counted, not named")
+        # A convention's route needs no evidence for the conventions.
+        recipes.record_requests(book, [item("rss1-c", via="convention-route", input="url")], "o/app", ["rss1-c"])
+        self.assertEqual(len(json.loads(book.read_text())["routes"]), 1)
+        self.assertEqual(len(json.loads(book.read_text())["requests"]), 2)
+
+    def test_sign_in_flows_are_kept_by_name_per_repository_and_framework(self):
+        book = recipes.request_book_path(self.book)
+        flow = {"framework": "django", "operator": "django-superuser", "account": "known",
+                "login": {"method": "POST", "path": "/admin/login/", "fields": ["username", "password"], "json": False},
+                "created_by": {"method": "RUN", "path": "manage.py createsuperuser"},
+                "csrf": "field:csrfmiddlewaretoken", "session": ["cookie:sessionid", "header:X-CSRFToken"]}
+        self.assertEqual([change for change, _ in recipes.record_signins(book, [flow, {"operator": "x", "account": "stolen"}], "o/a")],
+                         ["learned"])
+        self.assertEqual([change for change, _ in recipes.record_signins(book, [flow], "o/a")], ["counted"])
+        recipes.record_signins(book, [flow], "o/b")
+        # Whatever is not a name is not written: a cookie's or a header's value, a password.
+        leaky = dict(flow, session=["cookie:sessionid=s3cr3t", "header:Authorization"], csrf="field:x=Tq7Zk9", password="hunter2",
+                     identity="admin", login=dict(flow["login"], fields=["username", "password=hunter2"]))
+        recipes.record_signins(book, [leaky], "o/c")
+        written = json.loads(book.read_text())
+        text = json.dumps(written)
+        for secret in ("s3cr3t", "hunter2", "Tq7Zk9"):
+            self.assertNotIn(secret, text)
+        own = written["signins"]["o/a|%s" % recipes.flow_key(flow)]
+        self.assertEqual((own["opened"], own["framework"], own["flow"]["session"]), (2, "django", ["cookie:sessionid", "header:X-CSRFToken"]))
+        shared = written["frameworks"]["django|%s" % recipes.flow_key(flow)]
+        self.assertEqual((shared["opened"], len(shared["repositories"])), (3, 2))
+        self.assertNotIn("o/a", json.dumps(shared), "repositories are counted, not named")
+        stripped = written["signins"]["o/c|%s" % recipes.flow_key(recipes.signin_flow(leaky))]["flow"]
+        self.assertEqual((stripped["session"], stripped.get("csrf"), stripped.get("login")), (["header:Authorization"], None, None))
+
     def test_what_verifies_is_learned_from_the_history(self):
         events = ([{"type": "finding", "class": "xss", "outcome": "verified"}] * 4
                   + [{"type": "finding", "class": "xss", "outcome": "not-reproduced"}] * 6

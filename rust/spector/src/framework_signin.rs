@@ -271,7 +271,7 @@ fn spring(root: &Path, program_dir: &str, env: &[(String, String)]) -> Option<(P
         fields: vec![field(&username_field), field(&password_field)],
         ..Step::default()
     };
-    let plan = Plan { login, accounts, basic: true, token_page: Some(page_path), ..Plan::default() };
+    let plan = Plan { login, accounts, basic: true, token_page: Some(page_path), framework: "spring".to_string(), ..Plan::default() };
     Some((plan, seeds))
 }
 
@@ -438,7 +438,7 @@ fn django(root: &Path, program_dir: &str) -> Option<Plan> {
         operator: "django-superuser".to_string(),
         provision: Some(Provision { dir, required }),
     };
-    Some(Plan { login, also: steps, accounts: vec![superuser], token, ..Plan::default() })
+    Some(Plan { login, also: steps, accounts: vec![superuser], token, framework: "django".to_string(), ..Plan::default() })
 }
 
 // ---------------------------------------------------------------- ASP.NET Core Identity
@@ -514,6 +514,7 @@ fn identity(root: &Path, program_dir: &str) -> Option<Plan> {
             also: vec![json(under(&prefix, "/login?useCookies=true"))],
             operator: "identity-api".to_string(),
             notes,
+            framework: "aspnet-identity".to_string(),
             ..Plan::default()
         });
     }
@@ -533,6 +534,7 @@ fn identity(root: &Path, program_dir: &str) -> Option<Plan> {
         operator: "identity-register".to_string(),
         token_page: Some(manage),
         confirm: confirmation.then(|| "ConfirmEmail".to_string()),
+        framework: "aspnet-identity".to_string(),
         ..Plan::default()
     })
 }

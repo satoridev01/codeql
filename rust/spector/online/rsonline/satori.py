@@ -393,15 +393,21 @@ def rated_finding(finding: Mapping[str, Any]) -> Dict[str, Any]:
     return rated
 
 
+#: What a verify report carries for the engine's own books, never for Satori.
+ENGINE_ONLY = ("started_build", "start_remedies", "request_shapes", "signin_flows")
+
+
 def sync_report(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any]],
                 checkout: Optional[util.PathLike]) -> Dict[str, Any]:
     """The report Satori ingests: the scan's document with only the given findings, which
     must all be approved (`approved_findings`), each with its CVSS line, and with every
     checkout path made relative. The host's `scan_root` and `root`, and the plan the program
-    was built with (`started_build`, for the engine's build book), are left out; everything
-    else, each finding's review included, is kept as it is. The arguments are not modified."""
+    was built with (`started_build`, for the engine's build book; and the remedies it listened
+    with, the request shapes and the sign-in flows of the request book: `ENGINE_ONLY`), are left
+    out; everything else, each finding's review included, is kept as it is. The arguments are
+    not modified."""
     report: Dict[str, Any] = {key: value for key, value in document.items()
-                              if key not in ("findings", "scan_root", "root", "started_build")}
+                              if key not in ("findings", "scan_root", "root") + ENGINE_ONLY}
     report["findings"] = [rated_finding(finding) for finding in approved_findings(findings)]
     if checkout is not None:
         report = _relativize(report, checkout_prefixes(checkout))

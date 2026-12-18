@@ -167,8 +167,10 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
         );
     }
 
-    // The plan a planned program listened with, for the build book.
+    // The plan a planned program listened with, for the build book; what else this run worked
+    // out (start remedies, request shapes, sign-in flows), for the build and request books.
     let mut started_build = None;
+    let mut worked = crate::learned::Worked::default();
     if !drivable.is_empty() {
         match choose_runtime(options) {
             Ok(runtime) => {
@@ -205,7 +207,7 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
                         }
                         continue;
                     }
-                    let group = run_group(root, file, &launch, &members, &same_vulnerability, runtime, options, progress, &mut notes, &mut started_build);
+                    let group = run_group(root, file, &launch, &members, &same_vulnerability, runtime, options, progress, &mut notes, &mut started_build, &mut worked);
                     stop = options.until_first && group.values().any(|verdict| verdict.exploitation.is_verified());
                     verdicts.extend(group);
                 }
@@ -228,7 +230,17 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
         });
         findings.push(finding(root, candidate.clone(), verdict.exploitation, verdict.fix));
     }
-    Ok(Report { tool: Tool::current(), git: file.git.clone(), complete: file.complete, notes, findings, started_build })
+    Ok(Report {
+        tool: Tool::current(),
+        git: file.git.clone(),
+        complete: file.complete,
+        notes,
+        findings,
+        started_build,
+        start_remedies: worked.starts,
+        request_shapes: worked.requests,
+        signin_flows: worked.signins,
+    })
 }
 
 /// The repository's name (`owner/name`, from the checkout's origin), when the scan recorded one.
@@ -352,7 +364,17 @@ pub fn unverified(root: &Path, file: &CandidateFile) -> Report {
             finding(root, candidate.clone(), Exploitation::skipped(reason), None)
         })
         .collect();
-    Report { tool: Tool::current(), git: file.git.clone(), complete: file.complete, notes: file.notes.clone(), findings, started_build: None }
+    Report {
+        tool: Tool::current(),
+        git: file.git.clone(),
+        complete: file.complete,
+        notes: file.notes.clone(),
+        findings,
+        started_build: None,
+        start_remedies: Vec::new(),
+        request_shapes: Vec::new(),
+        signin_flows: Vec::new(),
+    }
 }
 
 fn not_attempted_after_first() -> Exploitation {
@@ -392,7 +414,11 @@ fn choose_runtime(options: &VerifyOptions) -> Result<Runtime, String> {
 /// through them, enabling the ones that verified. The ledger is how the hourly analysis tells
 /// which model step, in which language, fails and needs its prompt or a recipe. A planned
 /// program's ledger also says which plan started it (`learned-build`, `convention-build`,
-/// `model-build`), and that plan is what the build book learns (`started_build`).
+/// `model-build`), and that plan is what the build book learns (`started_build`); a program
+/// started with the remedies an earlier run started it with says `learned-start`. What else the
+/// group's run worked out goes to `worked`, for the books: the remedies its program listened
+/// with, the request shapes that verified findings and the sign-in flows that opened sessions
+/// (whose own ledger steps, `learned-request` and `learned-signin`, each attack enters).
 #[allow(clippy::too_many_arguments)]
 fn run_group(
     root: &Path,
@@ -405,6 +431,7 @@ fn run_group(
     progress: &Progress,
     notes: &mut Vec<String>,
     started_build: &mut Option<crate::learned::StartedBuild>,
+    worked: &mut crate::learned::Worked,
 ) -> BTreeMap<usize, Verdict> {
     let mut steps: BTreeMap<usize, Vec<&'static str>> = BTreeMap::new();
     if launch.plan.is_some() {
@@ -413,7 +440,7 @@ fn run_group(
         }
     }
     let mut listened: Option<crate::build_agent::BuildPlan> = None;
-    let mut verdicts = run_group_steps(root, file, launch, members, groups, runtime, options, progress, notes, &mut steps, &mut listened);
+    let mut verdicts = run_group_steps(root, file, launch, members, groups, runtime, options, progress, notes, &mut steps, &mut listened, worked);
     if started_build.is_none() && listened.is_some() {
         let language = options.language.unwrap_or_else(|| crate::language::Language::detect(root));
         *started_build = crate::learned::started_build(launch.plan.as_ref(), listened.as_ref(), language.codeql(), crate::learned::manifests(root));
@@ -445,6 +472,7 @@ fn run_group_steps(
     notes: &mut Vec<String>,
     steps: &mut BTreeMap<usize, Vec<&'static str>>,
     listened: &mut Option<crate::build_agent::BuildPlan>,
+    worked: &mut crate::learned::Worked,
 ) -> BTreeMap<usize, Verdict> {
     let mut verdicts = BTreeMap::new();
     let skip_all = |reason: String, verdicts: &mut BTreeMap<usize, Verdict>| {
@@ -730,15 +758,75 @@ fn run_group_steps(
     let switches = crate::switches::find(root, &launch.workspace_dir);
     // The exploit recipes learned from earlier verifications, read once per program.
     let learned_book = crate::learned::book();
-    let signin_plan = framework_signin
+    // What earlier runs of this repository worked out: the remedies this program listened
+    // with (the build book), the request shapes that verified findings of its handlers and the
+    // sign-in flows that opened its sessions (the request book).
+    let repository = repository_of(file);
+    let program = crate::learned::program_key(launch);
+    let request_book = crate::learned::request_book();
+    // What the start remedies set, as it is in effect: what the build book learns when the
+    // program listens. The book's remedies while they are in effect, and those that did not
+    // start the program; the settings they replaced and the token settings they added.
+    let mut in_effect = crate::learned::StartRemedies::default();
+    let mut learned_start: Option<crate::learned::StartRemedies> = None;
+    let mut dropped_start: Option<crate::learned::StartRemedies> = None;
+    let mut replaced_settings: Vec<(String, Option<String>)> = Vec::new();
+    let mut learned_tokens: Vec<String> = Vec::new();
+    let mut start_reported = false;
+    if let Some(remedies) = crate::learned::learned_start(crate::learned::build_book().as_deref(), language.codeql(), repository, &program) {
+        let applied = apply_start_remedies(sandbox.as_mut(), &remedies, root, &provided, &[launch.package.as_str(), launch.bin.as_str()], &mut granted);
+        if !applied.remedies.is_empty() {
+            progress.debug(format!("start remedies an earlier run started the program with: {}", serde_json::to_string(&crate::learned::scrubbed(&applied.remedies)).unwrap_or_default()));
+            notes.push(format!("`{}` was started with the remedies an earlier run of this repository started it with", launch.bin));
+            program_args = applied.remedies.args.clone();
+            for (name, value) in &applied.tokens {
+                if !tokens.iter().any(|(known, _)| known == name) {
+                    tokens.push((name.clone(), value.clone()));
+                    learned_tokens.push(name.clone());
+                }
+            }
+            replaced_settings = applied.replaced;
+            in_effect = applied.remedies.clone();
+            learned_start = Some(applied.remedies);
+        }
+    }
+    let mut signin_plan = framework_signin
         .map(|(plan, _)| plan)
         .or_else(|| crate::signin::plan(&crate::routes::Project::load(root)))
         .or_else(|| crate::signin::devise_plan(root))
         .map(|mut plan| {
             plan.seeded = !accounts.is_empty();
             plan.defaults.extend(crate::signin::source_credentials(&crate::util::rust_sources(root, 3000)));
+            if plan.framework.is_empty() {
+                plan.framework = format!("{}-routes", language.codeql());
+            }
             plan
         });
+    // How an earlier run opened a session: this repository's own flow first, else the one that
+    // opened sessions most often for programs of the same framework. It orders the sign-in (and,
+    // for this repository's token, the answer to a refusal); it adds nothing to it.
+    let signin_framework = signin_plan.as_ref().map_or_else(|| language.codeql().to_string(), |plan| plan.framework.clone());
+    let book_flow = crate::learned::learned_signin(request_book.as_deref(), repository, &signin_framework);
+    let flow_applies = match (signin_plan.as_mut(), book_flow.as_ref()) {
+        (Some(plan), Some((flow, own))) => plan.prefer(flow, *own),
+        _ => false,
+    };
+    if let Some((flow, own)) = &book_flow {
+        progress.debug(format!(
+            "an earlier run of {} opened a session with {} ({} account{}){}",
+            if *own { "this repository" } else { "a program of the same framework" },
+            flow.operator,
+            flow.account,
+            flow.login.as_ref().map(|login| format!(", {} {}", login.method, login.path)).unwrap_or_default(),
+            if flow_applies || flow.account == "token" { ": tried first" } else { "" }
+        ));
+    }
+    // A token this repository's program accepted on an earlier run, presented first on a refusal.
+    let token_first: Option<String> = book_flow.as_ref().filter(|(flow, own)| *own && flow.account == "token").map(|(flow, _)| flow.operator.clone());
+    // Whether a session was opened as the book's flow opened one.
+    let as_learned = |flow: Option<&crate::signin::Flow>| {
+        book_flow.as_ref().is_some_and(|(learned, _)| flow.is_some_and(|flow| flow.operator == learned.operator && flow.account == learned.account))
+    };
     if let Some(plan) = &signin_plan {
         progress.debug(format!("sign-in for routes behind authentication: {}", plan.describe()));
     }
@@ -768,37 +856,61 @@ fn run_group_steps(
             verdicts.insert(*index, Verdict { exploitation: Exploitation::skipped(reason.clone()), fix: None });
             continue;
         }
-        // A language whose entry points the adapter does not recover from the source: a model
+        // A language whose entry points the adapter does not recover from the source: the request
+        // an earlier run of this repository verified a finding of the same handler with (the
+        // request book), else the route the framework declares next to the handler, else a model
         // reads the handler and suggests the request that reaches it (method, route, where the
-        // input goes); it suggests only, and the attack and the oracles decide as for any other.
+        // input goes); each only suggests, and the attack and the oracles decide as for any other.
         let recovered: Option<Candidate>;
-        let by_convention = (candidate.entry.kind == "request" && candidate.entry.route.is_none())
+        let unrouted = candidate.entry.kind == "request" && candidate.entry.route.is_none();
+        let book_shape = crate::learned::learned_request(request_book.as_deref(), repository, candidate);
+        let from_book = book_shape
+            .as_ref()
+            .filter(|_| unrouted)
+            .and_then(|hint| crate::hint::apply(candidate, hint))
+            .filter(|shaped| shaped.entry.route.is_some())
+            .map(|mut shaped| {
+                shaped.entry.kind = "http".to_string();
+                shaped.entry.file = Some(candidate.source.file.clone());
+                shaped
+            });
+        let by_convention = unrouted
             .then(|| {
                 crate::conventions::route(root, &candidate.source.file, candidate.source.line)
                     .or_else(|| crate::conventions::route(root, &candidate.sink.file, candidate.sink.line))
             })
-            .flatten();
-        let candidate: &Candidate = if let Some((method, route)) = by_convention {
-            // The route the framework declares next to the handler: no model needed.
-            let mut shaped = candidate.clone();
-            shaped.entry.kind = "http".to_string();
-            shaped.entry.method = Some(method.clone());
-            shaped.entry.route = Some(route.clone());
-            shaped.entry.file = Some(candidate.source.file.clone());
-            if let Some(plan) = shaped.input.as_mut() {
-                // An input named by a placeholder of the route's template (a whole segment, as
-                // the attack fills it: `:article` is not `:article_slug`) goes in the path.
-                if let Some(name) = plan.names.first() {
-                    if route.split('/').any(|segment| crate::exploit::placeholder_name(segment) == Some(name.as_str())) {
-                        plan.location = crate::model::InputLocation::Path;
-                    }
-                }
-            }
-            progress.debug(format!("the route by its framework's declaration: {method} {route}"));
-            steps.entry(*index).or_default().push("convention-route");
+            .flatten()
+            .map(|(method, route)| by_declared_route(candidate, &method, &route));
+        // How the request shape in use was found, and the setup requests it needs, for the
+        // request book once a finding verifies with it; whether a model gave its route.
+        let mut shape_by: Option<&'static str> = None;
+        let mut shape_setup: Vec<crate::hint::Setup> = Vec::new();
+        let mut route_by_model = false;
+        // The convention's shape when the book's went first.
+        let mut convention_left: Option<Candidate> = None;
+        let candidate: &Candidate = if let Some(shaped) = from_book {
+            progress.debug(format!(
+                "the request an earlier run verified a finding of this handler with: {} {}",
+                shaped.entry.method.as_deref().unwrap_or("ANY"),
+                shaped.entry.route.as_deref().unwrap_or("?")
+            ));
+            shape_by = Some("learned-request");
+            shape_setup = book_shape.as_ref().map(|hint| hint.setup.clone()).unwrap_or_default();
+            convention_left = by_convention.filter(|convention| convention.entry.route != shaped.entry.route || convention.entry.method != shaped.entry.method);
             recovered = Some(shaped);
             recovered.as_ref().unwrap_or(candidate)
-        } else if candidate.entry.kind == "request" && candidate.entry.route.is_none() {
+        } else if let Some(shaped) = by_convention {
+            // The route the framework declares next to the handler: no model needed.
+            progress.debug(format!(
+                "the route by its framework's declaration: {} {}",
+                shaped.entry.method.as_deref().unwrap_or("ANY"),
+                shaped.entry.route.as_deref().unwrap_or("?")
+            ));
+            steps.entry(*index).or_default().push("convention-route");
+            shape_by = Some("convention-route");
+            recovered = Some(shaped);
+            recovered.as_ref().unwrap_or(candidate)
+        } else if unrouted {
             steps.entry(*index).or_default().push("model-request");
             let suggested = options
                 .fix
@@ -814,6 +926,8 @@ fn run_group_steps(
                         shaped.entry.method.as_deref().unwrap_or("GET"),
                         shaped.entry.route.as_deref().unwrap_or("?")
                     ));
+                    shape_by = Some("model-request");
+                    route_by_model = true;
                     recovered = Some(shaped);
                     recovered.as_ref().unwrap_or(candidate)
                 }
@@ -828,202 +942,259 @@ fn run_group_steps(
         } else {
             candidate
         };
+        // The other request shape tried before a model is asked: the convention's when the book's
+        // went first, else the book's for this handler, when it changes the request.
+        let alternate: Option<(Candidate, Vec<crate::hint::Setup>, &'static str)> = match convention_left {
+            Some(convention) => Some((convention, Vec::new(), "convention-route")),
+            None if shape_by != Some("learned-request") => book_shape
+                .as_ref()
+                .and_then(|hint| crate::hint::apply(candidate, hint).map(|shaped| (shaped, hint.setup.clone(), "learned-request"))),
+            None => None,
+        };
         let candidate_started = Instant::now();
         progress.event("candidate_started", Some(&candidate.fingerprint), None, None);
         // Each candidate gets a fresh program, so one exploit's side effects never reach
         // another's verdict.
         let mut started = sandbox.start("original");
-        while let Err(StageError::Start(raw)) = &started {
-            // What a colored logger wrote, without its escape sequences: they cut paths.
-            let message = &util::strip_ansi(raw);
-            if !serving {
-                // A program that serves through a subcommand prints its usage and exits.
-                if let Some(subcommand) = serving_subcommand(message) {
-                    serving = true;
-                    let options = usage_options(message);
-                    progress.debug(format!("start remedy: running the `{subcommand}` subcommand {options:?}"));
-                    notes.push(format!("`{}` was started with its `{subcommand}` subcommand", launch.bin));
-                    program_args = vec![subcommand];
-                    program_args.extend(options);
-                    sandbox.set_args(program_args.clone());
-                    started = sandbox.start("original");
-                    continue;
-                }
-            }
-            if !flagged {
-                // A command line that requires options (clap names them): each with a value of
-                // the shape its name asks for.
-                let required = required_options(message, &provided);
-                if !required.is_empty() {
-                    flagged = true;
-                    let shown: Vec<String> = required.chunks(2).map(|pair| pair.join(" ")).collect();
-                    progress.debug(format!("start remedy: required options {}", shown.join(", ")));
-                    notes.push(format!("`{}` was started with the options it requires: {}", launch.bin, shown.join(", ")));
-                    program_args.extend(required);
-                    sandbox.set_args(program_args.clone());
-                    started = sandbox.start("original");
-                    continue;
-                }
-            }
-            if !moved {
-                // `cargo run -p member` starts a workspace member in the workspace root, and
-                // its relative paths (a configuration file, a data directory) are written for it.
-                if let Some(directory) = directory_of_missing_file(message, root, launch) {
-                    moved = true;
-                    progress.debug(format!("start remedy: starting in `{directory}`"));
-                    notes.push(format!(
-                        "`{}` was started in `{}`, where the file it asked for is",
-                        launch.bin,
-                        if directory.is_empty() { "the repository root" } else { directory.as_str() }
-                    ));
-                    sandbox.set_workdir(directory);
-                    started = sandbox.start("original");
-                    continue;
-                }
-            }
-            if !configured {
-                // A configuration file the repository ships as an example.
-                if let Some((path, content)) = config_from_example(message, root, launch, &provided) {
-                    if sandbox.update_source(&path, &content).is_ok() {
-                        configured = true;
-                        progress.debug(format!("start remedy: `{path}` from the repository's example"));
-                        notes.push(format!("`{}` was started with `{path}` copied from the repository's example of it", launch.bin));
+        // The remedies tried for this candidate's start that did not start it, for its ledger.
+        let mut start_tried: Vec<String> = Vec::new();
+        loop {
+            while let Err(StageError::Start(raw)) = &started {
+                // What a colored logger wrote, without its escape sequences: they cut paths.
+                let message = &util::strip_ansi(raw);
+                if !serving {
+                    // A program that serves through a subcommand prints its usage and exits.
+                    if let Some(subcommand) = serving_subcommand(message) {
+                        serving = true;
+                        let options = usage_options(message);
+                        progress.debug(format!("start remedy: running the `{subcommand}` subcommand {options:?}"));
+                        notes.push(format!("`{}` was started with its `{subcommand}` subcommand", launch.bin));
+                        program_args = vec![subcommand];
+                        program_args.extend(options);
+                        sandbox.set_args(program_args.clone());
+                        in_effect.args = program_args.clone();
                         started = sandbox.start("original");
                         continue;
                     }
                 }
-            }
-            if granted.len() < MAX_WRITABLE {
-                // The sandbox's root is read-only and the program runs unprivileged: a data,
-                // state or lock directory it creates outside its working tree is refused.
-                let mut found = writable_directories(message);
-                if found.is_empty() {
-                    found = writable_from_source(message, root, launch);
+                if !flagged {
+                    // A command line that requires options (clap names them): each with a value of
+                    // the shape its name asks for.
+                    let required = required_options(message, &provided);
+                    if !required.is_empty() {
+                        flagged = true;
+                        let shown: Vec<String> = required.chunks(2).map(|pair| pair.join(" ")).collect();
+                        progress.debug(format!("start remedy: required options {}", shown.join(", ")));
+                        notes.push(format!("`{}` was started with the options it requires: {}", launch.bin, shown.join(", ")));
+                        program_args.extend(required);
+                        sandbox.set_args(program_args.clone());
+                        in_effect.args = program_args.clone();
+                        started = sandbox.start("original");
+                        continue;
+                    }
                 }
-                let wanted: Vec<String> = found
-                    .into_iter()
-                    .filter(|directory| !granted.contains(directory))
-                    .take(MAX_WRITABLE - granted.len())
-                    .collect();
-                if !wanted.is_empty() && wanted.iter().all(|directory| sandbox.add_writable(directory.clone())) {
-                    progress.debug(format!("start remedy: writable {}", wanted.join(", ")));
-                    notes.push(format!(
-                        "`{}` was given empty writable directories it wanted outside its working tree: {}",
-                        launch.bin,
-                        wanted.iter().map(|directory| format!("`{directory}`")).collect::<Vec<_>>().join(", ")
-                    ));
-                    granted.extend(wanted);
-                    started = sandbox.start("original");
-                    continue;
+                if !moved {
+                    // `cargo run -p member` starts a workspace member in the workspace root, and
+                    // its relative paths (a configuration file, a data directory) are written for it.
+                    if let Some(directory) = directory_of_missing_file(message, root, launch) {
+                        moved = true;
+                        progress.debug(format!("start remedy: starting in `{directory}`"));
+                        notes.push(format!(
+                            "`{}` was started in `{}`, where the file it asked for is",
+                            launch.bin,
+                            if directory.is_empty() { "the repository root" } else { directory.as_str() }
+                        ));
+                        in_effect.workdir = Some(directory.clone());
+                        sandbox.set_workdir(directory);
+                        started = sandbox.start("original");
+                        continue;
+                    }
                 }
-            }
-            let Some((key, value)) = start_remedy(message, remedies, &provided) else {
-                // What the built-in remedies do not recognize (a command line of its own, a
-                // setting named in prose): a model reads the program's entry point, settings
-                // code and README and suggests arguments and settings. It only suggests; the
-                // program serving, and every oracle after it, decide as for any start.
-                // A learned plan that does not start falls through to the plan the program would
-                // have had without the book.
-                if let (Some(plan), true) = (current_plan.clone().filter(|plan| plan.learned || model.is_some()), replans < max_replans) {
-                    replans += 1;
-                    match next_plan(root, language, &plan, message, &plan_files, &examples, model) {
-                        Some(next) => {
-                            if plan.learned {
-                                max_replans = replans + MAX_REPLANS + usize::from(next.by_convention);
-                                eprintln!("[verify] the learned plan did not start the program; planned without it: {}", serde_json::to_string(&next).unwrap_or_default());
-                            } else {
-                                eprintln!("[verify] the build agent planned again: {}", serde_json::to_string(&next).unwrap_or_default());
-                            }
-                            for (name, value) in &next.env {
-                                sandbox.set_env(name, value);
-                            }
-                            if let Err(error) = sandbox.replan(&next).and_then(|_| sandbox.build("original")) {
-                                progress.debug(format!("start remedy: the new plan did not build: {}", util::clip(error.message(), 400)));
-                                break;
-                            }
-                            notes.push(if plan.learned {
-                                "the plan an earlier run started this repository's program with did not start it, and it was planned without it".to_string()
-                            } else {
-                                "the build agent planned the program again with what its first start printed".to_string()
-                            });
-                            current_plan = Some(next);
+                if !configured {
+                    // A configuration file the repository ships as an example.
+                    if let Some((path, example, content)) = config_from_example(message, root, launch, &provided) {
+                        if sandbox.update_source(&path, &content).is_ok() {
+                            configured = true;
+                            in_effect.files.retain(|file| file.path != path);
+                            in_effect.files.push(crate::learned::ConfigFile { path: path.clone(), example });
+                            progress.debug(format!("start remedy: `{path}` from the repository's example"));
+                            notes.push(format!("`{}` was started with `{path}` copied from the repository's example of it", launch.bin));
                             started = sandbox.start("original");
                             continue;
                         }
-                        None => progress.debug("start remedy: the build agent planned nothing new"),
                     }
                 }
-                if current_plan.is_some() {
-                    // The start model reads a Rust program's entry point and settings code.
-                    break;
+                if granted.len() < MAX_WRITABLE {
+                    // The sandbox's root is read-only and the program runs unprivileged: a data,
+                    // state or lock directory it creates outside its working tree is refused.
+                    let mut found = writable_directories(message);
+                    if found.is_empty() {
+                        found = writable_from_source(message, root, launch);
+                    }
+                    let wanted: Vec<String> = found
+                        .into_iter()
+                        .filter(|directory| !granted.contains(directory))
+                        .take(MAX_WRITABLE - granted.len())
+                        .collect();
+                    if !wanted.is_empty() && wanted.iter().all(|directory| sandbox.add_writable(directory.clone())) {
+                        progress.debug(format!("start remedy: writable {}", wanted.join(", ")));
+                        notes.push(format!(
+                            "`{}` was given empty writable directories it wanted outside its working tree: {}",
+                            launch.bin,
+                            wanted.iter().map(|directory| format!("`{directory}`")).collect::<Vec<_>>().join(", ")
+                        ));
+                        in_effect.writable.extend(wanted.iter().cloned());
+                        granted.extend(wanted);
+                        started = sandbox.start("original");
+                        continue;
+                    }
                 }
-                let Some(model) = options.fix.as_ref().filter(|fix| fix.llm && start_hints < MAX_START_HINTS) else { break };
-                start_hints += 1;
-                let Some(hint) = crate::hint::start(root, &launch.package_dir, &launch.bin, &program_args, message, start_hint.as_ref(), model)
-                else {
-                    progress.debug("start remedy: the model suggested no way to start the program");
-                    break;
+                let Some((key, value)) = start_remedy(message, remedies, &provided) else {
+                    // What the built-in remedies do not recognize (a command line of its own, a
+                    // setting named in prose): a model reads the program's entry point, settings
+                    // code and README and suggests arguments and settings. It only suggests; the
+                    // program serving, and every oracle after it, decide as for any start.
+                    // A learned plan that does not start falls through to the plan the program would
+                    // have had without the book.
+                    if let (Some(plan), true) = (current_plan.clone().filter(|plan| plan.learned || model.is_some()), replans < max_replans) {
+                        replans += 1;
+                        match next_plan(root, language, &plan, message, &plan_files, &examples, model) {
+                            Some(next) => {
+                                if plan.learned {
+                                    max_replans = replans + MAX_REPLANS + usize::from(next.by_convention);
+                                    eprintln!("[verify] the learned plan did not start the program; planned without it: {}", serde_json::to_string(&next).unwrap_or_default());
+                                } else {
+                                    eprintln!("[verify] the build agent planned again: {}", serde_json::to_string(&next).unwrap_or_default());
+                                }
+                                for (name, value) in &next.env {
+                                    sandbox.set_env(name, value);
+                                }
+                                if let Err(error) = sandbox.replan(&next).and_then(|_| sandbox.build("original")) {
+                                    progress.debug(format!("start remedy: the new plan did not build: {}", util::clip(error.message(), 400)));
+                                    break;
+                                }
+                                notes.push(if plan.learned {
+                                    "the plan an earlier run started this repository's program with did not start it, and it was planned without it".to_string()
+                                } else {
+                                    "the build agent planned the program again with what its first start printed".to_string()
+                                });
+                                current_plan = Some(next);
+                                started = sandbox.start("original");
+                                continue;
+                            }
+                            None => progress.debug("start remedy: the build agent planned nothing new"),
+                        }
+                    }
+                    if current_plan.is_some() {
+                        // The start model reads a Rust program's entry point and settings code.
+                        break;
+                    }
+                    let Some(model) = options.fix.as_ref().filter(|fix| fix.llm && start_hints < MAX_START_HINTS) else { break };
+                    start_hints += 1;
+                    let Some(hint) = crate::hint::start(root, &launch.package_dir, &launch.bin, &program_args, message, start_hint.as_ref(), model)
+                    else {
+                        progress.debug("start remedy: the model suggested no way to start the program");
+                        break;
+                    };
+                    if let Some(earlier) = &start_hint {
+                        for name in earlier.env.keys().filter(|name| !hint.env.contains_key(*name)) {
+                            sandbox.remove_env(name);
+                            in_effect.env.remove(name);
+                        }
+                    }
+                    // A token the suggestion hands the program (a setting or an option) is the seed
+                    // token: the one the verifier presents when the program answers 401.
+                    let names: Vec<String> = hint.env.keys().cloned().collect();
+                    let own_tokens = crate::signin::token_settings(&names, &[launch.package.as_str(), launch.bin.as_str()]);
+                    for (name, value) in &hint.env {
+                        let value = own_tokens.iter().find(|(token, _)| token == name).map_or(value, |(_, seed)| seed);
+                        sandbox.set_env(name, value);
+                        in_effect.env.insert(name.clone(), value.clone());
+                    }
+                    tokens.extend(own_tokens.into_iter().filter(|(name, _)| !tokens.iter().any(|(known, _)| known == name)).collect::<Vec<_>>());
+                    let wanted: Vec<String> = hint
+                        .directories
+                        .iter()
+                        .filter_map(|directory| acceptable_writable(directory))
+                        .filter(|directory| !granted.contains(directory))
+                        .take(MAX_WRITABLE.saturating_sub(granted.len()))
+                        .collect();
+                    for directory in wanted {
+                        if sandbox.add_writable(directory.clone()) {
+                            in_effect.writable.push(directory.clone());
+                            granted.push(directory);
+                        }
+                    }
+                    program_args = hint.args.clone();
+                    for flag in crate::signin::seed_token_arguments(&mut program_args) {
+                        if !tokens.iter().any(|(known, _)| known == &flag) {
+                            tokens.push((flag, crate::signin::SEED_TOKEN.to_string()));
+                        }
+                    }
+                    sandbox.set_args(program_args.clone());
+                    in_effect.args = program_args.clone();
+                    let settings: Vec<&str> = hint.env.keys().map(String::as_str).collect();
+                    progress.debug(format!("start remedy: as a model suggested, arguments {:?}, settings {:?}", program_args, settings));
+                    notes.push(format!(
+                        "`{}` was started as a model suggested: arguments {:?}{}",
+                        launch.bin,
+                        hint.args,
+                        if settings.is_empty() { String::new() } else { format!(", settings {}", settings.join(", ")) }
+                    ));
+                    start_hint = Some(hint);
+                    started = sandbox.start("original");
+                    continue;
                 };
-                if let Some(earlier) = &start_hint {
-                    for name in earlier.env.keys().filter(|name| !hint.env.contains_key(*name)) {
-                        sandbox.remove_env(name);
-                    }
-                }
-                // A token the suggestion hands the program (a setting or an option) is the seed
-                // token: the one the verifier presents when the program answers 401.
-                let names: Vec<String> = hint.env.keys().cloned().collect();
-                let own_tokens = crate::signin::token_settings(&names, &[launch.package.as_str(), launch.bin.as_str()]);
-                for (name, value) in &hint.env {
-                    match own_tokens.iter().find(|(token, _)| token == name) {
-                        Some((_, seed)) => sandbox.set_env(name, seed),
-                        None => sandbox.set_env(name, value),
-                    }
-                }
-                tokens.extend(own_tokens.into_iter().filter(|(name, _)| !tokens.iter().any(|(known, _)| known == name)).collect::<Vec<_>>());
-                let wanted: Vec<String> = hint
-                    .directories
-                    .iter()
-                    .filter_map(|directory| acceptable_writable(directory))
-                    .filter(|directory| !granted.contains(directory))
-                    .take(MAX_WRITABLE.saturating_sub(granted.len()))
-                    .collect();
-                for directory in wanted {
-                    if sandbox.add_writable(directory.clone()) {
-                        granted.push(directory);
-                    }
-                }
-                program_args = hint.args.clone();
-                for flag in crate::signin::seed_token_arguments(&mut program_args) {
-                    if !tokens.iter().any(|(known, _)| known == &flag) {
-                        tokens.push((flag, crate::signin::SEED_TOKEN.to_string()));
-                    }
-                }
-                sandbox.set_args(program_args.clone());
-                let settings: Vec<&str> = hint.env.keys().map(String::as_str).collect();
-                progress.debug(format!("start remedy: as a model suggested, arguments {:?}, settings {:?}", program_args, settings));
-                notes.push(format!(
-                    "`{}` was started as a model suggested: arguments {:?}{}",
-                    launch.bin,
-                    hint.args,
-                    if settings.is_empty() { String::new() } else { format!(", settings {}", settings.join(", ")) }
-                ));
-                start_hint = Some(hint);
+                remedies += 1;
+                progress.debug(format!("start remedy: setting {key} and trying again"));
+                sandbox.set_env(&key, &value);
+                in_effect.env.insert(key.clone(), value.clone());
                 started = sandbox.start("original");
-                continue;
-            };
-            remedies += 1;
-            progress.debug(format!("start remedy: setting {key} and trying again"));
-            sandbox.set_env(&key, &value);
+            }
+            // The remedies an earlier run started the program with did not start it, nor did the
+            // remedies after them: it is started as it would have been without the book, every
+            // built-in remedy available again (a model's start suggestions are not asked for
+            // again beyond their number).
+            let Some(learned) = learned_start.take_if(|_| matches!(started, Err(StageError::Start(_)))) else { break };
+            progress.debug("the start remedies an earlier run started the program with did not start it: starting it without them");
+            notes.push(format!("the remedies an earlier run started `{}` with did not start it, and it was started without them", launch.bin));
+            for (name, before) in replaced_settings.drain(..) {
+                match before {
+                    Some(value) => sandbox.set_env(&name, &value),
+                    None => sandbox.remove_env(&name),
+                }
+                in_effect.env.remove(&name);
+            }
+            tokens.retain(|(name, _)| !learned_tokens.contains(name));
+            program_args.clear();
+            sandbox.set_args(Vec::new());
+            sandbox.set_workdir(launch.package_dir.clone());
+            in_effect.args.clear();
+            in_effect.workdir = None;
+            (serving, flagged, moved, configured, remedies) = (false, false, false, false, 0);
+            start_tried.push("learned-start".to_string());
+            dropped_start = Some(learned);
             started = sandbox.start("original");
         }
         if let Err(error) = started {
             let reason = format!("the application could not be launched: {}", util::clip_head_tail(error.message(), 250, 600));
             progress.event("candidate_finished", Some(&candidate.fingerprint), Some("skipped"), Some(candidate_started.elapsed()));
-            verdicts.insert(*index, Verdict { exploitation: Exploitation::skipped(reason.clone()), fix: None });
+            let mut exploitation = Exploitation::skipped(reason.clone());
+            exploitation.tried_by = start_tried;
+            verdicts.insert(*index, Verdict { exploitation, fix: None });
             start_failure = Some(reason);
             continue;
         }
         progress.event("app_ready", Some(&candidate.fingerprint), None, None);
+        if !start_reported {
+            // What the program listened with, the first time it did: the build book keeps it for
+            // the next run (and drops the book's remedies that did not start it).
+            start_reported = true;
+            worked.starts.extend(crate::learned::started_with(language.codeql(), &program, &in_effect, learned_start.is_some(), dropped_start.as_ref()));
+        }
+        if learned_start.is_some() {
+            steps.entry(*index).or_default().push("learned-start");
+        }
         if let Some(plan) = &current_plan {
             // The plan that started the program, and where it came from: the only plans the
             // build book learns are those the program listened with.
@@ -1073,7 +1244,15 @@ fn run_group_steps(
         // What changed the outcome, for the exploit recipes the engine learns.
         let mut enabled_by: Vec<String> = Vec::new();
         // Every remedy and model suggestion tried, whatever came of it: the operator ledger.
-        let mut tried_by: Vec<String> = Vec::new();
+        let mut tried_by: Vec<String> = start_tried;
+        if shape_by == Some("learned-request") {
+            tried_by.push("learned-request".to_string());
+            if !shape_setup.is_empty() {
+                // What the route acts on, created as the book's shape did: after every start.
+                session.setup = shape_setup.iter().map(crate::hint::Setup::request).collect();
+                session.run_setup();
+            }
+        }
         // What verified findings of the same structure in other repositories teaches.
         let lessons = crate::learned::lessons(learned_book.as_deref(), candidate);
         if !lessons.is_empty() {
@@ -1095,29 +1274,93 @@ fn run_group_steps(
                         progress.debug(format!("signed in through {} ({operator})", plan.describe()));
                         enabled_by.push(operator.clone());
                         tried_by.push(operator);
+                        worked.signed_in(session.flow.as_ref());
+                        if flow_applies {
+                            tried_by.push("learned-signin".to_string());
+                            if as_learned(session.flow.as_ref()) {
+                                enabled_by.push("learned-signin".to_string());
+                            }
+                        }
                     }
-                    Err(error) => progress.debug(error),
+                    Err(error) => {
+                        if flow_applies {
+                            tried_by.push("learned-signin".to_string());
+                        }
+                        progress.debug(error)
+                    }
                 }
             }
         }
         let (mut exploitation, mut hit) = exploit::verify(&mut session);
+        // A token this repository's program accepted on an earlier run (the seeded one, the one it
+        // wrote, one signed with a secret the verifier knows), presented first on a refusal: before
+        // a sign-in whose failed logins count against a lockout. Refused, the refusal is answered
+        // as it would have been without the book.
+        let mut token_tried: Option<&str> = None;
+        if let Some(way) = token_first.as_deref() {
+            if exploitation.outcome == "not-reproduced" && !keyless && session.auth.is_empty() && session.answered_with(&[401, 403]) {
+                let presented = match way {
+                    "seeded-token" if !tokens.is_empty() => {
+                        session.auth = crate::signin::token_headers();
+                        session.privileges = Some(crate::signin::Privilege::High);
+                        true
+                    }
+                    "written-token" => match session.sandbox.created_credentials().into_iter().next() {
+                        Some((_, token)) => {
+                            session.auth = crate::signin::headers_for_token(&token);
+                            session.privileges = Some(crate::signin::Privilege::High);
+                            session.written_token = true;
+                            true
+                        }
+                        None => false,
+                    },
+                    "forged-token" => forged_session(&mut session, root, &forged_tokens),
+                    _ => false,
+                };
+                if presented {
+                    token_tried = Some(way);
+                    progress.debug(format!("answered 401/403: presenting first what an earlier run's session was opened with ({way})"));
+                    let refused = refusals(&session);
+                    let (retried, retried_hit) = exploit::verify(&mut session);
+                    tried_by.push(way.to_string());
+                    tried_by.push("learned-signin".to_string());
+                    if retried.is_verified() {
+                        enabled_by.push(way.to_string());
+                        enabled_by.push("learned-signin".to_string());
+                        worked.signed_in(Some(&token_flow(way, &signin_framework, &session.auth)));
+                    } else if refusals(&session) > refused {
+                        session.auth.clear();
+                        session.privileges = None;
+                        session.written_token = false;
+                    }
+                    exploitation = retried;
+                    hit = retried_hit;
+                }
+            }
+        }
         // What the answers said, before anything costlier: a refusal for want of a session
         // (the route is guarded by middleware rather than an extractor), or a body encoding
         // the route does not accept.
         if exploitation.outcome == "not-reproduced" && !keyless && session.auth.is_empty() && session.answered_with(&[401, 403]) {
             let mut signed = false;
             let mut via = "sign-in".to_string();
+            let mut signed_as_learned = false;
             if let Some(plan) = &signin_plan {
                 match session.sign_in(plan) {
                     Ok(()) => {
                         via = session.signed_by.clone().unwrap_or(via);
                         progress.debug(format!("answered 401/403: signed in through {} ({via}) and trying again", plan.describe()));
                         signed = true;
+                        worked.signed_in(session.flow.as_ref());
+                        signed_as_learned = as_learned(session.flow.as_ref());
                     }
                     Err(error) => progress.debug(error),
                 }
+                if flow_applies {
+                    tried_by.push("learned-signin".to_string());
+                }
             }
-            if !signed && !tokens.is_empty() {
+            if !signed && !tokens.is_empty() && token_tried != Some("seeded-token") {
                 // The program guards its API with an access token from its settings: the
                 // seeded one, presented the common ways.
                 progress.debug("answered 401/403: presenting the seeded access token and trying again");
@@ -1126,7 +1369,7 @@ fn run_group_steps(
                 signed = true;
                 via = "seeded-token".to_string();
             }
-            if !signed {
+            if !signed && token_tried != Some("written-token") {
                 // A token the program generated at its first start and wrote for its own
                 // clients (`daemon.token`, `admin.token`): what an operator of the host reads.
                 if let Some((path, token)) = session.sandbox.created_credentials().into_iter().next() {
@@ -1143,6 +1386,12 @@ fn run_group_steps(
                 tried_by.push(via.clone());
                 if retried.is_verified() {
                     enabled_by.push(via.clone());
+                    if signed_as_learned {
+                        enabled_by.push("learned-signin".to_string());
+                    }
+                    if session.flow.is_none() || via.ends_with("-token") {
+                        worked.signed_in(Some(&token_flow(&via, &signin_framework, &session.auth)));
+                    }
                 }
                 exploitation = retried;
                 hit = retried_hit;
@@ -1158,38 +1407,28 @@ fn run_group_steps(
                     tried_by.push("written-token".to_string());
                     if retried.is_verified() {
                         enabled_by.push("written-token".to_string());
+                        worked.signed_in(Some(&token_flow("written-token", &signin_framework, &session.auth)));
                     }
                     exploitation = retried;
                     hit = retried_hit;
                 }
             }
         }
-        if exploitation.outcome == "not-reproduced" && !keyless && session.answered_with(&[401, 403]) {
-            // A program that checks signed tokens (JWT) with a secret the verifier knows: one
-            // it gave a setting, or one the source hard-codes. A token of the program's own
-            // claims shape, signed with it, is a session like one sign-in opens; it is used only
-            // when the program accepts it, and the attack behind it is decided as any other.
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or(0);
-            let settings = session.sandbox.settings();
-            let forged = forged_tokens.get_or_init(|| crate::jwt::tokens(root, &settings, now)).clone();
-            for token in forged {
-                let earlier = std::mem::replace(&mut session.auth, crate::jwt::headers(&token));
-                let accepted = exploit::answer_to_harmless(&mut session).is_some_and(|answer| answer.answered() && !matches!(answer.status, 401 | 403));
-                if !accepted {
-                    session.auth = earlier;
-                    continue;
-                }
-                progress.debug("answered 401/403: a token signed with a secret the verifier knows was accepted; trying again with it");
-                session.privileges = Some(crate::signin::Privilege::Low);
-                let (retried, retried_hit) = exploit::verify(&mut session);
-                tried_by.push("forged-token".to_string());
-                if retried.is_verified() {
-                    enabled_by.push("forged-token".to_string());
-                }
-                exploitation = retried;
-                hit = retried_hit;
-                break;
+        if exploitation.outcome == "not-reproduced"
+            && !keyless
+            && token_tried != Some("forged-token")
+            && session.answered_with(&[401, 403])
+            && forged_session(&mut session, root, &forged_tokens)
+        {
+            progress.debug("answered 401/403: a token signed with a secret the verifier knows was accepted; trying again with it");
+            let (retried, retried_hit) = exploit::verify(&mut session);
+            tried_by.push("forged-token".to_string());
+            if retried.is_verified() {
+                enabled_by.push("forged-token".to_string());
+                worked.signed_in(Some(&token_flow("forged-token", &signin_framework, &session.auth)));
             }
+            exploitation = retried;
+            hit = retried_hit;
         }
         if exploitation.outcome == "not-reproduced" && !keyless && !session.auth.is_empty() && session.answered_with(&[403]) {
             // Signed in and still refused: roles are rows an administrator writes. The account is
@@ -1429,6 +1668,34 @@ fn run_group_steps(
                 }
             }
         }
+        // The other request shape before a model is asked for one: the route the framework
+        // declares when the book's shape went first, else the book's shape for this handler.
+        if exploitation.outcome == "not-reproduced" && !mcp && !progress.exhausted() {
+            if let Some((shaped, setup, step)) = &alternate {
+                progress.debug(format!(
+                    "trying the request shape {}: {} {}",
+                    if *step == "learned-request" { "an earlier run verified a finding of this handler with" } else { "its framework declares" },
+                    shaped.entry.method.as_deref().unwrap_or("ANY"),
+                    shaped.entry.route.as_deref().unwrap_or("?")
+                ));
+                let previous = session.candidate;
+                let previous_setup = std::mem::replace(&mut session.setup, setup.iter().map(crate::hint::Setup::request).collect());
+                session.candidate = shaped;
+                session.run_setup();
+                let (retried, retried_hit) = exploit::verify(&mut session);
+                tried_by.push(step.to_string());
+                if retried.is_verified() {
+                    exploitation = retried;
+                    hit = retried_hit;
+                    enabled_by.push(step.to_string());
+                    shape_by = Some(step);
+                    shape_setup = setup.clone();
+                } else {
+                    session.candidate = previous;
+                    session.setup = previous_setup;
+                }
+            }
+        }
         // A model's request shapes: not for Rust, whose routes, inputs and their types are read
         // from the source (363 tries in a day of the online pass, none enabled a verification;
         // on Go, 2 of 108 did).
@@ -1474,12 +1741,28 @@ fn run_group_steps(
                         });
                         enabled_by.push("model-hint".to_string());
                         enabled_by.extend(kinds.iter().map(|kind| format!("hint:{kind}")));
+                        shape_by = Some("model-hint");
+                        shape_setup = hint.setup.clone();
+                        route_by_model = route_by_model || kinds.contains(&"route");
                     } else {
                         let answer = exploit::answer_to_harmless(&mut session).unwrap_or_default();
                         session.candidate = candidate;
                         session.setup.clear();
                         earlier = Some((hint, answer));
                     }
+                }
+            }
+        }
+        if exploitation.is_verified() {
+            if shape_by == Some("learned-request") && !enabled_by.iter().any(|step| step == "learned-request") {
+                enabled_by.push("learned-request".to_string());
+            }
+            // The request that verified it, when a convention, a model or the book gave its shape:
+            // the request book keeps it for the handler (and, when a model found the route, the
+            // line that declared it).
+            if let Some(via) = shape_by {
+                if let Some(learned) = learned_request(root, session.candidate, &shape_setup, via, route_by_model, language) {
+                    worked.requests.push(learned);
                 }
             }
         }
@@ -1517,6 +1800,170 @@ fn run_group_steps(
     }
     sandbox.teardown();
     verdicts
+}
+
+/// The candidate sent to the route its framework declares for its handler (`method`, `route`):
+/// an input named by a placeholder of the route's template (a whole segment, as the attack fills
+/// it: `:article` is not `:article_slug`) goes in the path.
+fn by_declared_route(candidate: &Candidate, method: &str, route: &str) -> Candidate {
+    let mut shaped = candidate.clone();
+    shaped.entry.kind = "http".to_string();
+    shaped.entry.method = Some(method.to_string());
+    shaped.entry.route = Some(route.to_string());
+    shaped.entry.file = Some(candidate.source.file.clone());
+    if let Some(plan) = shaped.input.as_mut() {
+        if let Some(name) = plan.names.first() {
+            if route.split('/').any(|segment| crate::exploit::placeholder_name(segment) == Some(name.as_str())) {
+                plan.location = crate::model::InputLocation::Path;
+            }
+        }
+    }
+    shaped
+}
+
+/// What the request book keeps of a finding that verified with the request of `verified`, whose
+/// shape `via` gave (with the setup requests `setup`): its handler, the shape, and when a model
+/// found the route (`route_by_model`), the line of the repository that declares it.
+fn learned_request(
+    root: &Path,
+    verified: &Candidate,
+    setup: &[crate::hint::Setup],
+    via: &str,
+    route_by_model: bool,
+    language: crate::language::Language,
+) -> Option<crate::learned::LearnedRequest> {
+    if !crate::learned::REQUEST_SOURCES.contains(&via) {
+        return None;
+    }
+    let shape = crate::learned::shape_of(verified, setup)?;
+    let declared = route_by_model
+        .then(|| shape.route.as_deref().and_then(|route| crate::learned::route_declaration(root, &verified.source.file, verified.source.line, route)))
+        .flatten();
+    let sink_line = if verified.sink.file == verified.source.file { verified.sink.line } else { verified.source.line };
+    Some(crate::learned::LearnedRequest {
+        fingerprint: verified.fingerprint.clone(),
+        class: verified.class.clone(),
+        language: language.codeql().to_string(),
+        file: verified.source.file.clone(),
+        function: verified.function.clone(),
+        lines: vec![verified.source.line, sink_line],
+        input: shape.name.clone().unwrap_or_default(),
+        shape,
+        via: via.to_string(),
+        declared,
+    })
+}
+
+/// The flow of a session a token opened without a login (`seeded-token`, `written-token`,
+/// `forged-token`): what carried it, by name.
+fn token_flow(operator: &str, framework: &str, headers: &[(String, String)]) -> crate::signin::Flow {
+    crate::signin::Flow {
+        framework: framework.to_string(),
+        operator: operator.to_string(),
+        account: "token".to_string(),
+        session: crate::signin::session_names(headers),
+        ..crate::signin::Flow::default()
+    }
+}
+
+/// The requests answered 401 or 403 so far in `session`.
+fn refusals(session: &Session) -> usize {
+    [401, 403].iter().map(|status| session.statuses.get(status).copied().unwrap_or(0)).sum()
+}
+
+/// Presents a token signed with a secret the verifier knows, for a program that checks signed
+/// tokens (JWT): one it gave a setting, or one the source hard-codes. A token of the program's
+/// own claims shape, signed with it, is a session like one sign-in opens; it is kept only when
+/// the program accepts it (a harmless request is no longer refused). Whether one was.
+fn forged_session(session: &mut Session, root: &Path, forged: &std::cell::OnceCell<Vec<String>>) -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or(0);
+    let settings = session.sandbox.settings();
+    let tokens = forged.get_or_init(|| crate::jwt::tokens(root, &settings, now)).clone();
+    for token in tokens {
+        let earlier = std::mem::replace(&mut session.auth, crate::jwt::headers(&token));
+        let accepted = exploit::answer_to_harmless(session).is_some_and(|answer| answer.answered() && !matches!(answer.status, 401 | 403));
+        if accepted {
+            session.privileges = Some(crate::signin::Privilege::Low);
+            return true;
+        }
+        session.auth = earlier;
+    }
+    false
+}
+
+/// What the book's start remedies set before a program's first start.
+struct AppliedStart {
+    /// What was applied, as `in_effect` records it.
+    remedies: crate::learned::StartRemedies,
+    /// The program's own token settings and options among them, given the seed token: the one
+    /// the verifier presents when the program answers 401.
+    tokens: Vec<(String, String)>,
+    /// The settings they replaced, with the value each had (`None`: it was not set).
+    replaced: Vec<(String, Option<String>)>,
+}
+
+/// Puts the remedies an earlier run started this program with in effect before its first start:
+/// its arguments and settings (a setting a sidecar answers for gets the sidecar's address, the
+/// program's own token setting or option the seed token), its working directory, its
+/// configuration files made again from the repository's examples of them, and its writable
+/// directories. What no longer applies (a directory or an example that is gone, a configuration
+/// the repository now has) is left out.
+fn apply_start_remedies(
+    sandbox: &mut dyn Sandbox,
+    remedies: &crate::learned::StartRemedies,
+    root: &Path,
+    provided: &[services::Service],
+    program_names: &[&str],
+    granted: &mut Vec<String>,
+) -> AppliedStart {
+    let mut applied = AppliedStart { remedies: crate::learned::StartRemedies::default(), tokens: Vec::new(), replaced: Vec::new() };
+    let before = sandbox.settings();
+    let names: Vec<String> = remedies.env.keys().cloned().collect();
+    applied.tokens = crate::signin::token_settings(&names, program_names);
+    for (name, value) in &remedies.env {
+        let value = applied
+            .tokens
+            .iter()
+            .find(|(token, _)| token == name)
+            .map(|(_, seed)| seed.clone())
+            .or_else(|| services::value_for(provided, name))
+            .unwrap_or_else(|| value.clone());
+        applied.replaced.push((name.clone(), before.iter().find(|(known, _)| known == name).map(|(_, value)| value.clone())));
+        sandbox.set_env(name, &value);
+        applied.remedies.env.insert(name.clone(), value);
+    }
+    if !remedies.args.is_empty() {
+        let mut args = remedies.args.clone();
+        for flag in crate::signin::seed_token_arguments(&mut args) {
+            if !applied.tokens.iter().any(|(known, _)| known == &flag) {
+                applied.tokens.push((flag, crate::signin::SEED_TOKEN.to_string()));
+            }
+        }
+        sandbox.set_args(args.clone());
+        applied.remedies.args = args;
+    }
+    if let Some(directory) = remedies.workdir.as_ref().filter(|directory| directory.is_empty() || root.join(directory).is_dir()) {
+        sandbox.set_workdir(directory.clone());
+        applied.remedies.workdir = Some(directory.clone());
+    }
+    for file in &remedies.files {
+        let example = root.join(&file.example);
+        if root.join(&file.path).exists() || !example.is_file() || example.metadata().map_or(true, |meta| meta.len() > 256 * 1024) {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&example) else { continue };
+        if sandbox.update_source(&file.path, &fill_placeholders(&content, provided)).is_ok() {
+            applied.remedies.files.push(file.clone());
+        }
+    }
+    for directory in &remedies.writable {
+        let Some(directory) = acceptable_writable(directory) else { continue };
+        if granted.len() < MAX_WRITABLE && !granted.contains(&directory) && sandbox.add_writable(directory.clone()) {
+            granted.push(directory.clone());
+            applied.remedies.writable.push(directory);
+        }
+    }
+    applied
 }
 
 /// A value for a setting the program said it lacks, read from its startup output. Only a
@@ -1752,9 +2199,10 @@ fn acceptable_writable(directory: &str) -> Option<String> {
 const CONFIG_EXTENSIONS: &[&str] = &["toml", "yaml", "yml", "json", "ini", "conf", "cfg", "ron", "json5"];
 
 /// A configuration file the program could not read and the repository ships an example of:
-/// the path to create (relative to the repository root) and the example's content. The
-/// program's message names the file (`could not read config.toml`, in any language).
-fn config_from_example(message: &str, root: &Path, launch: &Launch, provided: &[services::Service]) -> Option<(String, String)> {
+/// the path to create and the example's (both relative to the repository root), and the
+/// example's content. The program's message names the file (`could not read config.toml`, in
+/// any language).
+fn config_from_example(message: &str, root: &Path, launch: &Launch, provided: &[services::Service]) -> Option<(String, String, String)> {
     let separators = |character: char| character.is_whitespace() || matches!(character, '"' | '\'' | '`' | ':' | ',' | '(' | ')' | '[' | ']' | '=');
     // A panic on a missing file names no file: the source at the panic's location does.
     let mut text = message.to_string();
@@ -1799,7 +2247,7 @@ fn config_from_example(message: &str, root: &Path, launch: &Launch, provided: &[
                 let source = root.join(join(directory, example));
                 if source.is_file() && source.metadata().is_ok_and(|meta| meta.len() <= 256 * 1024) {
                     if let Ok(content) = std::fs::read_to_string(&source) {
-                        return Some((target, fill_placeholders(&content, provided)));
+                        return Some((target, join(directory, example), fill_placeholders(&content, provided)));
                     }
                 }
             }
@@ -1823,7 +2271,7 @@ fn config_from_example(message: &str, root: &Path, launch: &Launch, provided: &[
                 continue;
             }
             if let Ok(content) = std::fs::read_to_string(&source) {
-                return Some((target, fill_placeholders(&content, provided)));
+                return Some((target, join(directory, &name), fill_placeholders(&content, provided)));
             }
         }
     }
@@ -2271,14 +2719,20 @@ mod tests {
             plan: None,
         };
         let message = "Error: tidak bisa membaca config.toml\n\nCaused by:\n    No such file or directory (os error 2)";
-        assert_eq!(config_from_example(message, &root, &launch, &[]), Some(("server/config.toml".to_string(), "port = 8080\n".to_string())));
+        assert_eq!(
+            config_from_example(message, &root, &launch, &[]),
+            Some(("server/config.toml".to_string(), "server/config.example.toml".to_string(), "port = 8080\n".to_string()))
+        );
         assert_eq!(config_from_example("could not read settings.yaml", &root, &launch, &[]), None);
         // A panic on a missing file whose name is a setting's default: the example beside the program.
         let other = util::temp_dir("rustspector-config-default").unwrap();
         std::fs::create_dir_all(other.join("server")).unwrap();
         std::fs::write(other.join("server/Config.example.toml"), "listen = \"0.0.0.0:6665\"\n").unwrap();
         let panic = "thread 'main' panicked at src/state/config.rs:96:285:\ncalled `Result::unwrap()` on an `Err` value: Os { code: 2, kind: NotFound, message: \"No such file or directory\" }";
-        assert_eq!(config_from_example(panic, &other, &launch, &[]), Some(("server/Config.toml".to_string(), "listen = \"0.0.0.0:6665\"\n".to_string())));
+        assert_eq!(
+            config_from_example(panic, &other, &launch, &[]),
+            Some(("server/Config.toml".to_string(), "server/Config.example.toml".to_string(), "listen = \"0.0.0.0:6665\"\n".to_string()))
+        );
         let _ = std::fs::remove_dir_all(&other);
         assert_eq!(example_target("app.yaml.sample").as_deref(), Some("app.yaml"));
         assert_eq!(example_target(".env.example"), None);
@@ -2363,5 +2817,74 @@ mod tests {
         let with_database = [services::Service::Postgres];
         let (_, value) = start_remedy("environment variable not found: DATABASE_URL", 0, &with_database).unwrap();
         assert!(value.starts_with("postgres://"), "a provided database answers the variable: {value}");
+    }
+
+    #[test]
+    fn the_remedies_of_an_earlier_run_are_in_effect_before_the_first_start() {
+        use crate::sandbox::fake::Fake;
+        let root = util::temp_dir("rustspector-learned-start").unwrap();
+        std::fs::create_dir_all(root.join("server")).unwrap();
+        std::fs::write(root.join("server/config.example.toml"), "[database]\nurl = \"${DATABASE_URL}\"\n").unwrap();
+        let remedies = crate::learned::StartRemedies {
+            args: vec!["serve".into(), "--api-token".into(), "made-up".into()],
+            env: [("DATABASE_URL", "sqlite::memory:"), ("APP_API_KEY", "made-up"), ("MODE", "dev")].into_iter().map(|(name, value)| (name.to_string(), value.to_string())).collect(),
+            workdir: Some("server".into()),
+            files: vec![
+                crate::learned::ConfigFile { path: "server/config.toml".into(), example: "server/config.example.toml".into() },
+                crate::learned::ConfigFile { path: "gone.toml".into(), example: "gone.example.toml".into() },
+            ],
+            writable: vec!["/data".into(), "/etc".into()],
+        };
+        let mut sandbox = Fake::new("rss1-x", Box::new(|_, _| (Fake::answer(200, ""), false)));
+        sandbox.set_env("MODE", "prod");
+        let mut granted = Vec::new();
+        let applied = apply_start_remedies(&mut sandbox, &remedies, &root, &[services::Service::Postgres], &["app"], &mut granted);
+        let setting = |name: &str| sandbox.env.iter().find(|(known, _)| known == name).map(|(_, value)| value.clone());
+        assert!(setting("DATABASE_URL").is_some_and(|value| value.starts_with("postgres://")), "the sidecar of this run answers for its database");
+        assert_eq!(setting("MODE").as_deref(), Some("dev"));
+        // The program's own token, by setting and by option, is the one the verifier presents.
+        assert_eq!(setting("APP_API_KEY").as_deref(), Some(crate::signin::SEED_TOKEN));
+        assert_eq!(sandbox.args, vec!["serve", "--api-token", crate::signin::SEED_TOKEN]);
+        let tokens: Vec<&str> = applied.tokens.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(tokens, vec!["APP_API_KEY", "--api-token"]);
+        assert_eq!(sandbox.workdir.as_deref(), Some("server"));
+        assert_eq!(sandbox.sources.len(), 1, "an example that is gone is left out");
+        assert_eq!(sandbox.sources[0].0, "server/config.toml");
+        assert!(sandbox.sources[0].1.contains("postgres://"), "the example is filled again for this run: {}", sandbox.sources[0].1);
+        assert_eq!((sandbox.writable.clone(), granted.clone()), (vec!["/data".to_string()], vec!["/data".to_string()]), "never a system directory");
+        // What they replaced, to be put back if they do not start the program.
+        assert!(applied.replaced.contains(&("MODE".to_string(), Some("prod".to_string()))));
+        assert!(applied.replaced.contains(&("DATABASE_URL".to_string(), None)));
+        assert_eq!(applied.remedies.files.len(), 1);
+        assert_eq!(applied.remedies.workdir.as_deref(), Some("server"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_request_that_verified_is_kept_with_the_line_that_declared_its_route() {
+        let root = util::temp_dir("rustspector-learned-request").unwrap();
+        std::fs::write(root.join("app.py"), "@app.post('/api/fetch')\ndef fetch():\n    url = request.json['url']\n    return requests.get(url).text\n").unwrap();
+        let mut verified = crate::learned::tests_candidate();
+        verified.class = "ssrf".into();
+        verified.source.file = "app.py".into();
+        verified.source.line = 3;
+        verified.sink.file = "app.py".into();
+        verified.sink.line = 4;
+        verified.entry.route = Some("/api/fetch".into());
+        verified.input.as_mut().unwrap().names = vec!["url".into()];
+        let language = crate::language::Language::Python;
+        let by_model = learned_request(&root, &verified, &[], "model-hint", true, language).unwrap();
+        assert_eq!((by_model.file.as_str(), by_model.lines.clone(), by_model.input.as_str(), by_model.via.as_str()), ("app.py", vec![3, 4], "url", "model-hint"));
+        assert_eq!(by_model.shape.route.as_deref(), Some("/api/fetch"));
+        assert_eq!(by_model.declared.as_ref().map(|line| (line.line, line.pattern.as_str())), Some((1, "@app.post('…')")));
+        // The convention found the route: nothing to learn about the conventions.
+        assert!(learned_request(&root, &verified, &[], "convention-route", false, language).unwrap().declared.is_none());
+        assert!(learned_request(&root, &verified, &[], "repair-fields", false, language).is_none(), "only a shape a convention, a model or the book gave");
+        let by_route = by_declared_route(&verified, "GET", "/api/files/<path:url>");
+        assert_eq!(by_route.input.as_ref().map(|plan| plan.location), Some(crate::model::InputLocation::Path));
+        let flow = token_flow("seeded-token", "rust-routes", &[("Authorization".into(), "Bearer spectorseedtoken".into()), ("X-API-Key".into(), "spectorseedtoken".into())]);
+        assert_eq!((flow.account.as_str(), flow.session.clone()), ("token", vec!["header:Authorization".to_string(), "header:X-API-Key".to_string()]));
+        assert!(!serde_json::to_string(&flow).unwrap().contains("spectorseedtoken"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

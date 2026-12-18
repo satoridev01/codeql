@@ -7,6 +7,8 @@
 //! address, a user name); a field the handler requires beyond those gets a neutral value of
 //! its type. The account never sets a role, a flag or any attribute a visitor could not choose.
 
+use serde::{Deserialize, Serialize};
+
 use crate::driver::RequestSpec;
 use crate::routes::{Extractor, Field, Project, Route};
 use crate::sandbox::Sandbox;
@@ -63,6 +65,124 @@ pub struct Plan {
     pub confirm: Option<String>,
     /// What the source says that limits the plan, for the reason when no session opens.
     pub notes: Vec<String>,
+    /// The web framework whose sign-in this is (`spring`, `django`, `aspnet-identity`,
+    /// `rails-devise`); for the program's own routes, empty until verify names them
+    /// `<language>-routes`. The request book keeps sessions by it.
+    pub framework: String,
+    /// The account an earlier run's session was opened with (`registered`, `seeded`,
+    /// `source-default`, `default`, `setup`), tried before the others (`prefer`).
+    pub first: Option<String>,
+    /// The seeded identity or source default's user name that earlier session took, tried first.
+    pub identity_first: Option<String>,
+    /// That session's login took the e-mail address: by e-mail first.
+    pub email_first: bool,
+}
+
+/// How a session was opened, for the request book: the requests and the names of what carried
+/// it, never a password or a token (those are the run's own and are made anew every run).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Flow {
+    /// The web framework whose sign-in it is (`django`, `spring`, `aspnet-identity`,
+    /// `rails-devise`), or `<language>-routes` for the program's own routes.
+    #[serde(default)]
+    pub framework: String,
+    /// The operator the ledger names the session with (`sign-in`, `django-superuser`,
+    /// `seeded-token` ...).
+    pub operator: String,
+    /// Whose account: `known` (the framework's, or one created in the program's store), `setup`
+    /// (created through the program's first-run setup), `seeded` (from the settings the
+    /// verifier seeded), `source-default` (a default the source gives), `registered` (the
+    /// verifier's own), `default` (a published first-run default), `token` (a token presented
+    /// without a login).
+    pub account: String,
+    /// The user name the login took when it is not the run's own: the seeded identity
+    /// (`spectoradmin`), a source default's or the framework's (`admin`, `user`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    /// The login request that opened the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<FlowStep>,
+    /// The request that created the account first (a registration, a first-run setup, the
+    /// framework's command).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<FlowStep>,
+    /// The login took the e-mail address as the user name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_email: bool,
+    /// Where the anti-CSRF token came from: the form's field (`field:csrfmiddlewaretoken`) or a
+    /// cookie (`cookie:XSRF-TOKEN`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csrf: Option<String>,
+    /// What carries the session: `cookie:<name>`, `header:<name>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session: Vec<String>,
+}
+
+/// A request of a sign-in flow: its route and the names of the fields it sends.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowStep {
+    pub method: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub json: bool,
+}
+
+impl FlowStep {
+    fn of(step: &Step) -> FlowStep {
+        FlowStep {
+            method: step.method.clone(),
+            path: step.path.clone(),
+            fields: step.fields.iter().map(|field| field.name.clone()).collect(),
+            json: step.json,
+        }
+    }
+}
+
+/// The accounts a learned flow may put first in the program's own sign-in routes.
+const FIRST_KINDS: &[&str] = &["setup", "seeded", "source-default", "registered", "default"];
+
+/// The names of what carries a session (`cookie:sessionid`, `header:Authorization`), never
+/// their values.
+pub fn session_names(headers: &[(String, String)]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (key, value) in headers {
+        let found: Vec<String> = if key.eq_ignore_ascii_case("cookie") {
+            value.split(';').filter_map(|pair| pair.split('=').next()).map(str::trim).filter(|name| !name.is_empty()).map(|name| format!("cookie:{name}")).collect()
+        } else {
+            vec![format!("header:{key}")]
+        };
+        for name in found {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+/// Where a form's anti-CSRF token came from, by name only.
+fn csrf_source(csrf: &Csrf) -> Option<String> {
+    csrf.token.as_ref()?;
+    if let Some(field) = &csrf.field {
+        return Some(format!("field:{field}"));
+    }
+    csrf.cookies.iter().filter_map(|pair| pair.split('=').next()).find(|name| is_csrf_name(name)).map(|name| format!("cookie:{name}"))
+}
+
+/// The flow of a session the program's own routes opened.
+fn routes_flow(account: &str, login: Option<&Step>, created_by: Option<&Step>, identity: Option<&str>, by_email: bool, csrf: &Csrf, headers: &[(String, String)]) -> Flow {
+    Flow {
+        account: account.to_string(),
+        identity: identity.map(str::to_string),
+        login: login.map(FlowStep::of),
+        created_by: created_by.map(FlowStep::of),
+        by_email,
+        csrf: csrf_source(csrf),
+        session: session_names(headers),
+        ..Flow::default()
+    }
 }
 
 /// An account the program has without a registration of the verifier's: the user a web
@@ -121,6 +241,8 @@ pub struct Signed {
     pub headers: Vec<(String, String)>,
     pub privileges: Privilege,
     pub operator: String,
+    /// How it was opened, for the request book.
+    pub flow: Flow,
 }
 
 /// The account a program seeds from its own settings, as the PySpector fork sets them: a
@@ -379,6 +501,54 @@ impl Plan {
         }
         names
     }
+
+    /// Puts first what opened an earlier run's session (`flow`), of this repository (`own`) or of
+    /// another program of the same framework: the framework's account of its operator, its login
+    /// among the plan's logins, its user name and whether the login took the e-mail address; and,
+    /// for this repository's own flow only, its account of the program's own routes (seeded,
+    /// source-default, registered, first-run), whose privileges another program's says nothing
+    /// of. Only the order changes: every step of the plan is still tried after those, and nothing
+    /// is added. Whether anything of `flow` applies to this plan.
+    pub fn prefer(&mut self, flow: &Flow, own: bool) -> bool {
+        let mut applies = false;
+        if let Some(at) = self.accounts.iter().position(|known| known.operator == flow.operator) {
+            let known = self.accounts.remove(at);
+            self.accounts.insert(0, known);
+            applies = true;
+        }
+        if let Some(login) = &flow.login {
+            if let Some(at) = self.also.iter().position(|step| step.method == login.method && step.path == login.path) {
+                let step = self.also.remove(at);
+                let earlier = std::mem::replace(&mut self.login, step);
+                self.also.insert(0, earlier);
+                applies = true;
+            } else if self.login.method == login.method && self.login.path == login.path {
+                applies = true;
+            }
+        }
+        // An account of the program's own routes, when the plan has the step that makes it.
+        let possible = match flow.account.as_str() {
+            "setup" => self.setup.is_some(),
+            "seeded" => self.seeded,
+            "source-default" => !self.defaults.is_empty(),
+            "registered" => self.register.is_some(),
+            "default" => self.operator.is_empty(),
+            _ => false,
+        };
+        if own && possible && FIRST_KINDS.contains(&flow.account.as_str()) {
+            self.first = Some(flow.account.clone());
+            applies = true;
+        }
+        if let Some(identity) = &flow.identity {
+            if let Some(at) = self.defaults.iter().position(|(username, _)| username == identity) {
+                let default = self.defaults.remove(at);
+                self.defaults.insert(0, default);
+            }
+            self.identity_first = Some(identity.clone());
+        }
+        self.email_first = flow.by_email;
+        applies
+    }
 }
 
 /// What the report says of the session an operator opened, after "the requests carried".
@@ -506,7 +676,7 @@ pub fn devise_plan(root: &std::path::Path) -> Option<Plan> {
         page: Some(format!("/{resource}/sign_up")),
         ..Step::default()
     };
-    Some(Plan { register: Some(register), login, ..Plan::default() })
+    Some(Plan { register: Some(register), login, framework: "rails-devise".to_string(), ..Plan::default() })
 }
 
 pub fn plan(project: &Project) -> Option<Plan> {
@@ -931,7 +1101,9 @@ pub fn run_identity() -> (String, String) {
 pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<Signed, String> {
     let mut answers: Vec<String> = Vec::new();
     if !plan.accounts.is_empty() {
-        if let Some(signed) = known_accounts(sandbox, plan, &mut answers)? {
+        if let Some(mut signed) = known_accounts(sandbox, plan, &mut answers)? {
+            signed.flow.framework = plan.framework.clone();
+            signed.flow.session = session_names(&signed.headers);
             return Ok(signed);
         }
         // Nothing of the program's own to try beyond them: a login with an account of the
@@ -940,7 +1112,7 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<Signed, String>
             return Err(format!("signing in through {} opened no session ({}{})", plan.describe(), answers.join(", "), limits(plan)));
         }
     }
-    let (headers, privileges) = sign_in_routes(sandbox, plan).map_err(|reason| {
+    let (headers, privileges, mut flow) = sign_in_routes(sandbox, plan).map_err(|reason| {
         let earlier = if answers.is_empty() { String::new() } else { format!("; before it, {}", answers.join(", ")) };
         format!("{reason}{earlier}{}", limits(plan))
     })?;
@@ -948,7 +1120,10 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<Signed, String>
         Some(page) => refreshed(sandbox, page, headers),
         None => headers,
     };
-    Ok(Signed { headers, privileges, operator: plan.operator().to_string() })
+    flow.operator = plan.operator().to_string();
+    flow.framework = plan.framework.clone();
+    flow.session = session_names(&headers);
+    Ok(Signed { headers, privileges, operator: plan.operator().to_string(), flow })
 }
 
 /// What the source says that limits the plan, for a reason.
@@ -1003,8 +1178,26 @@ fn known_accounts(sandbox: &mut dyn Sandbox, plan: &Plan, answers: &mut Vec<Stri
                 }
             }
         }
-        let signed = |headers: Vec<(String, String)>| Signed { headers, privileges: Privilege::High, operator: known.operator.clone() };
+        // The account's flow: a framework's own user is named (`user`); a password never is.
+        let created_by = known.provision.as_ref().map(|_| FlowStep { method: "RUN".to_string(), path: "manage.py createsuperuser".to_string(), ..FlowStep::default() });
+        let flow = |login: Option<FlowStep>, csrf: Option<String>| Flow {
+            operator: known.operator.clone(),
+            account: "known".to_string(),
+            identity: known.username.clone(),
+            login,
+            created_by: created_by.clone(),
+            by_email: known.by_email,
+            csrf,
+            ..Flow::default()
+        };
+        let signed = |headers: Vec<(String, String)>, flow: Flow| Signed { headers, privileges: Privilege::High, operator: known.operator.clone(), flow };
         let token_path = plan.token.as_ref().map(|token| token.path.as_str());
+        let token_step = plan.token.as_ref().map(|token| FlowStep {
+            method: "POST".to_string(),
+            path: token.path.clone(),
+            fields: vec!["username".to_string(), "password".to_string()],
+            json: true,
+        });
         for step in std::iter::once(&plan.login).chain(plan.also.iter()).filter(|step| Some(step.path.as_str()) != token_path) {
             let form = fetch_csrf(sandbox, step);
             for spec in login_requests(step, &account, false, &form, false) {
@@ -1019,7 +1212,7 @@ fn known_accounts(sandbox: &mut dyn Sandbox, plan: &Plan, answers: &mut Vec<Stri
                             headers.retain(|(key, _)| !key.eq_ignore_ascii_case("authorization"));
                             headers.push(header);
                         }
-                        return Ok(Some(signed(headers)));
+                        return Ok(Some(signed(headers, flow(Some(FlowStep::of(step)), csrf_source(&form)))));
                     }
                     Tried::Limited => return Err(format!("signing in through {} opened no session: the login answered 429 ({})", plan.describe(), answers.join(", "))),
                     Tried::Refused(status, _) => answers.push(format!("{}: {} {} answered {status}", known.operator, step.method, step.path)),
@@ -1028,13 +1221,13 @@ fn known_accounts(sandbox: &mut dyn Sandbox, plan: &Plan, answers: &mut Vec<Stri
         }
         if plan.basic {
             match basic_session(sandbox, &account) {
-                Some(headers) => return Ok(Some(signed(headers))),
+                Some(headers) => return Ok(Some(signed(headers, flow(None, None)))),
                 None => answers.push(format!("{}: HTTP Basic was not accepted", known.operator)),
             }
         }
         if let Some(token) = &plan.token {
             match token_header(sandbox, token, &account) {
-                Some(header) => return Ok(Some(signed(vec![header]))),
+                Some(header) => return Ok(Some(signed(vec![header], flow(token_step.clone(), None)))),
                 None => answers.push(format!("{}: POST {} handed out no token", known.operator, token.path)),
             }
         }
@@ -1113,17 +1306,53 @@ impl Provision {
     }
 }
 
+/// The accounts of the program's own sign-in routes, after its first-run setup, in the order
+/// they are tried unless an earlier run's session puts one first (`Plan::first`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// The account the program seeded from the settings the verifier set (or its setup made).
+    Seeded,
+    /// The accounts the program's own source gives a default password.
+    SourceDefaults,
+    /// An account the verifier registers, signed in through the login and its other spellings.
+    Registered,
+    /// The published first-run defaults.
+    FirstRunDefaults,
+}
+
+impl Phase {
+    /// The account kind a flow names this phase with (`Flow::account`).
+    fn kind(self) -> &'static str {
+        match self {
+            Phase::Seeded => "seeded",
+            Phase::SourceDefaults => "source-default",
+            Phase::Registered => "registered",
+            Phase::FirstRunDefaults => "default",
+        }
+    }
+}
+
+/// A session the program's own routes opened: its headers, its privileges and how it was opened.
+type Opening = (Vec<(String, String)>, Privilege, Flow);
+
+/// What a phase of the sign-in came to.
+enum Opened {
+    Session(Box<Opening>),
+    /// A login answered 429.
+    Limited,
+    Nothing,
+}
+
 /// The program's own sign-in routes: setup, seeded and default accounts, then an account the
-/// verifier registers.
-fn sign_in_routes(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, String)>, Privilege), String> {
+/// verifier registers; the account an earlier run's session was opened with first.
+fn sign_in_routes(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<Opening, String> {
     let account = run_account();
     // A program that protects its forms against CSRF hands the token out on the form's page.
     let csrf = fetch_csrf(sandbox, &plan.login);
-    let opened_with = |session: Vec<(String, String)>| with_csrf(session, &csrf);
     // What each step was answered, for the reason when no session opens.
     let mut answers: Vec<String> = Vec::new();
+    let protection = if csrf.token.is_some() { "; the login page handed out an anti-CSRF token" } else { "" };
     let limited = |answers: &[String]| {
-        let protection = if csrf.token.is_some() { "; the login page handed out an anti-CSRF token" } else { "" };
         format!(
             "signing in through {} opened no session: the login answered 429, it limits sign-in attempts ({}{protection})",
             plan.describe(),
@@ -1155,54 +1384,99 @@ fn sign_in_routes(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String
         // Some setups open the administrator's session at once.
         let session = session_of(&response);
         if set_up && !session.is_empty() {
-            return Ok((opened_with(session), Privilege::High));
+            let headers = with_csrf(session, &csrf);
+            let flow = routes_flow("setup", None, Some(setup), Some(SEED_USERNAME), false, &form, &headers);
+            return Ok((headers, Privilege::High, flow));
         }
     }
-    // The account the program seeded from the settings the verifier set comes first.
-    if plan.seeded || set_up {
-        // The seeded identity, then the fixed ones a program that reads only a password
-        // setting gives its first account (`admin`, `admin@example.com`).
-        let identities = [(SEED_USERNAME, SEED_EMAIL), ("admin", "admin@example.com"), ("administrator", "administrator@example.com"), ("root", "root@example.com")];
-        for (index, (username, email)) in identities.into_iter().enumerate() {
-            let seed = Account { username: username.to_string(), email: email.to_string(), password: SEED_PASSWORD.to_string() };
-            for use_email in [false, true] {
-                // The password alone (a program with one password and no accounts) only once.
-                for spec in login_requests(&plan.login, &seed, use_email, &csrf, index == 0) {
-                    match tried(sandbox, &spec) {
-                        Tried::Session(session) => return Ok((opened_with(session), Privilege::High)),
-                        Tried::Limited => return Err(limited(&answers)),
-                        Tried::Refused(..) => {}
+    // No account of the verifier's own can exist when the program has no registration and its
+    // source gives a default account: a login with one only counts a failure.
+    let none_of_ours = plan.register.is_none() && !set_up && !plan.defaults.is_empty();
+    let runs = |phase: Phase| match phase {
+        Phase::Seeded => plan.seeded || set_up,
+        Phase::SourceDefaults => !plan.defaults.is_empty(),
+        Phase::Registered => !none_of_ours,
+        // A framework's own accounts have no first-run defaults to try.
+        Phase::FirstRunDefaults => none_of_ours || plan.operator.is_empty(),
+    };
+    let mut order = vec![Phase::Seeded, Phase::SourceDefaults, Phase::Registered, Phase::FirstRunDefaults];
+    if let Some(at) = plan.first.as_deref().and_then(|kind| order.iter().position(|phase| phase.kind() == kind)) {
+        let phase = order.remove(at);
+        order.insert(0, phase);
+    }
+    for phase in order.into_iter().filter(|phase| runs(*phase)) {
+        let opened = match phase {
+            Phase::Seeded => seeded_account(sandbox, plan, &csrf, set_up),
+            Phase::SourceDefaults => source_defaults(sandbox, plan, &csrf),
+            Phase::Registered => registered_account(sandbox, plan, &csrf, &account, &mut answers),
+            Phase::FirstRunDefaults => first_run_defaults(sandbox, plan, &csrf),
+        };
+        match opened {
+            Opened::Session(opening) => return Ok(*opening),
+            Opened::Limited => return Err(limited(&answers)),
+            Opened::Nothing => {}
+        }
+    }
+    let protection = if none_of_ours || plan.operator.is_empty() { protection } else { "" };
+    Err(format!("signing in through {} opened no session ({}{protection})", plan.describe(), answers.join(", ")))
+}
+
+/// The account the program seeded from the settings the verifier set comes first: the seeded
+/// identity, then the fixed ones a program that reads only a password setting gives its first
+/// account (`admin`, `admin@example.com`); the one an earlier run signed in with first.
+fn seeded_account(sandbox: &mut dyn Sandbox, plan: &Plan, csrf: &Csrf, set_up: bool) -> Opened {
+    let mut identities = vec![(SEED_USERNAME, SEED_EMAIL), ("admin", "admin@example.com"), ("administrator", "administrator@example.com"), ("root", "root@example.com")];
+    if let Some(at) = plan.identity_first.as_deref().and_then(|first| identities.iter().position(|(username, _)| *username == first)) {
+        let identity = identities.remove(at);
+        identities.insert(0, identity);
+    }
+    let emails = if plan.email_first { [true, false] } else { [false, true] };
+    for (username, email) in identities {
+        let seed = Account { username: username.to_string(), email: email.to_string(), password: SEED_PASSWORD.to_string() };
+        for use_email in emails {
+            // The password alone (a program with one password and no accounts) only once.
+            for spec in login_requests(&plan.login, &seed, use_email, csrf, username == SEED_USERNAME) {
+                match tried(sandbox, &spec) {
+                    Tried::Session(session) => {
+                        let headers = with_csrf(session, csrf);
+                        let (kind, created) = if set_up { ("setup", plan.setup.as_ref()) } else { ("seeded", None) };
+                        let flow = routes_flow(kind, Some(&plan.login), created, Some(username), use_email, csrf, &headers);
+                        return Opened::Session(Box::new((headers, Privilege::High, flow)));
                     }
+                    Tried::Limited => return Opened::Limited,
+                    Tried::Refused(..) => {}
                 }
             }
         }
     }
-    // The accounts the program's own source gives a default password (`admin` / `admin1234`):
-    // what an operator who kept the defaults runs with. Before an account of the verifier's
-    // own, whose failed login would count against a lockout.
+    Opened::Nothing
+}
+
+/// The accounts the program's own source gives a default password (`admin` / `admin1234`):
+/// what an operator who kept the defaults runs with. Before an account of the verifier's own,
+/// whose failed login would count against a lockout.
+fn source_defaults(sandbox: &mut dyn Sandbox, plan: &Plan, csrf: &Csrf) -> Opened {
     for (username, password) in plan.defaults.iter().take(MAX_SOURCE_DEFAULTS) {
         let account = Account { username: username.clone(), email: if username.contains('@') { username.clone() } else { format!("{username}@example.com") }, password: password.clone() };
-        for spec in login_requests(&plan.login, &account, username.contains('@'), &csrf, false) {
+        for spec in login_requests(&plan.login, &account, username.contains('@'), csrf, false) {
             match tried(sandbox, &spec) {
-                Tried::Session(session) => return Ok((opened_with(session), Privilege::High)),
-                Tried::Limited => return Err(limited(&answers)),
+                Tried::Session(session) => {
+                    let headers = with_csrf(session, csrf);
+                    let flow = routes_flow("source-default", Some(&plan.login), None, Some(username), username.contains('@'), csrf, &headers);
+                    return Opened::Session(Box::new((headers, Privilege::High, flow)));
+                }
+                Tried::Limited => return Opened::Limited,
                 Tried::Refused(..) => {}
             }
         }
     }
+    Opened::Nothing
+}
+
+/// An account the verifier registers (when the program has a registration route), signed in
+/// through the login, then its other spellings, each with the token of its own page.
+fn registered_account(sandbox: &mut dyn Sandbox, plan: &Plan, csrf: &Csrf, account: &Account, answers: &mut Vec<String>) -> Opened {
     let mut opened = Vec::new();
-    if plan.register.is_none() && !set_up && !plan.defaults.is_empty() {
-        // No account of the verifier's own can exist: a login with one only counts a failure.
-        for spec in default_attempts(plan, &csrf) {
-            match tried(sandbox, &spec) {
-                Tried::Session(session) => return Ok((opened_with(session), Privilege::High)),
-                Tried::Limited => return Err(limited(&answers)),
-                Tried::Refused(..) => {}
-            }
-        }
-        let protection = if csrf.token.is_some() { "; the login page handed out an anti-CSRF token" } else { "" };
-        return Err(format!("signing in through {} opened no session ({}{protection})", plan.describe(), answers.join(", ")));
-    }
     if let Some(register) = &plan.register {
         // The registration form is often served on a page of its own (`/users/sign_up`), not on
         // the path it posts to: the login page's token, valid for the session, stands in.
@@ -1210,7 +1484,7 @@ fn sign_in_routes(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String
         if form.token.is_none() && csrf.token.is_some() {
             form = Csrf { hidden: Vec::new(), ..csrf.clone() };
         }
-        let response = sandbox.send(&request_with(register, &account, false, &form));
+        let response = sandbox.send(&request_with(register, account, false, &form));
         answers.push(format!("registration {} {} answered {}", register.method, register.path, response.status));
         // Some programs open the session at registration already.
         opened = session_of(&response);
@@ -1218,19 +1492,23 @@ fn sign_in_routes(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String
             answers.push(confirm_account(sandbox, &response, needle));
         }
     }
-    // The login, then its other spellings, each with the token of its own page.
     let others: Vec<(&Step, Csrf)> = plan.also.iter().map(|step| (step, fetch_csrf(sandbox, step))).collect();
     let logins = std::iter::once((&plan.login, csrf.clone())).chain(others);
+    let emails = if plan.email_first { [true, false] } else { [false, true] };
     for (step, form) in logins {
-        for use_email in [false, true] {
+        for use_email in emails {
             // A login without a user-name field takes the e-mail address either way.
             if use_email && !step.fields.iter().any(|field| credential(&field.name) == Some("username")) {
                 continue;
             }
-            for spec in login_requests(step, &account, use_email, &form, false) {
+            for spec in login_requests(step, account, use_email, &form, false) {
                 match tried(sandbox, &spec) {
-                    Tried::Session(session) => return Ok((with_csrf(session, &form), Privilege::Low)),
-                    Tried::Limited => return Err(limited(&answers)),
+                    Tried::Session(session) => {
+                        let headers = with_csrf(session, &form);
+                        let flow = routes_flow("registered", Some(step), plan.register.as_ref(), None, use_email, &form, &headers);
+                        return Opened::Session(Box::new((headers, Privilege::Low, flow)));
+                    }
+                    Tried::Limited => return Opened::Limited,
                     Tried::Refused(status, said) if !use_email && !answers.iter().any(|answer| answer.starts_with("login")) => {
                         // A login answered 2xx without a session says why in its body.
                         let why = if status / 100 == 2 && !said.is_empty() { format!(": {said}") } else { String::new() };
@@ -1242,23 +1520,28 @@ fn sign_in_routes(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String
         }
     }
     if !opened.is_empty() {
-        return Ok((opened_with(opened), Privilege::Low));
+        let headers = with_csrf(opened, csrf);
+        let flow = routes_flow("registered", None, plan.register.as_ref(), None, false, csrf, &headers);
+        return Opened::Session(Box::new((headers, Privilege::Low, flow)));
     }
-    // A framework's own accounts have no first-run defaults to try.
-    if !plan.operator.is_empty() {
-        return Err(format!("signing in through {} opened no session ({})", plan.describe(), answers.join(", ")));
-    }
-    // A first account the program creates with a password of its own: the published first-run
-    // defaults, as JSSpector tries them. Few, since a login that counts failures locks.
-    for spec in default_attempts(plan, &csrf) {
+    Opened::Nothing
+}
+
+/// A first account the program creates with a password of its own: the published first-run
+/// defaults, as JSSpector tries them. Few, since a login that counts failures locks.
+fn first_run_defaults(sandbox: &mut dyn Sandbox, plan: &Plan, csrf: &Csrf) -> Opened {
+    for spec in default_attempts(plan, csrf) {
         match tried(sandbox, &spec) {
-            Tried::Session(session) => return Ok((opened_with(session), Privilege::High)),
-            Tried::Limited => return Err(limited(&answers)),
+            Tried::Session(session) => {
+                let headers = with_csrf(session, csrf);
+                let flow = routes_flow("default", Some(&plan.login), None, Some("admin"), false, csrf, &headers);
+                return Opened::Session(Box::new((headers, Privilege::High, flow)));
+            }
+            Tried::Limited => return Opened::Limited,
             Tried::Refused(..) => {}
         }
     }
-    let protection = if csrf.token.is_some() { "; the login page handed out an anti-CSRF token" } else { "" };
-    Err(format!("signing in through {} opened no session ({}{protection})", plan.describe(), answers.join(", ")))
+    Opened::Nothing
 }
 
 /// The path and query of `location` (a redirect's target), against the path `from` it answered.
@@ -2234,5 +2517,90 @@ mod tests {
         assert_eq!(sandbox.sent.iter().filter(|spec| spec.method == "POST" && spec.path == "/Identity/Account/Login").count(), 1);
         assert_eq!(plan.operators(), vec!["identity-register".to_string()]);
         assert!(session_how("identity-register", &plan).contains("ASP.NET Core Identity"));
+    }
+
+    /// A program whose login opens a session for the account registered as `name` only.
+    fn registering(name: String) -> impl FnMut(&RequestSpec) -> crate::driver::Response {
+        move |spec: &RequestSpec| {
+            let body: serde_json::Value = serde_json::from_str(spec.body.as_deref().unwrap_or("null")).unwrap_or_default();
+            match (spec.method.as_str(), spec.path.as_str()) {
+                ("POST", "/api/register") => page(201, &[], "{}"),
+                ("POST", "/api/login") if body["username"] == name.as_str() => page(200, &["sid=s3ss10n; HttpOnly"], r#"{"token": "eyJhbGciOiJIUzI1NiJ9.e30.c2ln"}"#),
+                ("POST", "/api/login") => page(401, &[], "bad credentials"),
+                _ => page(404, &[], ""),
+            }
+        }
+    }
+
+    #[test]
+    fn the_account_an_earlier_run_signed_in_with_is_tried_first_and_its_flow_names_no_secret() {
+        let field = |name: &str| Field { name: name.to_string(), ty: "String".to_string(), optional: false };
+        let (username, password) = run_identity();
+        let plan = || Plan {
+            register: Some(Step { method: "POST".into(), path: "/api/register".into(), json: true, fields: vec![field("username"), field("password")], ..Step::default() }),
+            login: Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("username"), field("password")], ..Step::default() },
+            seeded: true,
+            framework: "rust-routes".into(),
+            ..Plan::default()
+        };
+        // Without the book: the seeded identities first, each a failed login, then the registration.
+        let mut first = Scripted::new("", registering(username.clone()));
+        let signed = sign_in(&mut first, &plan()).expect("a session");
+        let posts: Vec<&str> = first.sent.iter().filter(|spec| spec.method == "POST").map(|spec| spec.path.as_str()).collect();
+        assert!(posts.len() > 2 && posts[0] == "/api/login" && posts.contains(&"/api/register"), "{posts:?}");
+        let flow = &signed.flow;
+        assert_eq!((flow.framework.as_str(), flow.operator.as_str(), flow.account.as_str()), ("rust-routes", "sign-in", "registered"));
+        assert_eq!(flow.login.as_ref().map(|step| (step.path.as_str(), step.fields.clone(), step.json)), Some(("/api/login", vec!["username".to_string(), "password".to_string()], true)));
+        assert_eq!(flow.created_by.as_ref().map(|step| step.path.as_str()), Some("/api/register"));
+        assert_eq!(flow.session, vec!["header:Authorization".to_string(), "cookie:sid".to_string()]);
+        assert_eq!(flow.identity, None, "the run's own account is not named");
+        let kept = serde_json::to_string(flow).unwrap();
+        for secret in [password.as_str(), username.as_str(), "eyJhbGciOiJIUzI1NiJ9", "s3ss10n"] {
+            assert!(!kept.contains(secret), "{secret} in {kept}");
+        }
+        // With it: the registration and the login that opened the session, and nothing before them.
+        let mut elsewhere = plan();
+        assert!(elsewhere.prefer(flow, false), "its login is this plan's");
+        assert!(elsewhere.first.is_none(), "another program's account says nothing of the privileges this one's would have");
+        let mut learned = plan();
+        assert!(learned.prefer(flow, true));
+        assert_eq!(learned.first.as_deref(), Some("registered"));
+        let mut second = Scripted::new("", registering(username.clone()));
+        let again = sign_in(&mut second, &learned).expect("a session");
+        let posts: Vec<&str> = second.sent.iter().filter(|spec| spec.method == "POST").map(|spec| spec.path.as_str()).collect();
+        assert_eq!(posts, vec!["/api/register", "/api/login"]);
+        assert_eq!(&again.flow, flow);
+        // When the program has changed, the rest of the plan still follows.
+        let mut seeded_only = Scripted::new("", registering(SEED_USERNAME.to_string()));
+        let fallback = sign_in(&mut seeded_only, &learned).expect("the seeded account after the registered one");
+        assert_eq!((fallback.flow.account.as_str(), fallback.flow.identity.as_deref()), ("seeded", Some(SEED_USERNAME)));
+    }
+
+    #[test]
+    fn a_learned_flow_puts_its_account_and_login_first_and_adds_nothing() {
+        let known = |operator: &str| Known { username: None, password: Secret::Run, by_email: false, operator: operator.into(), provision: None };
+        let step = |path: &str| Step { method: "POST".into(), path: path.into(), ..Step::default() };
+        let mut plan = Plan { login: step("/admin/login/"), also: vec![step("/accounts/login/")], accounts: vec![known("spring-default-user"), known("django-superuser")], ..Plan::default() };
+        let flow = Flow {
+            operator: "django-superuser".into(),
+            account: "known".into(),
+            login: Some(FlowStep { method: "POST".into(), path: "/accounts/login/".into(), ..FlowStep::default() }),
+            by_email: true,
+            ..Flow::default()
+        };
+        assert!(plan.prefer(&flow, false));
+        assert_eq!((plan.login.path.as_str(), plan.also.len(), plan.also[0].path.as_str()), ("/accounts/login/", 1, "/admin/login/"));
+        assert_eq!(plan.accounts.iter().map(|known| known.operator.as_str()).collect::<Vec<_>>(), vec!["django-superuser", "spring-default-user"]);
+        assert!(plan.email_first && plan.first.is_none());
+        // A flow that names nothing of the plan changes no order.
+        let mut other = Plan { login: step("/login"), ..Plan::default() };
+        assert!(!other.prefer(&Flow { operator: "identity-api".into(), account: "registered".into(), ..Flow::default() }, true));
+        assert!(other.first.is_none(), "no registration to put first");
+        let names = session_names(&[
+            ("Cookie".into(), "sessionid=abc; csrftoken=xyz".into()),
+            ("X-CSRFToken".into(), "xyz".into()),
+            ("Authorization".into(), "Token 9944b0".into()),
+        ]);
+        assert_eq!(names, vec!["cookie:sessionid", "cookie:csrftoken", "header:X-CSRFToken", "header:Authorization"]);
     }
 }

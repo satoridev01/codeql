@@ -218,7 +218,8 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
         elif kind == "repo_finished":
             outcomes[str(event.get("outcome"))] += 1
         elif kind in ("recipe_learned", "recipe_example_learned", "recipe_not_learned", "recipe_retired",
-                      "exploit_recipe_executable", "build_learned"):
+                      "exploit_recipe_executable", "build_learned", "start_learned", "request_learned", "route_learned",
+                      "signin_learned"):
             learning.append([kind.replace("recipe_", "").replace("_", " "), str(event.get("class")), str(event.get("recipe")),
                              str(event.get("repository")), str(event.get("reason") or "")])
         elif kind == "log" and event.get("level") in ("warning", "error"):
@@ -395,8 +396,9 @@ def render(summary: Dict[str, Any]) -> str:
             lines += _table(by_language)
     if summary.get("learning"):
         lines.append("")
-        lines.append("WHAT THE ENGINE LEARNED (recipe proposals of proven, reviewed fixes, and plans that started programs: "
-                     "outcome, class or language, recipe or stack, from, why)")
+        lines.append("WHAT THE ENGINE LEARNED (recipe proposals of proven, reviewed fixes; plans and start remedies that "
+                     "started programs; request shapes, route lines and sign-in flows that verified findings and opened "
+                     "sessions: outcome, class or language, recipe or stack, from, why)")
         lines += _table(summary["learning"][-15:])
     lines.append("")
     lines.append("WHY DRIVEN FINDINGS WERE NOT PROVEN (class, reason, count)")

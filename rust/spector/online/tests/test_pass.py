@@ -56,6 +56,7 @@ FAKE_SCANNER = textwrap.dedent('''\
         assert os.environ.get("SPECTOR_RUN_LABEL", "").startswith("rso-"), os.environ.get("SPECTOR_RUN_LABEL")
         assert "GITHUB_TOKEN" not in os.environ
         assert os.environ.get("SPECTOR_BUILD_BOOK", "").endswith("learned-builds.json"), os.environ.get("SPECTOR_BUILD_BOOK")
+        assert os.environ.get("SPECTOR_REQUEST_BOOK", "").endswith("learned-requests.json"), os.environ.get("SPECTOR_REQUEST_BOOK")
         print('@@SPECTOR_PROGRESS@@{"schema":1,"event":"runtime_started","elapsed_ms":1}', file=sys.stderr)
         print("building", file=sys.stderr)
         findings = []
@@ -84,7 +85,19 @@ FAKE_SCANNER = textwrap.dedent('''\
                     "started_build": {"language": "javascript", "stack": "node", "source": "model", "manifests": ["package.json"],
                                       "manifests_digest": "d", "listened": True,
                                       "plan": {"stack": "node", "fetch": ["npm ci"], "build": [], "start": "node server.js",
-                                               "env": {"PORT": "8080"}, "workdir": "."}}}
+                                               "env": {"PORT": "8080"}, "workdir": "."}},
+                    "start_remedies": [{"language": "javascript", "program": ".#planned", "learned": False, "listened": True,
+                                        "remedies": {"args": ["serve"], "env": {"APP_SECRET": "spector-regenerate:hex:64"}}}],
+                    "request_shapes": [{"fingerprint": "rss1-aaaaaaaaaaaaaaaa", "class": "path-traversal", "language": "javascript",
+                                        "file": "src/main.rs", "lines": [2, 3], "input": "name", "via": "model-hint",
+                                        "shape": {"method": "GET", "route": "/files", "location": "query", "name": "name",
+                                                  "siblings": {}, "setup": [], "encoding": None}},
+                                       {"fingerprint": "rss1-bbbbbbbbbbbbbbbb", "class": "weak-hashing", "language": "javascript",
+                                        "file": "src/main.rs", "lines": [2, 3], "input": "q", "via": "model-hint",
+                                        "shape": {"method": "GET", "route": "/hash", "location": "query", "name": "q"}}],
+                    "signin_flows": [{"framework": "javascript-routes", "operator": "sign-in", "account": "registered",
+                                      "login": {"method": "POST", "path": "/api/login", "fields": ["email", "password"], "json": True},
+                                      "session": ["header:Authorization"]}]}
         for name in ("--out", "--output"):
             json.dump(document, open(opt(name), "w"))
         sys.exit(0)
@@ -287,9 +300,19 @@ class PassTests(unittest.TestCase):
         self.assertEqual(execution["report"]["git"]["revision"], REVISION)
         self.assertNotIn(str(self.directory), json.dumps(execution["report"]), "no path of this host is published")
         self.assertNotIn("started_build", execution["report"], "how the program was built is the engine's, not published")
-        learned = json.loads((self.directory / "state" / "learned-builds.json").read_text(encoding="utf-8"))["builds"]
+        for engine_only in ("start_remedies", "request_shapes", "signin_flows"):
+            self.assertNotIn(engine_only, execution["report"], "what the engine's books learn is not published")
+        builds = json.loads((self.directory / "state" / "learned-builds.json").read_text(encoding="utf-8"))
+        learned = builds["builds"]
         self.assertEqual(learned["o/shop|javascript|."]["plan"]["start"], "node server.js")
         self.assertTrue(any(event["type"] == "build_learned" and event["repository"] == "o/shop" for event in events))
+        self.assertEqual(builds["starts"]["o/shop|javascript|.#planned"]["remedies"]["args"], ["serve"])
+        requests = json.loads((self.directory / "state" / "learned-requests.json").read_text(encoding="utf-8"))
+        self.assertEqual([entry["shape"]["route"] for entry in requests["requests"].values()], ["/files"],
+                         "only the shape of the finding that verified")
+        self.assertEqual([entry["flow"]["operator"] for entry in requests["signins"].values()], ["sign-in"])
+        for kind in ("start_learned", "request_learned", "signin_learned"):
+            self.assertTrue(any(event["type"] == kind and event["repository"] == "o/shop" for event in events), kind)
 
         self.assertEqual(len(reviewer.prompts), 1)
         self.assertIn("canary-file-read", reviewer.prompts[0])

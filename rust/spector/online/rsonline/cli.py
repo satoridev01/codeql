@@ -103,8 +103,8 @@ def parser() -> argparse.ArgumentParser:
     stages.add_argument("--recipe-book", default=None,
                         help="the book of fix recipes the engine learns from proven and reviewed fixes, shared by "
                              "the passes on a host (default: learned-recipes.json in the state directory); the "
-                             "exploit and build books it learns are kept beside it (learned-exploits.json, "
-                             "learned-builds.json)")
+                             "exploit, build and request books it learns are kept beside it (learned-exploits.json, "
+                             "learned-builds.json, learned-requests.json)")
     stages.add_argument("--fix-model", default="claude-sonnet-5-5")
     stages.add_argument("--no-peer-review", action="store_true", help="do not review; nothing can then be synchronized")
     stages.add_argument("--peer-review-model", default="claude-opus-5-5")

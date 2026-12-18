@@ -179,6 +179,9 @@ mod tests {
                 fix: None,
             }],
             started_build: None,
+            start_remedies: Vec::new(),
+            request_shapes: Vec::new(),
+            signin_flows: Vec::new(),
         }
     }
 

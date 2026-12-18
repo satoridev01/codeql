@@ -9,7 +9,10 @@ already say. The adapter shows the learned recipes after the built-in ones
 ones that were proven; one shown often without a single proven fix is retired. Everything is
 generic by construction: the adapter drops a proposal that names the code it came from.
 
-One book is shared by every pass on the host; updates hold an exclusive lock on it.
+One book is shared by every pass on the host; updates hold an exclusive lock on it. So are the
+books kept beside it: the exploit recipes (`learned-exploits.json`), the plans and start remedies
+that started programs (`learned-builds.json`), and the request shapes, route declarations and
+sign-in flows that verified findings and opened sessions (`learned-requests.json`).
 """
 
 import contextlib
@@ -382,6 +385,8 @@ def load_builds(path: Path) -> Dict[str, Any]:
         book = {}
     if not isinstance(book.get("builds"), dict):
         book["builds"] = {}
+    if not isinstance(book.get("starts"), dict):
+        book["starts"] = {}
     return book
 
 
@@ -462,6 +467,378 @@ def record_build(path: Path, build: Mapping[str, Any], repository: str) -> Optio
             for oldest in sorted(builds, key=started_at)[:len(builds) - MAX_BUILDS]:
                 del builds[oldest]
     return change
+
+
+# -- start remedies (in the build book) ------------------------------------------------------
+#
+# What a program's start needed beyond its plan or recipe (`start_remedies` in the verify report:
+# a serving subcommand and the options its command line requires, settings it said it lacked,
+# another working directory, a configuration copied from the repository's example, writable
+# directories, a model's start suggestion), as it was in effect when the program listened. Kept
+# in the build book beside the plans, per repository, language and program: the adapter puts it
+# in effect before the program's first start on the repository's next run. The remedies of a
+# start that failed are never reported, so never written; the book's remedies that did not start
+# the program are dropped (`instead_of`). A secret's value is kept as its shape only.
+
+#: Start remedies the build book keeps at most; the ones that started longest ago go first.
+MAX_STARTS = 5000
+#: What stands for a secret's value: its shape and length (the adapter makes a value of that
+#: shape for every run).
+REGENERATED = re.compile(r"spector-regenerate:(hex|base64|text):\d{1,3}$")
+
+
+def secret_name(name: str) -> bool:
+    """A setting or an option whose value is a secret, as the adapter tells them."""
+    name = name.lstrip("-").replace("-", "_").upper()
+    return (any(word in name for word in ("SECRET", "TOKEN", "PASSWORD", "PASSWD", "PASSPHRASE", "CREDENTIAL",
+                                          "PRIVATE", "SALT", "APIKEY", "API_KEY"))
+            or name in ("KEY", "PASS") or name.endswith(("_KEY", "_PASS", "_PWD")))
+
+
+def _shape(value: str) -> str:
+    return value if REGENERATED.match(value) else "spector-regenerate:text:%d" % min(len(value), 512)
+
+
+def start_remedies(value: Any) -> Optional[Dict[str, Any]]:
+    """The fields of start remedies when `value` has their shape, with every secret's value
+    replaced by its shape (the adapter does so already; a value that slipped through is not
+    written); else `None`."""
+    if not isinstance(value, Mapping):
+        return None
+    args, env, workdir = value.get("args", []), value.get("env", {}), value.get("workdir")
+    files, writable = value.get("files", []), value.get("writable", [])
+    if not (isinstance(args, list) and all(isinstance(argument, str) for argument in args)):
+        return None
+    if not (isinstance(env, Mapping) and all(isinstance(name, str) and isinstance(setting, str) for name, setting in env.items())):
+        return None
+    if workdir is not None and not isinstance(workdir, str):
+        return None
+    if not (isinstance(files, list) and all(isinstance(file, Mapping) and isinstance(file.get("path"), str)
+                                            and isinstance(file.get("example"), str) for file in files)):
+        return None
+    if not (isinstance(writable, list) and all(isinstance(directory, str) for directory in writable)):
+        return None
+    kept: Dict[str, Any] = {}
+    if args:
+        arguments = list(args)
+        for index, argument in enumerate(arguments):
+            flag, equals, setting = argument.partition("=")
+            if equals and flag.startswith("-") and secret_name(flag):
+                arguments[index] = "%s=%s" % (flag, _shape(setting))
+            elif (index > 0 and arguments[index - 1].startswith("-") and "=" not in arguments[index - 1]
+                  and secret_name(arguments[index - 1]) and not argument.startswith("-")):
+                arguments[index] = _shape(argument)
+        kept["args"] = arguments
+    if env:
+        kept["env"] = {name: _shape(setting) if secret_name(name) else setting for name, setting in env.items()}
+    if workdir is not None:
+        kept["workdir"] = workdir
+    if files:
+        kept["files"] = [{"path": file["path"], "example": file["example"]} for file in files]
+    if writable:
+        kept["writable"] = list(writable)
+    return kept
+
+
+def start_key(repository: str, language: str, program: str) -> str:
+    return "%s|%s|%s" % (repository.casefold(), language, program)
+
+
+def record_start(path: Path, started: Mapping[str, Any], repository: str) -> Optional[str]:
+    """Keeps the remedies the adapter reports `repository`'s program listened with. What changed:
+    `learned` (the book had none for this program), `replaced` (other remedies started it),
+    `counted` (the same ones started it again), `dropped` (the book's did not start it, and it
+    started without any), or `None` when the report holds nothing a started program needed."""
+    if not isinstance(started, Mapping) or started.get("listened") is not True or not repository:
+        return None
+    language, program = started.get("language"), started.get("program")
+    remedies = start_remedies(started.get("remedies"))
+    if not (isinstance(language, str) and language and isinstance(program, str) and program) or remedies is None:
+        return None
+    stale = start_remedies(started.get("instead_of")) if started.get("instead_of") is not None else None
+    if not remedies and not stale:
+        return None
+    key = start_key(repository, language, program)
+    now = round(time.time(), 1)
+    with _locked(Path(path), load_builds) as book:
+        starts = book["starts"]
+        entry = starts.get(key)
+        if not remedies:
+            # It listened with nothing beyond its plan: the book's remedies only stood in its way.
+            if isinstance(entry, dict) and entry.get("remedies") == stale:
+                del starts[key]
+                return "dropped"
+            return None
+        if isinstance(entry, dict) and entry.get("remedies") == remedies:
+            entry["started"] = int(entry.get("started") or 0) + 1
+            if started.get("learned") is True:
+                entry["reused"] = int(entry.get("reused") or 0) + 1
+            change = "counted"
+        else:
+            change = "learned" if entry is None else "replaced"
+            entry = {"repository": repository.casefold(), "language": language, "program": program, "remedies": remedies,
+                     "started": 1, "reused": 0, "learned_at": now}
+            starts[key] = entry
+        entry["last_started_at"] = now
+        if len(starts) > MAX_STARTS:
+            def started_at(name: str) -> float:
+                value = starts[name].get("last_started_at") if isinstance(starts[name], dict) else None
+                return float(value) if isinstance(value, (int, float)) else 0.0
+
+            for oldest in sorted(starts, key=started_at)[:len(starts) - MAX_STARTS]:
+                del starts[oldest]
+    return change
+
+
+# -- request shapes, route declarations, sign-in flows (the request book) ---------------------
+#
+# What verified findings and opened sessions, so the next run of a repository does not ask a
+# model or try every account again:
+# - `requests`: the request (method, route, where the input goes and its name, the other
+#   fields, setup requests, the input's encoding) that verified a finding of a handler whose
+#   route the source did not say, as a convention, a model or this book gave it, per repository
+#   and handler (file, function or lines, input). Only shapes of findings the report says
+#   verified are kept. The adapter tries a handler's shape before it asks a model.
+# - `routes`: per language, the lines that declared routes a model had to find (the convention
+#   missed them), by their pattern: evidence for new convention rules, never code.
+# - `signins` and `frameworks`: how sessions were opened (the login route and its fields, where
+#   the anti-CSRF token came from, the names of what carried the session, whose account), per
+#   repository and per framework, with how often. Names only: a password or a token is the run's
+#   own and is never written. The adapter tries a repository's own flow first, and for a
+#   repository of a framework the flow that opened sessions most often.
+
+MAX_REQUESTS_PER_REPOSITORY = 100
+MAX_REQUESTS = 20000
+MAX_ROUTE_LINES_PER_LANGUAGE = 200
+MAX_SIGNINS = 5000
+MAX_FRAMEWORK_FLOWS = 2000
+REQUEST_VIAS = ("convention-route", "model-request", "model-hint", "learned-request")
+FLOW_ACCOUNTS = ("known", "setup", "seeded", "source-default", "registered", "default", "token")
+_NAME = re.compile(r"[A-Za-z0-9_.\-\[\]]{1,120}$")
+_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
+
+
+def request_book_path(recipe_book: Path) -> Path:
+    return Path(recipe_book).with_name("learned-requests.json")
+
+
+def load_requests(path: Path) -> Dict[str, Any]:
+    try:
+        book = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        book = {}
+    if not isinstance(book, dict):
+        book = {}
+    for section in ("requests", "routes", "signins", "frameworks"):
+        if not isinstance(book.get(section), dict):
+            book[section] = {}
+    return book
+
+
+def request_shape(value: Any) -> Optional[Dict[str, Any]]:
+    """The fields of a request shape when `value` has the shape of one (the adapter holds the
+    book's to what a model's suggestion must be when it reads them); else `None`."""
+    if not isinstance(value, Mapping):
+        return None
+    method, route, location = value.get("method"), value.get("route"), value.get("location")
+    name, encoding = value.get("name"), value.get("encoding")
+    siblings, setup = value.get("siblings") or {}, value.get("setup") or []
+    if method is not None and method not in _METHODS:
+        return None
+    if route is not None and not (isinstance(route, str) and route.startswith("/") and len(route) <= 200
+                                  and "://" not in route and "?" not in route and not re.search(r"\s", route)):
+        return None
+    if any(item is not None and not isinstance(item, str) for item in (location, name, encoding)):
+        return None
+    if not (isinstance(siblings, Mapping) and len(siblings) <= 16
+            and all(isinstance(key, str) and isinstance(item, str) for key, item in siblings.items())):
+        return None
+    if not (isinstance(setup, list) and len(setup) <= 3 and all(isinstance(step, Mapping) for step in setup)):
+        return None
+    return {"method": method, "route": route, "location": location, "name": name, "siblings": dict(siblings),
+            "setup": [{"method": step.get("method"), "route": step.get("route"), "json": step.get("json")} for step in setup],
+            "encoding": encoding}
+
+
+def _digest(repository: str) -> str:
+    # Repositories are counted, never named, where the book is shared across them.
+    return hashlib.sha256(repository.lower().encode("utf-8")).hexdigest()[:12]
+
+
+def _route_declaration(item: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    declared = item.get("declared")
+    if not isinstance(declared, Mapping):
+        return None
+    text, pattern, file, line = declared.get("text"), declared.get("pattern"), declared.get("file"), declared.get("line")
+    if not (isinstance(text, str) and text and isinstance(pattern, str) and pattern and isinstance(file, str)
+            and isinstance(line, int)):
+        return None
+    return {"text": text[:200], "pattern": pattern[:200], "extension": file.rsplit(".", 1)[-1][:12] if "." in file else ""}
+
+
+def record_requests(path: Path, shapes: Sequence[Any], repository: str, verified: Sequence[str]) -> List[Tuple[str, Mapping[str, Any]]]:
+    """Keeps the request shapes the adapter reports for `repository`'s findings that verified
+    (`verified`, their fingerprints: a shape of any other finding is not kept), and the lines that
+    declared the routes a model found. What changed, as (`learned`, `counted` or `route`, item)."""
+    verified = set(verified)
+    kept: List[Tuple[str, Mapping[str, Any]]] = []
+    items = []
+    for item in shapes if isinstance(shapes, list) else []:
+        if not isinstance(item, Mapping) or str(item.get("fingerprint")) not in verified or item.get("via") not in REQUEST_VIAS:
+            continue
+        shape = request_shape(item.get("shape"))
+        lines = item.get("lines")
+        texts = [item.get(name) for name in ("file", "class", "language", "input")]
+        if (shape is None or not all(isinstance(text, str) and text for text in texts)
+                or not (isinstance(lines, list) and lines and all(isinstance(line, int) for line in lines[:2]))
+                or (item.get("function") is not None and not isinstance(item.get("function"), str))):
+            continue
+        items.append((item, shape))
+    if not items or not repository:
+        return kept
+    now = round(time.time(), 1)
+    with _locked(Path(path), load_requests) as book:
+        requests, routes = book["requests"], book["routes"]
+        for item, shape in items:
+            key = "|".join([repository.casefold(), str(item["file"]), str(item.get("function") or ""), str(item["input"]),
+                            str(item["class"]), "%s %s" % (shape.get("method") or "ANY", shape.get("route") or "")])
+            entry = requests.get(key)
+            if isinstance(entry, dict) and entry.get("shape") == shape:
+                entry["verified"] = int(entry.get("verified") or 0) + 1
+                if item["via"] == "learned-request":
+                    entry["reused"] = int(entry.get("reused") or 0) + 1
+                change = "counted"
+            else:
+                entry = {"repository": repository.casefold(), "file": item["file"], "function": item.get("function"),
+                         "input": item["input"], "class": item["class"], "language": item["language"], "shape": shape,
+                         "via": item["via"], "verified": 1, "reused": 0, "learned_at": now}
+                requests[key] = entry
+                change = "learned"
+            entry["lines"] = [int(line) for line in item["lines"][:2]]
+            entry["last_verified_at"] = now
+            kept.append((change, item))
+            declared = _route_declaration(item) if item["via"] in ("model-request", "model-hint") else None
+            if declared is not None:
+                route_key = "%s|%s" % (item["language"], declared["pattern"])
+                known = routes.get(route_key)
+                if not isinstance(known, dict):
+                    known = routes[route_key] = dict(declared, language=item["language"], route=shape.get("route"),
+                                                     method=shape.get("method"), seen=0, repositories=[], learned_at=now)
+                    kept.append(("route", item))
+                known["seen"] = int(known.get("seen") or 0) + 1
+                if _digest(repository) not in known["repositories"]:
+                    known["repositories"].append(_digest(repository))
+                known["last_seen_at"] = now
+        _trim(requests, "last_verified_at", MAX_REQUESTS,
+              lambda entry: entry.get("repository") == repository.casefold(), MAX_REQUESTS_PER_REPOSITORY)
+        for language in {str(entry.get("language")) for entry in routes.values() if isinstance(entry, dict)}:
+            _trim(routes, "last_seen_at", None, lambda entry, language=language: entry.get("language") == language,
+                  MAX_ROUTE_LINES_PER_LANGUAGE)
+    return kept
+
+
+def _trim(entries: Dict[str, Any], clock: str, limit: Optional[int],
+          within: Optional[Callable[[Mapping[str, Any]], bool]] = None, limit_within: Optional[int] = None) -> None:
+    """Drops the entries seen longest ago beyond `limit`, and beyond `limit_within` of those
+    `within` selects."""
+    def seen(name: str) -> float:
+        value = entries[name].get(clock) if isinstance(entries[name], dict) else None
+        return float(value) if isinstance(value, (int, float)) else 0.0
+
+    if within is not None and limit_within is not None:
+        selected = [name for name in entries if isinstance(entries[name], dict) and within(entries[name])]
+        for name in sorted(selected, key=seen)[:max(0, len(selected) - limit_within)]:
+            del entries[name]
+    if limit is not None and len(entries) > limit:
+        for name in sorted(entries, key=seen)[:len(entries) - limit]:
+            del entries[name]
+
+
+def _flow_step(value: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(value, Mapping):
+        return None
+    method, path, fields = value.get("method"), value.get("path"), value.get("fields") or []
+    if not (isinstance(method, str) and re.fullmatch(r"[A-Z]{1,10}", method) and isinstance(path, str) and 0 < len(path) <= 200
+            and not re.search(r"[\s\x00-\x1f]", path.replace("manage.py createsuperuser", "x"))):
+        return None
+    if not (isinstance(fields, list) and len(fields) <= 32 and all(isinstance(field, str) and _NAME.match(field) for field in fields)):
+        return None
+    return {"method": method, "path": path, "fields": list(fields), "json": value.get("json") is True}
+
+
+def signin_flow(value: Any) -> Optional[Dict[str, Any]]:
+    """The fields of a sign-in flow when `value` has the shape of one: names of routes, fields,
+    cookies and headers only. Whatever is not a name (a value of a field, a cookie or a header)
+    is not written; `None` when it is no flow."""
+    if not isinstance(value, Mapping):
+        return None
+    operator, account, framework = value.get("operator"), value.get("account"), value.get("framework") or ""
+    if not (isinstance(operator, str) and _NAME.match(operator) and account in FLOW_ACCOUNTS
+            and isinstance(framework, str) and (not framework or _NAME.match(framework))):
+        return None
+    flow: Dict[str, Any] = {"framework": framework, "operator": operator, "account": account}
+    identity = value.get("identity")
+    if isinstance(identity, str) and re.fullmatch(r"[A-Za-z0-9_.@\-]{1,80}", identity):
+        flow["identity"] = identity
+    for name in ("login", "created_by"):
+        step = _flow_step(value.get(name))
+        if step is not None:
+            flow[name] = step
+    if value.get("by_email") is True:
+        flow["by_email"] = True
+    csrf = value.get("csrf")
+    if isinstance(csrf, str) and re.fullmatch(r"(field|cookie):[A-Za-z0-9_.\-\[\]]{1,80}", csrf):
+        flow["csrf"] = csrf
+    session = [name for name in value.get("session") or [] if isinstance(name, str)
+               and re.fullmatch(r"(cookie|header):[A-Za-z0-9_.\-]{1,80}", name)]
+    if session:
+        flow["session"] = session[:12]
+    return flow
+
+
+def flow_key(flow: Mapping[str, Any]) -> str:
+    """What tells one way of signing in from another: whose account, through which requests."""
+    shape = {name: flow.get(name) for name in ("operator", "account", "identity", "by_email")}
+    for name in ("login", "created_by"):
+        step = flow.get(name) if isinstance(flow.get(name), Mapping) else {}
+        shape[name] = "%s %s" % (step.get("method"), step.get("path")) if step else None
+    return hashlib.sha256(json.dumps(shape, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def record_signins(path: Path, flows: Sequence[Any], repository: str) -> List[Tuple[str, Mapping[str, Any]]]:
+    """Counts the sign-in flows the adapter reports opened `repository`'s sessions, per repository
+    and per framework. What changed, as (`learned` or `counted`, flow)."""
+    kept: List[Tuple[str, Mapping[str, Any]]] = []
+    items = [flow for flow in (signin_flow(value) for value in (flows if isinstance(flows, list) else [])) if flow is not None]
+    if not items or not repository:
+        return kept
+    now = round(time.time(), 1)
+    with _locked(Path(path), load_requests) as book:
+        signins, frameworks = book["signins"], book["frameworks"]
+        for flow in items:
+            key = "%s|%s" % (repository.casefold(), flow_key(flow))
+            entry = signins.get(key)
+            if isinstance(entry, dict):
+                entry["opened"] = int(entry.get("opened") or 0) + 1
+                entry["flow"] = flow
+                kept.append(("counted", flow))
+            else:
+                entry = signins[key] = {"repository": repository.casefold(), "framework": flow["framework"], "flow": flow,
+                                        "opened": 1, "learned_at": now}
+                kept.append(("learned", flow))
+            entry["last_opened_at"] = now
+            shared_key = "%s|%s" % (flow["framework"], flow_key(flow))
+            shared = frameworks.get(shared_key)
+            if not isinstance(shared, dict):
+                shared = frameworks[shared_key] = {"framework": flow["framework"], "flow": flow, "opened": 0, "repositories": [],
+                                                   "learned_at": now}
+            shared["opened"] = int(shared.get("opened") or 0) + 1
+            if _digest(repository) not in shared["repositories"] and len(shared["repositories"]) < 200:
+                shared["repositories"].append(_digest(repository))
+            shared["last_opened_at"] = now
+        _trim(signins, "last_opened_at", MAX_SIGNINS)
+        _trim(frameworks, "last_opened_at", MAX_FRAMEWORK_FLOWS)
+    return kept
 
 
 # -- what verifies ---------------------------------------------------------------------------

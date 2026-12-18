@@ -18,6 +18,13 @@ pub struct Fake {
     pub hits: Vec<String>,
     /// Every request the program was sent.
     pub sent: Vec<RequestSpec>,
+    /// How the program is started: its settings, arguments, working directory and writable
+    /// directories, and the source files written for it.
+    pub env: Vec<(String, String)>,
+    pub args: Vec<String>,
+    pub workdir: Option<String>,
+    pub writable: Vec<String>,
+    pub sources: Vec<(String, String)>,
 }
 
 impl Fake {
@@ -26,7 +33,18 @@ impl Fake {
         for directory in ["canary", "out", "app"] {
             std::fs::create_dir_all(root.join(directory)).expect("the sandbox layout");
         }
-        Fake { root, handler, fingerprint: fingerprint.to_string(), hits: Vec::new(), sent: Vec::new() }
+        Fake {
+            root,
+            handler,
+            fingerprint: fingerprint.to_string(),
+            hits: Vec::new(),
+            sent: Vec::new(),
+            env: Vec::new(),
+            args: Vec::new(),
+            workdir: None,
+            writable: Vec::new(),
+            sources: Vec::new(),
+        }
     }
 
     /// A response with this status and body.
@@ -59,7 +77,9 @@ impl Sandbox for Fake {
         Ok(())
     }
 
-    fn update_source(&mut self, _file: &str, _content: &str) -> Result<(), StageError> {
+    fn update_source(&mut self, file: &str, content: &str) -> Result<(), StageError> {
+        self.sources.retain(|(known, _)| known != file);
+        self.sources.push((file.to_string(), content.to_string()));
         Ok(())
     }
 
@@ -67,13 +87,33 @@ impl Sandbox for Fake {
         Ok(())
     }
 
-    fn set_env(&mut self, _key: &str, _value: &str) {}
+    fn set_env(&mut self, key: &str, value: &str) {
+        self.env.retain(|(known, _)| known != key);
+        self.env.push((key.to_string(), value.to_string()));
+    }
 
-    fn remove_env(&mut self, _key: &str) {}
+    fn settings(&self) -> Vec<(String, String)> {
+        self.env.clone()
+    }
 
-    fn set_args(&mut self, _args: Vec<String>) {}
+    fn remove_env(&mut self, key: &str) {
+        self.env.retain(|(known, _)| known != key);
+    }
 
-    fn set_workdir(&mut self, _directory: String) {}
+    fn set_args(&mut self, args: Vec<String>) {
+        self.args = args;
+    }
+
+    fn set_workdir(&mut self, directory: String) {
+        self.workdir = Some(directory);
+    }
+
+    fn add_writable(&mut self, directory: String) -> bool {
+        if !self.writable.contains(&directory) {
+            self.writable.push(directory);
+        }
+        true
+    }
 
     fn alive(&mut self) -> bool {
         true

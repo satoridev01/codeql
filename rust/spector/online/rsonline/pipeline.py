@@ -438,6 +438,52 @@ class Pipeline:
             self.emit("build_learned", repository=job.name, **{"class": build.get("language")}, recipe=plan.get("stack"),
                       reason="%s: the %s plan started the program" % (change, build.get("source")))
 
+    def _learn_starts(self, job: Job, starts: Any) -> None:
+        """The remedies the verify report says the repository's programs listened with, into the
+        build book beside their plans; a program that needed none (or did not start) changes nothing."""
+        for started in starts if isinstance(starts, list) else []:
+            if not isinstance(started, dict):
+                continue
+            try:
+                change = recipes.record_start(recipes.build_book_path(self.recipe_book()), started, job.name)
+            except OSError as error:
+                self.log("warning", "the learned build book could not be updated: %s" % error)
+                return
+            if change in ("learned", "replaced", "dropped"):
+                remedies = started.get("remedies") if isinstance(started.get("remedies"), dict) else {}
+                self.emit("start_learned", repository=job.name, **{"class": started.get("language")}, recipe=started.get("program"),
+                          reason="%s: the program listened with %s" % (change, ", ".join(sorted(remedies)) or "no remedy"))
+
+    def _learn_requests(self, job: Job, document: Mapping[str, Any]) -> None:
+        """The request shapes that verified the report's findings (only those it says verified),
+        the lines that declared the routes a model found, and the sign-in flows that opened its
+        sessions, into the request book."""
+        verified = [str(item.get("fingerprint")) for item in document.get("findings") or []
+                    if isinstance(item, dict) and isinstance(item.get("exploitation"), dict)
+                    and item["exploitation"].get("outcome") == "verified"]
+        book = recipes.request_book_path(self.recipe_book())
+        try:
+            shapes = recipes.record_requests(book, document.get("request_shapes") or [], job.name, verified)
+            flows = recipes.record_signins(book, document.get("signin_flows") or [], job.name)
+        except OSError as error:
+            self.log("warning", "the learned request book could not be updated: %s" % error)
+            return
+        for change, item in shapes:
+            shape = item.get("shape") if isinstance(item.get("shape"), dict) else {}
+            if change == "route":
+                declared = item.get("declared") if isinstance(item.get("declared"), dict) else {}
+                self.emit("route_learned", repository=job.name, **{"class": item.get("language")}, recipe=declared.get("pattern"),
+                          reason="the line that declared %s, which the convention missed" % shape.get("route"))
+            elif change == "learned":
+                self.emit("request_learned", repository=job.name, **{"class": item.get("class")},
+                          recipe="%s %s" % (shape.get("method") or "ANY", shape.get("route") or "?"),
+                          reason="verified through %s, for %s" % (item.get("via"), item.get("file")))
+        for change, flow in flows:
+            if change == "learned":
+                login = flow.get("login") if isinstance(flow.get("login"), dict) else {}
+                self.emit("signin_learned", repository=job.name, **{"class": flow.get("framework")}, recipe=flow.get("operator"),
+                          reason="a session of the %s account%s" % (flow.get("account"), ", %s %s" % (login.get("method"), login.get("path")) if login else ""))
+
     def scanner_env(self, job: Job, extra: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
         env = util.child_env({
             "SPECTOR_RUN_LABEL": job.label,
@@ -461,8 +507,11 @@ class Pipeline:
         # What verified findings of the same structure in other repositories teaches the verifier.
         env["SPECTOR_EXPLOIT_RECIPE_BOOK"] = str(recipes.exploit_book_path(self.recipe_book()))
         # The plans that built and started programs: a repository's own is tried first, and the
-        # build agent is shown those of the same stack.
+        # build agent is shown those of the same stack; and the remedies its program listened with.
         env["SPECTOR_BUILD_BOOK"] = str(recipes.build_book_path(self.recipe_book()))
+        # The request shapes that verified findings of a repository's handlers, and the sign-in
+        # flows that opened its sessions (and its framework's): tried before a model, and first.
+        env["SPECTOR_REQUEST_BOOK"] = str(recipes.request_book_path(self.recipe_book()))
         # Satori's callback service names the SSRF marker (`src/callback.rs`): the adapter
         # registers callbacks as the account the findings are published with.
         token = self.callback_token()
@@ -763,6 +812,8 @@ class Pipeline:
             return outcome
         job.document = document
         self._learn_build(job, document.get("started_build"))
+        self._learn_starts(job, document.get("start_remedies"))
+        self._learn_requests(job, document)
         findings = [item for item in document["findings"] if isinstance(item, dict)]
         driven = [item for item in findings if str(item.get("fingerprint")) in set(job.drivable)]
         outcomes: Counter = Counter()
