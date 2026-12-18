@@ -850,6 +850,9 @@ fn run_group_steps(
     let forged_tokens: std::cell::OnceCell<Vec<String>> = std::cell::OnceCell::new();
     // The group whose vulnerability a candidate already verified, and that candidate.
     let mut verified_groups: BTreeMap<usize, usize> = BTreeMap::new();
+    // The program's routes asked a candidate for credentials (a 401, a redirect to its login), and
+    // a sign-in then opened a session: later candidates sign in first when their route asks too.
+    let mut signin_asked = false;
     for index in &active {
         let candidate = &file.candidates[*index];
         if let Some(first) = groups.get(index).and_then(|group| verified_groups.get(group)) {
@@ -1304,6 +1307,27 @@ fn run_group_steps(
                 }
             }
         }
+        // The program's routes asked an earlier candidate to sign in, and a sign-in then opened a
+        // session: this route is asked once without one, and signed in first when it asks too,
+        // instead of every payload being sent anonymously to be redirected to the login.
+        if !keyless && signin_asked && session.auth.is_empty() {
+            if let Some(plan) = &signin_plan {
+                if let Some(operator) = sign_in_first(&mut session, plan) {
+                    progress.debug(format!(
+                        "the route asked to sign in, as the program's routes did before: signed in first through {} ({operator})",
+                        plan.describe()
+                    ));
+                    tried_by.push(operator);
+                    worked.signed_in(session.flow.as_ref());
+                    if flow_applies {
+                        tried_by.push("learned-signin".to_string());
+                        if as_learned(session.flow.as_ref()) {
+                            enabled_by.push("learned-signin".to_string());
+                        }
+                    }
+                }
+            }
+        }
         let (mut exploitation, mut hit) = exploit::verify(&mut session);
         // A token this repository's program accepted on an earlier run (the seeded one, the one it
         // wrote, one signed with a secret the verifier knows), presented first on a refusal: before
@@ -1354,12 +1378,15 @@ fn run_group_steps(
             let mut signed = false;
             let mut via = "sign-in".to_string();
             let mut signed_as_learned = false;
+            // The route asked for credentials (a 401, a redirect to the login), not only refused.
+            let asked = session.answered_with(&[401]);
             if let Some(plan) = &signin_plan {
                 match session.sign_in(plan) {
                     Ok(()) => {
                         via = session.signed_by.clone().unwrap_or(via);
                         progress.debug(format!("answered 401/403: signed in through {} ({via}) and trying again", plan.describe()));
                         signed = true;
+                        signin_asked |= asked;
                         worked.signed_in(session.flow.as_ref());
                         signed_as_learned = as_learned(session.flow.as_ref());
                     }
@@ -1884,6 +1911,25 @@ fn token_flow(operator: &str, framework: &str, headers: &[(String, String)]) -> 
         account: "token".to_string(),
         session: crate::signin::session_names(headers),
         ..crate::signin::Flow::default()
+    }
+}
+
+/// Signs in before the attack, for a program whose routes asked an earlier candidate for
+/// credentials: when the route answers one request with a harmless value, sent without a session,
+/// with a 401 or a redirect to the login. A route that answers it otherwise is attacked without a
+/// session first, as any route is, so a finding it verifies there needs no privileges and is not
+/// reported as needing them. The operator that opened the session, when one was opened.
+fn sign_in_first<'a>(session: &mut Session<'a>, plan: &'a crate::signin::Plan) -> Option<String> {
+    let answer = exploit::answer_to_harmless(session)?;
+    if !exploit::asks_to_sign_in(&answer) {
+        return None;
+    }
+    match session.sign_in(plan) {
+        Ok(()) => Some(session.signed_by.clone().unwrap_or_else(|| "sign-in".to_string())),
+        Err(reason) => {
+            session.progress.debug(reason);
+            None
+        }
     }
 }
 
@@ -2648,6 +2694,62 @@ mod tests {
         // An account of the program's own routes is named by its kind.
         assert!(crate::signin::session_how("sign-in", Some("seeded"), None).contains("from the settings the verifier seeded"));
         assert!(crate::signin::session_how("sign-in", Some("registered"), None).contains("registered and signed in"));
+    }
+
+    #[test]
+    fn a_route_that_asks_to_sign_in_is_attacked_with_the_session_and_one_that_serves_anonymous_requests_without_it() {
+        use crate::sandbox::fake::Fake;
+        // pygoat's labs: `login_required` redirects an anonymous request to the login.
+        let program: crate::sandbox::fake::Handler = Box::new(|spec, _| {
+            let signed = spec.headers.iter().any(|(key, value)| key.eq_ignore_ascii_case("cookie") && value.contains("sessionid="));
+            match (spec.method.as_str(), spec.path.split('?').next().unwrap_or_default()) {
+                ("GET", "/login/") => (Fake::answer(200, "<form method=\"post\"></form>"), false),
+                ("POST", "/login/") => {
+                    let mut response = Fake::answer(302, "");
+                    response.headers = vec![("Set-Cookie".into(), "sessionid=s3ss10n; Path=/".into()), ("Location".into(), "/".into())];
+                    (response, false)
+                }
+                ("POST", "/public/read") => (Fake::answer(200, "no such file"), false),
+                _ if signed => (Fake::answer(200, "no such file"), false),
+                (_, path) => {
+                    let mut response = Fake::answer(302, "");
+                    response.headers = vec![("Location".into(), format!("/login/?next={path}"))];
+                    (response, false)
+                }
+            }
+        });
+        let field = |name: &str| crate::routes::Field { name: name.into(), ty: "String".into(), optional: false };
+        let plan = crate::signin::Plan {
+            login: crate::signin::Step { method: "POST".into(), path: "/login/".into(), fields: vec![field("username"), field("password")], ..Default::default() },
+            accounts: vec![crate::signin::Known {
+                username: Some("spectorab12".into()),
+                password: crate::signin::Secret::Given("Tz0123!Qa#9w".into()),
+                by_email: false,
+                operator: "django-superuser".into(),
+                provision: None,
+                admin: true,
+            }],
+            ..Default::default()
+        };
+        let mut lab = crate::learned::tests_candidate();
+        lab.entry.route = Some("/labs/read".into());
+        let mut sandbox = Fake::new(&lab.fingerprint, program);
+        let progress = Progress::new(false, false, None);
+        let mut session = Session::new(&mut sandbox, &lab, &progress, "original");
+        assert_eq!(sign_in_first(&mut session, &plan).as_deref(), Some("django-superuser"));
+        assert!(session.auth.iter().any(|(_, value)| value.contains("sessionid=s3ss10n")));
+        assert_eq!(session.tried, 1, "one anonymous request, not every payload");
+        drop(session);
+        let posts = |sandbox: &Fake, path: &str| sandbox.sent.iter().filter(|spec| spec.method == "POST" && spec.path.starts_with(path)).count();
+        assert_eq!(posts(&sandbox, "/labs/read"), 1);
+        // A route that serves anonymous requests is attacked without a session first.
+        let mut public = crate::learned::tests_candidate();
+        public.entry.route = Some("/public/read".into());
+        let mut session = Session::new(&mut sandbox, &public, &progress, "original");
+        assert_eq!(sign_in_first(&mut session, &plan), None);
+        assert!(session.auth.is_empty() && session.signed_by.is_none());
+        drop(session);
+        assert_eq!(posts(&sandbox, "/login/"), 1, "no sign-in for it");
     }
 
     #[test]
