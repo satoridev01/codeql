@@ -159,7 +159,11 @@ pub fn apply(candidate: &Candidate, hint: &Hint) -> Option<Candidate> {
     if let Some(route) = &hint.route {
         // `{INPUT}` marks the input's own placeholder; it is the only placeholder left.
         let input_name = name.clone().unwrap_or_else(|| "input".to_string());
-        shaped.entry.route = Some(route.replace("{INPUT}", &format!("{{{input_name}}}")));
+        // An input the program takes in a catch-all (`{*path}`) stays one: separators are
+        // sent unencoded only to a catch-all.
+        let catch_all = plan.location == InputLocation::Path && crate::exploit::in_catch_all(candidate, &plan, 0);
+        let placeholder = if catch_all { format!("{{*{input_name}}}") } else { format!("{{{input_name}}}") };
+        shaped.entry.route = Some(route.replace("{INPUT}", &placeholder));
         position = if location == InputLocation::Path { Some(0) } else { None };
     }
     let mut siblings: Vec<Sibling> = Vec::new();
@@ -533,6 +537,26 @@ mod tests {
         assert!(spec.path.contains("file=Li4vLi4vZXRjL3Bhc3N3ZA"), "{}", spec.path);
         assert_eq!(crate::exploit::encode_value("base64url", "??>"), "Pz8-");
         assert_eq!(crate::exploit::encode_value("hex", "ab"), "6162");
+    }
+
+    #[test]
+    fn a_catch_all_input_stays_one_in_a_suggested_route() {
+        let hint = parse("{\"route\": \"/api/files/{INPUT}\", \"location\": \"path\", \"name\": \"path\"}").unwrap();
+        let mut candidate = crate::learned::tests_candidate();
+        candidate.entry.route = Some("/files/{*path}".to_string());
+        candidate.input = Some(crate::model::InputPlan {
+            location: InputLocation::Path,
+            names: vec!["path".to_string()],
+            position: None,
+            siblings: Vec::new(),
+            encoding: None,
+            prefix: None,
+        });
+        let shaped = apply(&candidate, &hint).unwrap();
+        assert_eq!(shaped.entry.route.as_deref(), Some("/api/files/{*path}"));
+        assert!(crate::exploit::shapes(&shaped).iter().any(|shape| shape.raw_path), "separators are still sent unencoded");
+        candidate.entry.route = Some("/files/{path}".to_string());
+        assert_eq!(apply(&candidate, &hint).unwrap().entry.route.as_deref(), Some("/api/files/{path}"));
     }
 
     #[test]
