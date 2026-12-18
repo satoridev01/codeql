@@ -1,0 +1,42 @@
+#!/bin/bash
+# A targeted pass beside the main one: target.sh <name> [rustspector online options], for example
+#   target.sh bench --repos ~/rustspector-online/bench-repos.txt --verify-intentionally-vulnerable --codeql-query-test
+#   target.sh look --repo owner/name
+# The named repositories are analyzed with Satori sync on (profile satoridev04), then again each
+# time a new revision is installed (hotswap.sh), so their results follow the improvements.
+# State: ~/rustspector-online/targets/<name>; `touch targets/<name>/halt` ends the loop.
+# One pass per execution: the script runs itself again for the next one, so a loop always runs
+# the target.sh update.sh installed from the source (rust/spector/online/ops), never an old copy.
+# Dashboard: rustspector online --watch --out ~/rustspector-online/targets/<name>
+D=$HOME/rustspector-online
+name=${1:?usage: target.sh <name> [rustspector online options]}; shift
+case "$name" in *[!A-Za-z0-9_-]*) echo "a name is letters, digits, - and _" >&2; exit 2;; esac
+T=$D/targets/$name
+mkdir -p "$T"
+export PATH=$D/bin:$HOME/.nvm/versions/node/v22.22.3/bin:$HOME/.cargo/bin:$HOME/.local/bin:$PATH
+export PYTHONUNBUFFERED=1 RUSTSPECTOR_CODEQL=$HOME/rustspector/codeql/codeql
+unset GITHUB_TOKEN GH_TOKEN GITHUB_TOKENS
+cd "$D"
+# RUSTSPECTOR_BIN selects the binary: the canary targets run bin-canary/rustspector.
+BIN=${RUSTSPECTOR_BIN:-$D/bin/rustspector}
+printf '%q ' "$@" > "$T/args"
+[ -e "$T/halt" ] && exit 0
+{
+  seen="$(cat "$BIN.rev" packs.rev 2>/dev/null | tr '\n' ' ')"
+  echo "$(date -u +%FT%TZ) start $seen" >> "$T/passes.log"
+  "$BIN" online --out "$T/state" --packs "$D/packs" --no-tui --recipe-book "$D/learned-recipes.json" \
+    --satori-sync --satori-profile satoridev04 --analyze-uncontactable --analyze-reported \
+    --parallel-static 2 --parallel-verify 2 --clone-timeout 600 --static-timeout 3600 \
+    --build-timeout 2700 --verify-timeout 4500 --max-candidates 20 "$@"
+  rc=$?
+  echo "$(date -u +%FT%TZ) exit $rc $seen" >> "$T/passes.log"
+  # A pass that failed (its preflight: Satori or GitHub not answering) is tried again in ten
+  # minutes, not left waiting for the next revision.
+  if [ "$rc" -ne 0 ] && [ ! -e "$T/halt" ]; then sleep 600; exec "$D/target.sh" "$name" "$@"; fi
+  # Again when a new revision is installed, and no sooner than MIN_GAP seconds after this pass
+  # started (the benchmarks need not re-run for every hot swap; the online pass needs the disk).
+  started_at=$(date +%s)
+  while [ ! -e "$T/halt" ] && { [ "$(cat "$BIN.rev" packs.rev 2>/dev/null | tr '\n' ' ')" = "$seen" ] || [ $(( $(date +%s) - started_at )) -lt "${MIN_GAP:-0}" ]; }; do sleep 300; done
+}
+[ -e "$T/halt" ] && exit 0
+exec "$D/target.sh" "$name" "$@"

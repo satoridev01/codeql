@@ -1,0 +1,26 @@
+#!/bin/bash
+# RustSpector online on this host: recently pushed public Rust repositories, analyzed in Docker,
+# peer-approved verified findings synchronized to Satori as satoridev04.
+# GitHub traffic uses the satoridev02 token in ~/.config/rustspector/github-tokens only.
+# Before every pass update.sh installs the current source revision and its packs.
+# `touch ~/rustspector-online/halt` ends the loop after the pass; `stop.sh` ends the pass.
+# One pass per execution: the script runs itself again for the next one, so the loop always runs
+# the run.sh update.sh installed from the source (rust/spector/online/ops), never an old copy.
+D=$HOME/rustspector-online
+export PATH=$D/bin:$HOME/.nvm/versions/node/v22.22.3/bin:$HOME/.cargo/bin:$HOME/.local/bin:$PATH
+export PYTHONUNBUFFERED=1
+export RUSTSPECTOR_CODEQL=$HOME/rustspector/codeql/codeql
+unset GITHUB_TOKEN GH_TOKEN GITHUB_TOKENS
+cd $D
+[ -e $D/halt ] && exit 0
+if ! $D/update.sh; then
+  echo "$(date -u +%FT%TZ) update failed" >> $D/passes.log; sleep 300; exec $D/run.sh "$@"
+fi
+FLAGS=$(cat $D/flags 2>/dev/null)
+echo "$(date -u +%FT%TZ) start rev=$(cat $D/bin/rustspector.rev 2>/dev/null) $FLAGS" >> $D/passes.log
+$D/bin/rustspector online --out $D/state --packs $D/packs --no-tui --recipe-book $D/learned-recipes.json $FLAGS "$@"
+rc=$?
+echo "$(date -u +%FT%TZ) exit $rc" >> $D/passes.log
+[ -e $D/halt ] && exit 0
+sleep 60
+exec $D/run.sh "$@"
