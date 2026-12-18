@@ -1288,7 +1288,7 @@ fn run_group_steps(
         // Placeholders are minted per run and per input, so the answer names exactly one.
         if exploitation.outcome == "not-reproduced" && !progress.exhausted() {
             if let Some(moved) = session.echoed.clone().and_then(|echoed| exploit::relocate(session.candidate, &echoed)) {
-                let to = moved.input.as_ref().map(|plan| format!("{:?} input `{}`", plan.location, plan.names[0])).unwrap_or_default();
+                let to = moved.input.as_ref().map(|plan| format!("{} input `{}`", format!("{:?}", plan.location).to_lowercase(), plan.names[0])).unwrap_or_default();
                 progress.debug(format!("an answer named the placeholder sent in the {to}: trying the value there"));
                 relocated = Some(moved);
                 let before = session.candidate;
