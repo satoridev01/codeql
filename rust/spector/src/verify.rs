@@ -1429,7 +1429,15 @@ fn run_group_steps(
                 }
             }
         }
-        if exploitation.outcome == "not-reproduced" && !mcp && hints < MAX_HINTS && !progress.exhausted() {
+        // A model's request shapes: not for Rust, whose routes, inputs and their types are read
+        // from the source (363 tries in a day of the online pass, none enabled a verification;
+        // on Go, 2 of 108 did).
+        if exploitation.outcome == "not-reproduced"
+            && !mcp
+            && language != crate::language::Language::Rust
+            && hints < MAX_HINTS
+            && !progress.exhausted()
+        {
             if let Some(model) = options.fix.as_ref().filter(|fix| fix.llm) {
                 let answered = exploit::answer_to_harmless(&mut session).unwrap_or_default();
                 // The first suggestion, then, when it was answered without reaching the sink,
