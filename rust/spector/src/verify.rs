@@ -1059,6 +1059,8 @@ fn run_group_steps(
         let repaired: Option<Candidate>;
         // The input with a value of the shape the program's validator asks for before the attack.
         let prefixed: Option<Candidate>;
+        // The value moved to the input whose placeholder the program's answer named.
+        let relocated: Option<Candidate>;
         let mut session = Session::new(sandbox.as_mut(), candidate, progress, "original");
         session.root = Some(root.to_path_buf());
         session.plan = signin_plan.clone();
@@ -1278,6 +1280,30 @@ fn run_group_steps(
                     } else {
                         session.candidate = candidate;
                     }
+                }
+            }
+        }
+        // An answer that named the placeholder minted for another input of the request (`no
+        // adapter spector1a2b3c4d`): the program read that input, and the value goes there.
+        // Placeholders are minted per run and per input, so the answer names exactly one.
+        if exploitation.outcome == "not-reproduced" && !progress.exhausted() {
+            if let Some(moved) = session.echoed.clone().and_then(|echoed| exploit::relocate(session.candidate, &echoed)) {
+                let to = moved.input.as_ref().map(|plan| format!("{:?} input `{}`", plan.location, plan.names[0])).unwrap_or_default();
+                progress.debug(format!("an answer named the placeholder sent in the {to}: trying the value there"));
+                relocated = Some(moved);
+                let before = session.candidate;
+                session.candidate = relocated.as_ref().unwrap_or(candidate);
+                let (retried, retried_hit) = exploit::verify(&mut session);
+                tried_by.push("placeholder-relocation".to_string());
+                if retried.is_verified() {
+                    exploitation = retried;
+                    exploitation.how = exploitation.how.take().map(|how| {
+                        format!("{how}; the value was sent in the {to}, whose placeholder the program's answer to the built-in request named")
+                    });
+                    hit = retried_hit;
+                    enabled_by.push("placeholder-relocation".to_string());
+                } else {
+                    session.candidate = before;
                 }
             }
         }
