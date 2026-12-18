@@ -22,14 +22,102 @@ pub fn plan(root: &Path, language: Language, files: &[String]) -> Option<BuildPl
     let base = root.join(&directory);
     let mut plan = match language {
         Language::JavaScript => node(&base)?,
-        Language::Python => return python(root, &base, files).map(run_in_workdir),
+        Language::Python => {
+            return python(root, &base, files).map(|mut plan| {
+                pin_version(&mut plan, root, &base);
+                run_in_workdir(plan)
+            })
+        }
         Language::Java => java(&base)?,
         Language::Ruby => ruby(&base)?,
         Language::CSharp => dotnet(&base)?,
         _ => return None,
     };
     plan.workdir = if directory.is_empty() { ".".to_string() } else { directory };
+    pin_version(&mut plan, root, &base);
     Some(run_in_workdir(plan))
+}
+
+/// The plan's stack pinned to the version the project asks for (`ruby-3.4` for a Gemfile's
+/// `ruby "3.4.1"`), from the program's directory or the repository's root: an exact version
+/// (`.ruby-version`, `.python-version`, `.nvmrc`, `^20`, `~=3.10`, `global.json`, `net8.0`) is
+/// the listed version nearest it; a lower bound (`>=3.8`, a Java release) keeps the default when
+/// the default meets it. The default's own version stays the plain stack.
+fn pin_version(plan: &mut BuildPlan, root: &Path, base: &Path) {
+    let family = plan.stack.clone();
+    let Some((_, versions, _)) = crate::build_agent::VERSIONS.iter().find(|(name, _, _)| *name == family) else { return };
+    let read = |name: &str| -> Option<String> { [base, root].iter().find_map(|directory| std::fs::read_to_string(directory.join(name)).ok()) };
+    let json = |name: &str| read(name).and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    let tag = |text: &str, name: &str| text.split(&format!("<{name}>")).nth(1).and_then(|rest| rest.split('<').next()).map(|value| value.trim().to_string());
+    let csproj_framework = || {
+        std::fs::read_dir(base).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|ext| ext == "csproj")).find_map(|path| {
+            let text = std::fs::read_to_string(path).ok()?;
+            tag(&text, "TargetFramework").filter(|framework| framework.starts_with("net") && !framework.starts_with("netstandard")).map(|framework| framework[3..].to_string())
+        })
+    };
+    // (what the project says, whether it is a lower bound)
+    let wanted: Option<(String, bool)> = match family.as_str() {
+        "ruby" => read(".ruby-version").map(|text| (text.trim().trim_start_matches("ruby-").to_string(), false)).or_else(|| {
+            read("Gemfile").and_then(|text| {
+                text.lines().find_map(|line| line.trim().strip_prefix("ruby ").filter(|rest| !rest.contains("file:")).map(|rest| {
+                    let rest = rest.trim().trim_matches(|c| c == '"' || c == '\'');
+                    (rest.to_string(), rest.starts_with(">"))
+                }))
+            })
+        }),
+        "python" => read(".python-version")
+            .map(|text| (text.lines().next().unwrap_or_default().trim().to_string(), false))
+            .or_else(|| read("runtime.txt").map(|text| (text.trim().trim_start_matches("python-").to_string(), false)))
+            .or_else(|| {
+                read("pyproject.toml").and_then(|text| {
+                    text.lines().find_map(|line| line.trim().strip_prefix("requires-python").map(|rest| {
+                        let rest = rest.trim_start_matches([' ', '=']).trim_matches(|c| c == '"' || c == '\'' || c == ' ').to_string();
+                        let lower = rest.starts_with(">");
+                        (rest, lower)
+                    }))
+                })
+            }),
+        "node" => read(".nvmrc").or_else(|| read(".node-version")).map(|text| (text.trim().trim_start_matches('v').to_string(), false)).or_else(|| {
+            json("package.json").and_then(|value| value["engines"]["node"].as_str().map(|range| (range.to_string(), range.trim_start().starts_with('>'))))
+        }),
+        "dotnet" => json("global.json").and_then(|value| value["sdk"]["version"].as_str().map(|version| (version.to_string(), false))).or_else(|| csproj_framework().map(|version| (version, false))),
+        "java-maven" => read("pom.xml").and_then(|text| ["java.version", "maven.compiler.release", "maven.compiler.target", "maven.compiler.source"].iter().find_map(|name| tag(&text, name)).map(|version| (version, true))),
+        "java-gradle" => read("build.gradle").or_else(|| read("build.gradle.kts")).and_then(|text| {
+            let after = |marker: &str| text.split(marker).nth(1).map(|rest| rest.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '_').collect::<String>());
+            after("JavaLanguageVersion.of(").or_else(|| after("VERSION_")).or_else(|| after("sourceCompatibility")).filter(|found| !found.is_empty()).map(|found| (found.replace('_', "."), true))
+        }),
+        _ => None,
+    };
+    let Some((text, lower_bound)) = wanted else { return };
+    // The version's number: major, or major.minor for the families listed that way.
+    let digits: String = text.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let mut parts = digits.split('.').filter_map(|part| part.parse::<u32>().ok());
+    let (Some(mut major), minor) = (parts.next(), parts.next()) else { return };
+    if family.starts_with("java") && major == 1 {
+        major = minor.unwrap_or(8);
+    }
+    let by_minor = versions.first().is_some_and(|version| version.contains('.'));
+    let key = |major: u32, minor: u32| if by_minor { major * 1000 + minor } else { major * 1000 };
+    let want = key(major, if family.starts_with("java") { 0 } else { minor.unwrap_or(0) });
+    let listed: Vec<(u32, &str)> = versions
+        .iter()
+        .filter_map(|version| {
+            let mut parts = version.split('.').filter_map(|part| part.parse::<u32>().ok());
+            Some((key(parts.next()?, parts.next().unwrap_or(0)), *version))
+        })
+        .collect();
+    let default_image = crate::build_agent::stack_image(&family);
+    let default = listed.iter().find(|(_, version)| crate::build_agent::stack_image(&format!("{family}-{version}")) == default_image).map(|(at, _)| *at);
+    if lower_bound && default.is_some_and(|at| at >= want) {
+        return;
+    }
+    let chosen = listed.iter().find(|(at, _)| *at >= want).or_else(|| listed.last()).map(|(_, version)| *version);
+    if let Some(version) = chosen {
+        let pinned = format!("{family}-{version}");
+        if crate::build_agent::stack_image(&pinned) != default_image {
+            plan.stack = pinned;
+        }
+    }
 }
 
 /// The manifests that mark a program's directory in `language`; `None` for a language built
@@ -1057,6 +1145,28 @@ mod tests {
         assert!(lab.workdir == "dockerized_labs/yaml_lab" && lab.start.contains("flask --app app"), "{lab:?}");
         assert_eq!(program_of(&labs, Language::Rust, "src/main.rs"), None);
         let _ = std::fs::remove_dir_all(labs);
+
+        // The version a project asks for pins its stack; a lower bound the default meets does not.
+        let stack_of = |files: &[(&str, &str)], language: Language, file: &str| {
+            let dir = crate::util::temp_dir("spector-conventions-pin").unwrap();
+            for (name, text) in files {
+                write(&dir, name, text);
+            }
+            let stack = plan(&dir, language, &[file.to_string()]).map(|plan| plan.stack);
+            let _ = std::fs::remove_dir_all(dir);
+            stack.unwrap_or_default()
+        };
+        let rails = [("Gemfile", "source 'https://rubygems.org'\nruby \"3.4.1\"\ngem 'rails'\n"), ("config/application.rb", "module App; end\n")];
+        assert_eq!(stack_of(&rails, Language::Ruby, "app/controllers/a.rb"), "ruby-3.4");
+        let pinned_py = [("requirements.txt", "flask\n"), (".python-version", "3.10.13\n"), ("app.py", "from flask import Flask\napp = Flask(__name__)\n")];
+        assert_eq!(stack_of(&pinned_py, Language::Python, "app.py"), "python-3.10");
+        let lower_py = [("pyproject.toml", "[project]\nrequires-python = \">=3.8\"\n"), ("app.py", "from flask import Flask\napp = Flask(__name__)\n")];
+        assert_eq!(stack_of(&lower_py, Language::Python, "app.py"), "python", "the default meets >=3.8");
+        assert_eq!(stack_of(&[("package.json", "{\"scripts\": {\"start\": \"node s.js\"}}"), (".nvmrc", "v20.11.0\n")], Language::JavaScript, "s.js"), "node-20");
+        assert_eq!(stack_of(&[("package.json", "{\"engines\": {\"node\": \"^18.0.0\"}, \"scripts\": {\"start\": \"node s.js\"}}")], Language::JavaScript, "s.js"), "node-18");
+        assert_eq!(stack_of(&[("Web.csproj", "<Project Sdk=\"Microsoft.NET.Sdk.Web\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>")], Language::CSharp, "Program.cs"), "dotnet-8.0");
+        assert_eq!(stack_of(&[("pom.xml", "<project><properties><java.version>17</java.version></properties></project>")], Language::Java, "src/A.java"), "java-maven", "21 builds a release 17");
+        assert_eq!(stack_of(&[("pom.xml", "<project><properties><java.version>25</java.version></properties></project>")], Language::Java, "src/A.java"), "java-maven-25");
 
         let rb_root = crate::util::temp_dir("spector-conventions-rb").unwrap();
         write(&rb_root, "Gemfile", "gem 'sinatra'\n");

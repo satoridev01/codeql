@@ -241,7 +241,7 @@ const SLOW: Duration = Duration::from_secs(240);
 impl DockerSandbox {
     pub fn new(target: Target, options: Options) -> Result<DockerSandbox, StageError> {
         let image = match target.launch.plan.as_ref().and_then(|plan| plan.image().map(|image| (plan.stack.clone(), image))) {
-            Some((stack, image)) => ensure_stack_image(&stack, image)?,
+            Some((stack, image)) => ensure_stack_image(&stack, &image)?,
             None => ensure_language_image(target.language)?,
         };
         let id = util::hex(&util::random_bytes(6));
@@ -1291,7 +1291,7 @@ impl Sandbox for DockerSandbox {
             return Err(StageError::Build("this program was not built from a plan".to_string()));
         }
         let image = plan.image().ok_or_else(|| StageError::Build(format!("the stack `{}` is not allowed", plan.stack)))?;
-        self.image = ensure_stack_image(&plan.stack, image)?;
+        self.image = ensure_stack_image(&plan.stack, &image)?;
         self.target.launch.plan = Some(plan.clone());
         self.fetched = false;
         Ok(())
@@ -1812,7 +1812,7 @@ fn cache_resource(name: &str) -> bool {
     let Some(rest) = unprefixed(name) else { return false };
     rest == "cargo-v1"
         || rest == "gomod"
-        || rest.strip_prefix("deps-").is_some_and(|stack| crate::build_agent::STACKS.iter().any(|(known, _)| *known == stack))
+        || rest.strip_prefix("deps-").is_some_and(|stack| crate::build_agent::stack_image(stack).is_some())
         || rest.strip_prefix("target-").is_some_and(|digest| lower_hex(digest, 16))
 }
 
