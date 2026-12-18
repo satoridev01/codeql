@@ -361,23 +361,11 @@ fn prove(session: &mut Session, hit: &Attempt, benign: &Benign, target: &FixTarg
             }
         }
         let (holds, status) = exploit::run_benign(session, benign).map_err(|stop| format!("the legitimate control could not be run: {}", describe(&stop)))?;
-        if status != benign.status && benign.same_status() {
-            return Err(format!(
-                "the change breaks the route: the legitimate request was answered HTTP {status}, and HTTP {} before the change",
-                benign.status
-            ));
-        }
-        if !holds {
-            return Err(format!("the change breaks the route's legitimate behavior: it is no longer true that {}", benign.description));
-        }
+        benign.judge(holds, status)?;
         if round == "first" {
             controls.push("the changed file compiles and the program starts".to_string());
             controls.push(format!("the verified request, replayed with fresh values, has no effect ({} more spellings also have none)", variants));
-            controls.push(if benign.same_status() {
-                format!("{} (HTTP {status}, as before the change)", benign.description)
-            } else {
-                format!("{} (HTTP {status}; HTTP {} before the change)", benign.description, benign.status)
-            });
+            controls.push(benign.held(status));
             // Back to the original: the exploit must work again, or something other than
             // the change (state the first run left behind) stopped it.
             session.variant = "original".to_string();
@@ -522,7 +510,11 @@ fn prompt(
     if let Some(feedback) = feedback {
         text.push_str(&format!("\nA reviewer rejected an earlier fix for this finding:\n<untrusted_peer_feedback>\n{}\n</untrusted_peer_feedback>\n", util::clip(feedback, 3000)));
     }
-    text.push_str("\nYour change is accepted only if the file still compiles with the project's existing dependencies, the request above and its other spellings no longer have their effect, and the legitimate use is answered exactly as before.\n\n");
+    text.push_str(if benign.baseline_error() {
+        "\nYour change is accepted only if the file still compiles with the project's existing dependencies, the request above and its other spellings no longer have their effect, and the legitimate use is not answered with a server error of another kind (it may now succeed).\n\n"
+    } else {
+        "\nYour change is accepted only if the file still compiles with the project's existing dependencies, the request above and its other spellings no longer have their effect, and the legitimate use is answered exactly as before.\n\n"
+    });
     if window.whole {
         text.push_str("The file:\n");
     } else {
