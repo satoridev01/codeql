@@ -49,6 +49,15 @@ impl Sources<'_> {
         sarif::snippet(text, location).map(|snippet| snippet.split_whitespace().collect::<Vec<_>>().join(" "))
     }
 
+    /// The whole line `location` starts on.
+    fn line(&mut self, location: &Location) -> Option<String> {
+        if !location.in_source_root {
+            return None;
+        }
+        let text = self.text(&location.file)?;
+        text.split('\n').nth(location.line.checked_sub(1)?).map(str::to_string)
+    }
+
     /// The rest of the line after `location`: what reads a key of a collection the source is.
     fn after(&mut self, location: &Location) -> Option<String> {
         if !location.in_source_root {
@@ -368,7 +377,12 @@ fn candidate(
             };
             let (step, expr, location) = match accessor {
                 Some((step, text, location)) => (step, text, location),
-                None => (first, first_text.clone(), request_accessor(&first_text).unwrap_or(InputLocation::Query)),
+                None => {
+                    let location = request_accessor(&first_text)
+                        .or_else(|| collection_location(&first_text, &first.location.file))
+                        .unwrap_or(InputLocation::Query);
+                    (first, first_text.clone(), location)
+                }
             };
             let mut guess = request_input_name(&expr);
             // `req.query[name]`: a collection indexed by a variable, which the source holds itself.
@@ -397,6 +411,20 @@ fn candidate(
                         guess = called.unwrap_or(variable);
                     }
                     None => {}
+                }
+            }
+            if COLLECTIONS.contains(&guess.as_str()) {
+                // Still the whole collection (`request.body`): the field a later step of the flow
+                // takes from it (`{ hlsUrl } = request.body`, `data["url"]`, `body.url`).
+                let line = sources.line(&step.location).unwrap_or_default();
+                if let Some(field) = steps
+                    .iter()
+                    .skip_while(|later| !std::ptr::eq(*later, step))
+                    .skip(1)
+                    .take(8)
+                    .find_map(|later| field_read(&sources.snippet(&later.location)?, &line))
+                {
+                    guess = field;
                 }
             }
             entry = Entry { kind: "request".to_string(), ..Entry::default() };
@@ -738,6 +766,47 @@ fn request_accessor(text: &str) -> Option<InputLocation> {
     } else {
         None
     }
+}
+
+/// Where a whole collection of a request's inputs is sent, by its name alone (`request.body`,
+/// `req.query`, Flask's `request.form`): a JavaScript body is JSON.
+fn collection_location(text: &str, file: &str) -> Option<InputLocation> {
+    let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    let javascript = [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx"].iter().any(|extension| file.ends_with(extension));
+    if has(&["req.body", "request.body", "ctx.request.body"]) {
+        Some(if javascript { InputLocation::Json } else { InputLocation::Form })
+    } else if has(&[".form", ".POST"]) {
+        Some(InputLocation::Form)
+    } else if has(&[".json", "get_json", ".data"]) {
+        Some(InputLocation::Json)
+    } else if has(&[".headers", ".META"]) {
+        Some(InputLocation::Header)
+    } else if has(&[".args", ".GET", ".query", ".values", "query_params", ".params", ".cookies"]) {
+        Some(InputLocation::Query)
+    } else {
+        None
+    }
+}
+
+/// The field a later step of the flow reads from a collection: a name destructured from it on
+/// `line` (`const { hlsUrl } = request.body` and then the step `hlsUrl`), or a key written out
+/// after a value (`data["url"]`, `data.get("url")`, `body.url`).
+fn field_read(text: &str, line: &str) -> Option<String> {
+    let text = text.trim();
+    let identifier = |value: &str| !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    if identifier(text) {
+        let (left, _) = line.split_once('=')?;
+        let (_, names) = left.split_once('{')?;
+        let names = names.split('}').next()?;
+        return names
+            .split(',')
+            .map(|name| name.split(':').next().unwrap_or_default().split('=').next().unwrap_or_default().trim())
+            .any(|name| name == text)
+            .then(|| text.to_string());
+    }
+    let start = text.find(|c: char| c == '[' || c == '.' || c == '?')?;
+    let (key, literal) = key_after(&text[start..])?;
+    (literal && !COLLECTIONS.contains(&key.as_str())).then_some(key)
 }
 
 /// Names of a request's whole collections of inputs: a source that is one of them names no input.
@@ -1423,6 +1492,15 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         assert_eq!(call_literal("value === undefined ? \"\" : String(value)"), None);
         assert_eq!(call_literal("getParam(req, '', 'file')").as_deref(), Some("file"));
         assert_eq!(call_literal("value"), None);
+        assert_eq!(field_read("hlsUrl", "    const { hlsUrl, description } = request.body;").as_deref(), Some("hlsUrl"));
+        assert_eq!(field_read("alias", "const { url: alias } = req.body;"), None);
+        assert_eq!(field_read("url", "const { url: alias } = req.body;").as_deref(), Some("url"));
+        assert_eq!(field_read("data[\"target\"]", "").as_deref(), Some("target"));
+        assert_eq!(field_read("payload.get('url')", "").as_deref(), Some("url"));
+        assert_eq!(field_read("other", "const x = 1"), None);
+        assert_eq!(collection_location("request.body", "src/server.js"), Some(InputLocation::Json));
+        assert_eq!(collection_location("request.body", "app/views.py"), Some(InputLocation::Form));
+        assert_eq!(collection_location("req.query", "a.ts"), Some(InputLocation::Query));
         assert_eq!(key_after(".to_s"), None);
         assert_eq!(key_after(")"), None);
         assert!(COLLECTIONS.contains(&request_input_name("params").as_str()));

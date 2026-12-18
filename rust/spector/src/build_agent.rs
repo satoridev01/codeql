@@ -41,6 +41,10 @@ pub struct BuildPlan {
     pub env: BTreeMap<String, String>,
     #[serde(default = "here")]
     pub workdir: String,
+    /// Planned by the stack's convention, not by a model: when it does not build or start, the
+    /// model plans afresh instead of mending it.
+    #[serde(skip)]
+    pub by_convention: bool,
 }
 
 fn here() -> String {

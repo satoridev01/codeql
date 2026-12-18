@@ -72,6 +72,7 @@ fn plan_of(stack: &str, fetch: &[&str], build: &[&str], start: &str, env: &[(&st
         start: start.to_string(),
         env: env.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect(),
         workdir: ".".to_string(),
+        by_convention: true,
     }
 }
 
@@ -127,20 +128,41 @@ fn python_files(base: &Path) -> Vec<(PathBuf, String)> {
     found
 }
 
-/// The module and variable of the first `name = <constructor>(` in the files: `pkg.app:app`.
-fn app_object(base: &Path, files: &[(PathBuf, String)], constructor: &str) -> Option<String> {
+/// Where the app object of `constructor` is: `pkg.app:app` for a module-level `app = <constructor>(`,
+/// or `pkg.app:create_app` with `true` for one made in a module-level function that takes no
+/// required argument (an application factory), which the server calls.
+fn app_object(base: &Path, files: &[(PathBuf, String)], constructor: &str) -> Option<(String, bool)> {
+    let made = format!("= {constructor}(");
     files.iter().find_map(|(path, text)| {
-        let line = text.lines().find(|line| {
-            let line = line.trim_start();
-            !line.starts_with('#') && line.contains(&format!("= {constructor}(")) && !line.starts_with("def ")
-        })?;
-        let variable = line.split('=').next()?.trim();
-        if variable.is_empty() || !variable.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return None;
-        }
         let relative = path.strip_prefix(base).ok()?.with_extension("");
         let module = relative.to_string_lossy().replace(['/', '\\'], ".");
-        Some(format!("{}:{variable}", module.trim_end_matches(".__init__")))
+        let module = module.trim_end_matches(".__init__").to_string();
+        let lines: Vec<&str> = text.lines().collect();
+        lines.iter().enumerate().find_map(|(index, line)| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('#') || !trimmed.contains(&made) {
+                return None;
+            }
+            let variable = trimmed.split('=').next()?.trim();
+            if variable.is_empty() || !variable.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                return None;
+            }
+            if trimmed.len() == line.len() {
+                return Some((format!("{module}:{variable}"), false));
+            }
+            // Inside a function: the module-level `def` above it, when it needs no argument.
+            let header = (0..index).rev().find(|at| lines[*at].starts_with("def ") || lines[*at].starts_with("async def "))?;
+            let name = lines[header].trim_start_matches("async ").trim_start_matches("def ").split('(').next()?.trim();
+            // The signature may span lines: up to the first `)`.
+            let signature = lines[header..index].join(" ");
+            let parameters = signature.split_once('(').and_then(|(_, rest)| rest.split_once(')')).map(|(inside, _)| inside).unwrap_or("");
+            let required = parameters
+                .split(',')
+                .map(str::trim)
+                .filter(|parameter| !parameter.is_empty() && !parameter.starts_with('*') && *parameter != "/")
+                .any(|parameter| !parameter.contains('='));
+            (!required && !name.is_empty()).then(|| (format!("{module}:{name}"), true))
+        })
     })
 }
 
@@ -164,11 +186,14 @@ fn python(base: &Path) -> Option<BuildPlan> {
         ));
     }
     let files = python_files(base);
-    if let Some(app) = app_object(base, &files, "FastAPI") {
+    if let Some((app, factory)) = app_object(base, &files, "FastAPI") {
         fetch.push(".venv/bin/pip install -q uvicorn");
-        return Some(plan_of("python", &fetch, &[], &format!(".venv/bin/python -m uvicorn {app} --host 0.0.0.0 --port 8080"), &env));
+        let factory = if factory { " --factory" } else { "" };
+        return Some(plan_of("python", &fetch, &[], &format!(".venv/bin/python -m uvicorn{factory} {app} --host 0.0.0.0 --port 8080"), &env));
     }
-    if let Some(app) = app_object(base, &files, "Flask") {
+    if let Some((app, factory)) = app_object(base, &files, "Flask") {
+        // Flask calls a factory named with its call: `--app 'pkg.app:create_app()'`.
+        let app = if factory { format!("'{app}()'") } else { app };
         return Some(plan_of("python", &fetch, &[], &format!(".venv/bin/python -m flask --app {app} run --host 0.0.0.0 --port 8080"), &env));
     }
     let script = ["app.py", "main.py", "server.py", "run.py"].iter().find(|name| {
@@ -443,6 +468,17 @@ mod tests {
         write(&flask_root, "app.py", "from flask import Flask\napp = Flask(__name__)\n");
         assert!(plan(&flask_root, Language::Python, &["app.py".to_string()]).unwrap().start.contains("flask --app app:app run"));
 
+        // An application factory: the server calls it (no module-level app to name).
+        let factory_root = crate::util::temp_dir("spector-conventions-factory").unwrap();
+        write(&factory_root, "requirements.txt", "fastapi\n");
+        write(&factory_root, "gateway/app.py", "from fastapi import FastAPI\n\ndef create_app(\n    settings=None,\n) -> FastAPI:\n    app = FastAPI(title='g')\n    return app\n");
+        let factory = plan(&factory_root, Language::Python, &["gateway/app.py".to_string()]).unwrap();
+        assert!(factory.start.contains("uvicorn --factory gateway.app:create_app"), "{}", factory.start);
+        assert!(factory.by_convention);
+        // A factory that needs an argument is not called by convention.
+        write(&factory_root, "gateway/app.py", "from fastapi import FastAPI\n\ndef create_app(settings):\n    app = FastAPI()\n    return app\n");
+        assert!(plan(&factory_root, Language::Python, &["gateway/app.py".to_string()]).is_none_or(|plan| !plan.start.contains("create_app")));
+
         let java_root = crate::util::temp_dir("spector-conventions-java").unwrap();
         write(&java_root, "pom.xml", "<project/>");
         let maven = plan(&java_root, Language::Java, &["src/main/java/A.java".to_string()]).unwrap();
@@ -476,7 +512,7 @@ mod tests {
         assert_eq!(route(&routes_root, "DocsController.cs", 7), Some(("GET".to_string(), "/api/Docs/read".to_string())));
         write(&routes_root, "Program.cs", "app.MapPost(\"/ping\", (string host) =>\n{\n    Process.Start(\"sh\", host);\n});\n");
         assert_eq!(route(&routes_root, "Program.cs", 3), Some(("POST".to_string(), "/ping".to_string())));
-        for directory in [root, flask_root, java_root, cs_root, rb_root, routes_root] {
+        for directory in [root, flask_root, factory_root, java_root, cs_root, rb_root, routes_root] {
             let _ = std::fs::remove_dir_all(directory);
         }
     }

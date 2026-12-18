@@ -577,6 +577,8 @@ fn run_group_steps(
     // A planned program that does not build or start is planned once more, with what it
     // printed; that plan is the one in use from then on, for every candidate of the group.
     let mut replans = 0;
+    // A convention that fails leaves the model as many plans as it had without one.
+    let max_replans = MAX_REPLANS + usize::from(launch.plan.as_ref().is_some_and(|plan| plan.by_convention));
     let mut current_plan = launch.plan.clone();
     let mut built = sandbox.build("original");
     if let (Err(StageError::Build(output)), Some(plan), Some(model)) = (&built, current_plan.clone(), options.fix.as_ref().filter(|fix| fix.llm)) {
@@ -584,7 +586,10 @@ fn run_group_steps(
         let mut files: Vec<String> = members.iter().map(|index| file.candidates[*index].sink.file.clone()).collect();
         files.sort();
         files.dedup();
-        if let Some(next) = crate::build_agent::plan(root, Some((&plan, output.as_str())), &files, model).filter(|next| next != &plan) {
+        // A convention that does not build is the model's to plan afresh, as with no convention;
+        // its own plan is mended with what the build printed.
+        let earlier = (!plan.by_convention).then_some((&plan, output.as_str()));
+        if let Some(next) = crate::build_agent::plan(root, earlier, &files, model).filter(|next| next != &plan) {
             eprintln!("[verify] the build agent planned again: {}", serde_json::to_string(&next).unwrap_or_default());
             for (name, value) in &next.env {
                 sandbox.set_env(name, value);
@@ -820,12 +825,13 @@ fn run_group_steps(
                 // setting named in prose): a model reads the program's entry point, settings
                 // code and README and suggests arguments and settings. It only suggests; the
                 // program serving, and every oracle after it, decide as for any start.
-                if let (Some(plan), Some(model), true) = (current_plan.clone(), options.fix.as_ref().filter(|fix| fix.llm), replans < MAX_REPLANS) {
+                if let (Some(plan), Some(model), true) = (current_plan.clone(), options.fix.as_ref().filter(|fix| fix.llm), replans < max_replans) {
                     replans += 1;
                     let mut files: Vec<String> = members.iter().map(|index| file.candidates[*index].sink.file.clone()).collect();
                     files.sort();
                     files.dedup();
-                    match crate::build_agent::plan(root, Some((&plan, message.as_str())), &files, model) {
+                    let earlier = (!plan.by_convention).then_some((&plan, message.as_str()));
+                    match crate::build_agent::plan(root, earlier, &files, model) {
                         Some(next) if next != plan => {
                             eprintln!("[verify] the build agent planned again: {}", serde_json::to_string(&next).unwrap_or_default());
                             for (name, value) in &next.env {
@@ -1515,7 +1521,7 @@ fn required_options(message: &str, provided: &[services::Service]) -> Vec<String
 
 /// The most request shapes a model is asked for in one repository.
 /// Model suggestions per repository, and per candidate.
-const MAX_HINTS: usize = 6;
+const MAX_HINTS: usize = 10;
 /// The most other candidates of one vulnerability tried after its first did not verify.
 const MAX_GROUP_ALTERNATES: usize = 2;
 const HINT_ROUNDS: usize = 2;
