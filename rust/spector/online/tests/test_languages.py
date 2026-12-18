@@ -196,3 +196,18 @@ class Queues(unittest.TestCase):
         # A language a pass does not search goes to the first one's queue.
         queues.queue_for("COBOL").put("x")
         self.assertEqual(queues.qsize(), 1)
+
+
+class OwnerCopies(unittest.TestCase):
+    def test_a_finding_published_for_one_repository_is_a_copy_in_its_owners_others(self):
+        from rsonline import state
+
+        store = state.StateDir(Path(tempfile.mkdtemp()) / "state")
+        store.acquire()
+        self.addCleanup(store.release)
+        self.assertIsNone(store.owner_finding("Acme/node-1", "rss1-abc"))
+        store.claim_owner_finding("Acme/node-1", "rss1-abc")
+        self.assertEqual(store.owner_finding("acme/node-2", "rss1-abc"), "Acme/node-1")
+        self.assertIsNone(store.owner_finding("Acme/node-1", "rss1-abc"), "its own repository is not a copy")
+        self.assertIsNone(store.owner_finding("other/node-2", "rss1-abc"), "another owner is told separately")
+        self.assertIsNone(store.owner_finding("acme/node-2", "rss1-def"))

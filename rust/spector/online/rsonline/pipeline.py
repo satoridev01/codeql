@@ -773,6 +773,15 @@ class Pipeline:
             if self.hard_stop():
                 break
             fingerprint = str(finding.get("fingerprint"))
+            # A copy of a codebase the owner already heard about: the same finding is not
+            # reviewed or published again for every repository it was copied into.
+            copied_from = self.store.owner_finding(job.name, fingerprint)
+            if copied_from is not None:
+                decisions["same-as-%s" % copied_from] += 1
+                self.emit("finding", repository=job.name, fingerprint=fingerprint, **{"class": finding.get("class")},
+                          severity=finding.get("severity"), outcome="verified", entry=finding.get("entry"),
+                          decision="duplicate", reason="the same finding was published for %s" % copied_from)
+                continue
             if not options.peer_review:
                 decisions["unreviewed"] += 1
                 continue
@@ -820,6 +829,7 @@ class Pipeline:
                 self._learn_recipe(job, fingerprint)
             if published is not None:
                 job.publishable.append(published)
+                self.store.claim_owner_finding(job.name, fingerprint)
             self.emit("finding", repository=job.name, fingerprint=fingerprint, **{"class": finding.get("class")},
                       severity=finding.get("severity"), outcome="verified", entry=finding.get("entry"),
                       fix=(published or finding).get("fix", {}).get("outcome") if isinstance((published or finding).get("fix"), dict) else None,
@@ -832,6 +842,8 @@ class Pipeline:
             return None
         if errors:
             return "review-failed"
+        if decisions and all(name.startswith("same-as-") for name in decisions):
+            return "duplicate"
         if decisions.get("delete_false_positive") and not decisions.get("hold_inconclusive"):
             return "false-positive"
         return "held"

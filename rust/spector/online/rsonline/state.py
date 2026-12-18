@@ -55,6 +55,8 @@ CLOSED_OUTCOMES = frozenset({"synced", "already-reported"})
 RESCAN_AFTER_S = 7 * 86400.0
 #: A repository that left the pool for more promising ones: cloned again only to enter it.
 DEFERRED = "deferred"
+#: owner|finding fingerprint -> the repository that finding was published for.
+OWNER_FINDINGS_NAME = "owner-findings.json"
 
 
 class LockHeld(RuntimeError):
@@ -233,6 +235,25 @@ class StateDir:
         except ValueError:
             return False
         return (time.time() if at is None else at) - settled < RESCAN_AFTER_S
+
+    def owner_finding(self, repository: str, fingerprint: str) -> Optional[str]:
+        """Another repository of the same owner the same finding was already published for
+        (the fingerprint does not depend on the repository: copies of one codebase share it)."""
+        owner = repository.partition("/")[0].casefold()
+        with self._ledger_lock:
+            data = util.read_json(self.path(OWNER_FINDINGS_NAME), {})
+        holder = data.get("%s|%s" % (owner, fingerprint)) if isinstance(data, dict) else None
+        return holder if isinstance(holder, str) and holder.casefold() != repository.casefold() else None
+
+    def claim_owner_finding(self, repository: str, fingerprint: str) -> None:
+        """Record that `fingerprint` is published for `repository`, for its owner's other ones."""
+        owner = repository.partition("/")[0].casefold()
+        with self._ledger_lock:
+            data = util.read_json(self.path(OWNER_FINDINGS_NAME), {})
+            if not isinstance(data, dict):
+                data = {}
+            data.setdefault("%s|%s" % (owner, fingerprint), repository)
+            util.write_json(self.path(OWNER_FINDINGS_NAME), data)
 
     def deferred_priority(self, repository: str, pushed_at: Optional[str] = None) -> Optional[float]:
         """The priority `repository` had when it left the pool for better ones, when that is its
