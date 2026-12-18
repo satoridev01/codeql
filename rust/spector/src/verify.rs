@@ -502,6 +502,20 @@ fn run_group(
     let mut listened: Option<crate::build_agent::BuildPlan> = None;
     let mut verdicts =
         run_group_steps(root, file, launch, members, reserve, groups, runtime, sandboxes, options, progress, notes, &mut steps, &mut listened, worked);
+    // The reserve's markers are built with the budget's: when the program could not be built or
+    // started and the error names a file only the reserve's markers changed beyond the budget's,
+    // they may be what broke it, so the budget's candidates are run again without the reserve.
+    if !reserve.is_empty() && listened.is_none() && reserve_broke_the_program(file, members, reserve, &verdicts) {
+        progress.debug("the program did not build or start with the reserve's markers in a file its error names: again without the reserve");
+        notes.push(format!("`{}` did not build or start with the reserve's markers; it was built again without them", launch.package));
+        steps.clear();
+        if launch.plan.is_some() {
+            for index in members {
+                steps.entry(*index).or_default().push("build-agent");
+            }
+        }
+        verdicts = run_group_steps(root, file, launch, members, &[], groups, runtime, sandboxes, options, progress, notes, &mut steps, &mut listened, worked);
+    }
     if started_build.is_none() && listened.is_some() {
         let language = options.language.unwrap_or_else(|| crate::language::Language::detect(root));
         *started_build = crate::learned::started_build(launch.plan.as_ref(), listened.as_ref(), language.codeql(), crate::learned::manifests(root));
@@ -2329,6 +2343,23 @@ fn required_options(message: &str, provided: &[services::Service]) -> Vec<String
 const MAX_HINTS: usize = 10;
 /// The most other candidates of one vulnerability tried after its first did not verify.
 const MAX_GROUP_ALTERNATES: usize = 2;
+/// Whether every candidate of the budget ended with the program not built or not started, with
+/// an error that names a file holding a reserve candidate's sink (its marker was compiled in).
+fn reserve_broke_the_program(file: &CandidateFile, members: &[usize], reserve: &[usize], verdicts: &BTreeMap<usize, Verdict>) -> bool {
+    let reserve_files: Vec<&str> = reserve.iter().map(|index| file.candidates[*index].sink.file.as_str()).collect();
+    !members.is_empty()
+        && members.iter().all(|index| {
+            verdicts.get(index).is_some_and(|verdict| {
+                let reason = verdict.exploitation.reason.as_deref().unwrap_or_default();
+                (reason.starts_with("the application could not be built") || reason.starts_with("the application could not be launched"))
+                    && reserve_files.iter().any(|path| {
+                        let name = Path::new(path).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                        reason.contains(path) || (!name.is_empty() && reason.contains(&name))
+                    })
+            })
+        })
+}
+
 /// The most candidates over the budget that wait in a repository's reserve (`--reserve-until`).
 const MAX_RESERVE: usize = 32;
 /// Why a reserve candidate the reserve reached was not attacked: its request is one only a model
@@ -3206,6 +3237,22 @@ mod tests {
 
     /// A Rust program of `handlers` routes, `/h0` … (`rss1-h0` …), each reading the file its JSON
     /// input `path` names: its candidates, in their rank, and where it is.
+    #[test]
+    fn the_reserve_is_blamed_only_when_the_error_names_its_file() {
+        let (root, mut file) = reserve_repository(3);
+        file.candidates[2].sink.file = "src/extra.rs".to_string();
+        let verdict = |reason: &str| Verdict { exploitation: Exploitation::skipped(reason.to_string()), fix: None };
+        let mut verdicts = BTreeMap::new();
+        verdicts.insert(0, verdict("the application could not be built: error[E0425] at src/extra.rs:7"));
+        assert!(reserve_broke_the_program(&file, &[0], &[2], &verdicts));
+        verdicts.insert(0, verdict("the application could not be built: error: linker `cc` not found"));
+        assert!(!reserve_broke_the_program(&file, &[0], &[2], &verdicts), "an error naming no reserve file is the program's own");
+        verdicts.insert(0, verdict("not reproduced"));
+        assert!(!reserve_broke_the_program(&file, &[0], &[2], &verdicts));
+        assert!(!reserve_broke_the_program(&file, &[], &[2], &verdicts));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     fn reserve_repository(handlers: usize) -> (PathBuf, CandidateFile) {
         let root = util::temp_dir("rustspector-reserve").unwrap();
         std::fs::create_dir_all(root.join("src")).unwrap();
