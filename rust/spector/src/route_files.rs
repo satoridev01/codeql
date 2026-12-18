@@ -1,6 +1,6 @@
 //! Routes a program declares in another file than its handler's: Django's url confs (followed
 //! from the project's `ROOT_URLCONF` through every `include`), Rails' `config/routes.rb`
-//! (resources, namespaces, scopes, nested blocks), the prefixes a FastAPI or Flask program
+//! (resources, namespaces, scopes, nested blocks, concerns, shallow nesting), the prefixes a FastAPI or Flask program
 //! includes a router or blueprint under, the paths an Express or Koa program mounts a router at
 //! (nested routers too), and the `[Route]` of an ASP.NET controller declared on another part of
 //! a partial class or on its base class. `conventions::route` asks here when the declaration
@@ -1587,7 +1587,16 @@ pub fn rails(root: &Path, file: &str, lines: &[&str], index: usize) -> Option<(S
     let at = file.match_indices("app/controllers/").map(|(at, _)| at).find(|at| *at == 0 || file.as_bytes()[at - 1] == b'/')?;
     let controller = file[at + "app/controllers/".len()..].strip_suffix("_controller.rb")?;
     let action = ruby_action(lines, index)?;
-    let mut parser = RailsParser { root, app: &file[..at], frames: vec![Frame::default()], routes: Vec::new(), drawn: 0 };
+    let mut parser = RailsParser {
+        root,
+        app: &file[..at],
+        frames: vec![Frame::default()],
+        routes: Vec::new(),
+        drawn: 0,
+        concerns: HashMap::new(),
+        recording: None,
+        replaying: 0,
+    };
     parser.parse("config/routes.rb");
     most_specific(parser.routes.into_iter().filter(|route| route.controller == controller && route.action == action).map(|route| (route.method, route.path)).collect())
 }
@@ -1627,6 +1636,8 @@ struct Resource {
     controller: String,
     member: String,
     collection: String,
+    /// The member path is not certain (a shallow path a nested scope changes).
+    member_uncertain: bool,
 }
 
 #[derive(Clone, Default)]
@@ -1640,6 +1651,16 @@ struct Frame {
     resource: Option<Resource>,
     /// Inside a `concern` block: declared, not routed.
     skip: bool,
+    /// Inside `shallow do` (or a resource declared `shallow: true`): the member routes of
+    /// nested resources are not nested.
+    shallow: bool,
+    /// The prefix of shallow member paths: the namespaces' paths and the scopes' (or their
+    /// `shallow_path`), without the resources the routes are nested in.
+    shallow_path: String,
+    /// A scope inside a resource changed the path where Rails' shallow path is not known.
+    shallow_uncertain: bool,
+    /// The routes declared here have no certain path: none is recorded.
+    uncertain: bool,
 }
 
 struct RailsParser<'r> {
@@ -1648,6 +1669,16 @@ struct RailsParser<'r> {
     frames: Vec<Frame>,
     routes: Vec<RailsRoute>,
     drawn: usize,
+    /// The statements of each `concern :name do … end`, replayed where a resource uses it.
+    concerns: HashMap<String, Vec<String>>,
+    /// The concern being read: its name, the depth of its frame, its statements so far.
+    recording: Option<(String, usize, Vec<String>)>,
+    /// How many concerns deep the replay is (a concern may use another).
+    replaying: usize,
+}
+
+fn closes_block(line: &str) -> bool {
+    line == "end" || line == "}" || ["end ", "end.", "end)", "end;", "} "].iter().any(|start| line.starts_with(start))
 }
 
 fn ruby_value(text: &str) -> Option<String> {
@@ -1782,7 +1813,22 @@ impl RailsParser<'_> {
         if line.is_empty() {
             return;
         }
-        if line == "end" || line == "}" || ["end ", "end.", "end)", "end;", "} "].iter().any(|start| line.starts_with(start)) {
+        let closes = closes_block(line);
+        let frames = self.frames.len();
+        if let Some((_, depth, body)) = self.recording.as_mut() {
+            if closes && frames == *depth + 1 {
+                // The end of the concern being read.
+                if let Some((name, _, body)) = self.recording.take() {
+                    self.concerns.insert(name, body);
+                }
+                self.frames.pop();
+                return;
+            }
+            if body.len() < 400 {
+                body.push(line.to_string());
+            }
+        }
+        if closes {
             if self.frames.len() > 1 {
                 self.frames.pop();
             }
@@ -1802,18 +1848,41 @@ impl RailsParser<'_> {
         let mut next = top.clone();
         if !top.skip {
             let (positional, options) = ruby_args(rest);
+            let shallow_option = option(&options, "shallow").is_some_and(|value| value.trim() == "true");
             match word.as_str() {
                 "namespace" => {
                     if let Some(name) = positional.first().and_then(|value| ruby_value(value)) {
                         let path = option(&options, "path").and_then(ruby_value).unwrap_or_else(|| name.clone());
                         let module = option(&options, "module").and_then(ruby_value).unwrap_or_else(|| name.clone());
-                        next = Frame { path: join_route(&top.path, &path), module: format!("{}{module}/", top.module), ..Frame::default() };
+                        // A namespace's path is also the shallow path of what it holds.
+                        next = Frame {
+                            path: join_route(&top.path, &path),
+                            module: format!("{}{module}/", top.module),
+                            shallow: top.shallow || shallow_option,
+                            shallow_path: join_route(&top.shallow_path, &path),
+                            shallow_uncertain: top.shallow_uncertain || top.resource.is_some(),
+                            uncertain: top.uncertain,
+                            ..Frame::default()
+                        };
                     }
                 }
                 "scope" => {
-                    if let Some(path) = positional.first().and_then(|value| ruby_value(value)).or_else(|| option(&options, "path").and_then(ruby_value)) {
-                        next.path = join_route(&top.path, &required_part(&path));
+                    let path = positional.first().and_then(|value| ruby_value(value)).or_else(|| option(&options, "path").and_then(ruby_value));
+                    if let Some(path) = &path {
+                        next.path = join_route(&top.path, &required_part(path));
                     }
+                    // A scope's path is the shallow path's too, unless it names its own; inside a
+                    // resource, Rails' rule is not followed here.
+                    match option(&options, "shallow_path").and_then(ruby_value) {
+                        Some(shallow_path) => next.shallow_path = join_route(&top.shallow_path, &shallow_path),
+                        None if top.resource.is_some() && path.is_some() => next.shallow_uncertain = true,
+                        None => {
+                            if let Some(path) = &path {
+                                next.shallow_path = join_route(&top.shallow_path, &required_part(path));
+                            }
+                        }
+                    }
+                    next.shallow |= shallow_option;
                     if let Some(module) = option(&options, "module").and_then(ruby_value) {
                         next.module = format!("{}{module}/", top.module);
                     }
@@ -1821,22 +1890,37 @@ impl RailsParser<'_> {
                         next.controller = Some(format!("{}{controller}", next.module));
                     }
                 }
+                "shallow" => next.shallow = true,
                 "controller" => {
                     if let Some(controller) = positional.first().and_then(|value| ruby_value(value)) {
                         next.controller = Some(format!("{}{controller}", top.module));
                     }
                 }
                 "resources" | "resource" => {
+                    let used: Vec<String> = option(&options, "concerns").map(ruby_list).unwrap_or_default();
                     for name in positional.iter().filter_map(|value| ruby_value(value)) {
-                        let resource = self.resources(&top, &name, &options, word == "resource");
-                        next.path = resource.1;
-                        next.controller = Some(resource.0.controller.clone());
-                        next.resource = Some(resource.0);
+                        let mut scope = top.clone();
+                        scope.shallow |= shallow_option;
+                        let (resource, nested, uncertain) = self.resources(&scope, &name, &options, word == "resource");
+                        next = scope;
+                        next.path = nested;
+                        next.uncertain |= uncertain;
+                        next.controller = Some(resource.controller.clone());
+                        next.resource = Some(resource);
+                        // The concerns it uses route as if written in its block.
+                        if !used.is_empty() {
+                            self.replay(&used, next.clone());
+                        }
                     }
+                }
+                "concerns" => {
+                    let used: Vec<String> = positional.iter().flat_map(|value| ruby_list(value)).collect();
+                    self.replay(&used, top.clone());
                 }
                 "member" | "collection" => {
                     if let Some(resource) = &top.resource {
                         next.path = if word == "member" { resource.member.clone() } else { resource.collection.clone() };
+                        next.uncertain |= word == "member" && resource.member_uncertain;
                     }
                 }
                 "get" | "post" | "put" | "patch" | "delete" | "match" | "root" => self.verb(&top, &word, &positional, &options),
@@ -1848,7 +1932,13 @@ impl RailsParser<'_> {
                         }
                     }
                 }
-                "concern" => next.skip = true,
+                "concern" => {
+                    // Declared, not routed: its statements are kept for the resources using it.
+                    next.skip = true;
+                    if let (true, None, Some(name)) = (opens, &self.recording, positional.first().and_then(|value| ruby_value(value))) {
+                        self.recording = Some((name, self.frames.len(), Vec::new()));
+                    }
+                }
                 _ => {}
             }
         }
@@ -1857,9 +1947,30 @@ impl RailsParser<'_> {
         }
     }
 
-    /// The routes of `resources :name` (or `resource :name`); the resource and the path of the
-    /// routes nested in its block.
-    fn resources(&mut self, top: &Frame, name: &str, options: &[(String, String)], singular_resource: bool) -> (Resource, String) {
+    /// Routes the statements of the concerns `names` in `frame`, as if written there.
+    fn replay(&mut self, names: &[String], frame: Frame) {
+        if self.replaying >= 4 {
+            return;
+        }
+        self.replaying += 1;
+        let depth = self.frames.len();
+        for name in names {
+            let Some(body) = self.concerns.get(name).cloned() else { continue };
+            self.frames.push(frame.clone());
+            for statement in &body {
+                self.statement(statement);
+            }
+            self.frames.truncate(depth);
+        }
+        self.replaying -= 1;
+    }
+
+    /// The routes of `resources :name` (or `resource :name`); the resource, the path of the
+    /// routes nested in its block, and whether that path is uncertain. Under `shallow`, a
+    /// plural resource's member routes (show, edit, update, destroy, `member`) and what is
+    /// nested in it are not under the resources it is nested in: `/comments/:id`, not
+    /// `/posts/:post_id/comments/:id` (only the shallow path, a namespace's, prefixes them).
+    fn resources(&mut self, top: &Frame, name: &str, options: &[(String, String)], singular_resource: bool) -> (Resource, String, bool) {
         let segment = option(options, "path").and_then(ruby_value).unwrap_or_else(|| name.to_string());
         let module = match option(options, "module").and_then(ruby_value) {
             Some(module) => format!("{}{module}/", top.module),
@@ -1868,10 +1979,13 @@ impl RailsParser<'_> {
         let controller = option(options, "controller").and_then(ruby_value).unwrap_or_else(|| if singular_resource { plural(name) } else { name.to_string() });
         let controller = format!("{module}{controller}");
         let base = join_route(&top.path, &segment);
+        let shallow = top.shallow && !singular_resource;
+        let own = if shallow { join_route(&top.shallow_path, &segment) } else { base.clone() };
+        let shallow_uncertain = top.uncertain || shallow && top.shallow_uncertain;
         let param = option(options, "param").and_then(ruby_value).unwrap_or_else(|| "id".to_string());
         let only = option(options, "only").map(ruby_list);
         let except = option(options, "except").map(ruby_list).unwrap_or_default();
-        let member = if singular_resource { base.clone() } else { format!("{base}/:{param}") };
+        let member = if singular_resource { base.clone() } else { format!("{own}/:{param}") };
         let actions: &[(&str, &str, &str)] = if singular_resource {
             &[("show", "GET", ""), ("create", "POST", ""), ("new", "GET", "/new"), ("edit", "GET", "/edit"), ("update", "PATCH", ""), ("update", "PUT", ""), ("destroy", "DELETE", "")]
         } else {
@@ -1883,14 +1997,16 @@ impl RailsParser<'_> {
                     continue;
                 }
                 let path = match suffix.strip_prefix('#') {
+                    Some(_) if shallow_uncertain => continue,
                     Some(rest) => format!("{member}{rest}"),
+                    None if top.uncertain => continue,
                     None => format!("{base}{suffix}"),
                 };
                 self.routes.push(RailsRoute { method: method.to_string(), path, controller: controller.clone(), action: action.to_string() });
             }
         }
-        let nested = if singular_resource { base.clone() } else { format!("{base}/:{}_{param}", singular(name)) };
-        (Resource { controller, member, collection: base }, nested)
+        let nested = if singular_resource { base.clone() } else { format!("{own}/:{}_{param}", singular(name)) };
+        (Resource { controller, member, collection: base, member_uncertain: shallow_uncertain }, nested, shallow_uncertain)
     }
 
     fn verb(&mut self, top: &Frame, word: &str, positional: &[String], options: &[(String, String)]) {
@@ -1924,7 +2040,11 @@ impl RailsParser<'_> {
             written.as_deref().map(|path| path.trim_matches('/').split('/').collect::<Vec<_>>()).filter(|segments| segments.len() == 2 && segments.iter().all(|segment| !segment.is_empty() && !segment.contains([':', '*', '(']))).map(|segments| (qualify(segments[0]), segments[1].to_string()))
         };
         let Some((controller, action)) = target else { return };
-        let base = match (option(options, "on").and_then(ruby_value).as_deref(), &top.resource) {
+        let on = option(options, "on").and_then(ruby_value);
+        if top.uncertain || on.as_deref() == Some("member") && top.resource.as_ref().is_some_and(|resource| resource.member_uncertain) {
+            return;
+        }
+        let base = match (on.as_deref(), &top.resource) {
             (Some("member"), Some(resource)) => resource.member.clone(),
             (Some("collection"), Some(resource)) => resource.collection.clone(),
             _ => top.path.clone(),
@@ -2260,6 +2380,48 @@ mod tests {
         assert_eq!(at("app/controllers/admin/reports_controller.rb", "params[:id]"), pair("POST", "/admin/reports/:id"));
         // An action no route names has none.
         assert_eq!(at("app/controllers/documents_controller.rb", "params[:id]"), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rails_concerns_and_shallow_nesting_are_routed() {
+        let root = crate::util::temp_dir("spector-rails-shallow").unwrap();
+        write(
+            &root,
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  concern :commentable do\n    resources :comments, only: [:create]\n  end\n  concern :attachable do |options|\n    resources :attachments, only: [:show]\n  end\n  resources :posts, concerns: :commentable\n  resources :photos do\n    concerns :attachable\n  end\n  resources :articles, shallow: true do\n    resources :notes\n  end\n  namespace :admin do\n    shallow do\n      resources :boards do\n        resources :cards do\n          member do\n            post :archive\n          end\n        end\n      end\n    end\n  end\n  resources :teams, shallow: true do\n    resources :projects do\n      resources :tasks, only: [:index, :destroy]\n    end\n  end\n  scope '/v1' do\n    resources :galleries, shallow: true do\n      resources :images, only: [:show]\n    end\n  end\n  resources :forums do\n    scope 'x' do\n      resources :topics, shallow: true\n    end\n  end\nend\n",
+        );
+        let controller = |name: &str, actions: &[&str]| {
+            let body: String = actions.iter().map(|action| format!("  def {action}\n    system(params[:{action}])\n  end\n\n")).collect();
+            write(&root, &format!("app/controllers/{name}_controller.rb"), &format!("class Controller < ApplicationController\n{body}end\n"));
+        };
+        controller("comments", &["create"]);
+        controller("attachments", &["show"]);
+        controller("notes", &["index", "show", "create"]);
+        controller("admin/cards", &["archive", "update", "index"]);
+        controller("tasks", &["index", "destroy"]);
+        controller("images", &["show"]);
+        controller("topics", &["index", "show"]);
+        let at = |name: &str, action: &str| route_at(&root, &format!("app/controllers/{name}_controller.rb"), &format!("params[:{action}]"));
+        // A concern's routes, where a resource uses it (`concerns:` or `concerns` in its block).
+        assert_eq!(at("comments", "create"), pair("POST", "/posts/:post_id/comments"));
+        assert_eq!(at("attachments", "show"), pair("GET", "/photos/:photo_id/attachments/:id"));
+        // Shallow: the collection stays nested, the members do not.
+        assert_eq!(at("notes", "index"), pair("GET", "/articles/:article_id/notes"));
+        assert_eq!(at("notes", "create"), pair("POST", "/articles/:article_id/notes"));
+        assert_eq!(at("notes", "show"), pair("GET", "/notes/:id"));
+        // A `shallow` block in a namespace: the namespace's path stays.
+        assert_eq!(at("admin/cards", "archive"), pair("POST", "/admin/cards/:id/archive"));
+        assert_eq!(at("admin/cards", "update"), pair("PATCH", "/admin/cards/:id"));
+        assert_eq!(at("admin/cards", "index"), pair("GET", "/admin/boards/:board_id/cards"));
+        // Deeper nesting: a collection is nested only under its own parent.
+        assert_eq!(at("tasks", "index"), pair("GET", "/projects/:project_id/tasks"));
+        assert_eq!(at("tasks", "destroy"), pair("DELETE", "/tasks/:id"));
+        // A scope's path is the shallow path too.
+        assert_eq!(at("images", "show"), pair("GET", "/v1/images/:id"));
+        // A scope inside a resource: the shallow members' path is not certain.
+        assert_eq!(at("topics", "index"), pair("GET", "/forums/:forum_id/x/topics"));
+        assert_eq!(at("topics", "show"), None);
         let _ = std::fs::remove_dir_all(root);
     }
 
