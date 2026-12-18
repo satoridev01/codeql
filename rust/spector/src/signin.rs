@@ -851,6 +851,20 @@ pub fn csrf_of(response: &crate::driver::Response) -> Csrf {
     if csrf.token.is_some() {
         return csrf;
     }
+    // Rails's and Laravel's layouts: `<meta name="csrf-token" content="...">`, named for its
+    // form field by `<meta name="csrf-param" content="authenticity_token">`.
+    let meta = |wanted: &str| {
+        lower.match_indices("<meta").find_map(|(start, _)| {
+            let end = lower[start..].find('>').map_or(lower.len(), |end| start + end);
+            let tag = &response.body[start..end];
+            attribute(tag, "name").filter(|name| name.eq_ignore_ascii_case(wanted)).and_then(|_| attribute(tag, "content")).map(|value| unescape_html(&value))
+        })
+    };
+    if let Some(token) = meta("csrf-token").filter(|token| (8..=512).contains(&token.len())) {
+        csrf.field = Some(meta("csrf-param").unwrap_or_else(|| "authenticity_token".to_string()));
+        csrf.token = Some(token);
+        return csrf;
+    }
     csrf.token = csrf.cookies.iter().find_map(|pair| {
         let (name, value) = pair.split_once('=')?;
         (is_csrf_name(name) && value.len() >= 8).then(|| util::percent_decode(value))
@@ -905,7 +919,18 @@ fn with_csrf(mut session: Vec<(String, String)>, csrf: &Csrf) -> Vec<(String, St
 fn refreshed(sandbox: &mut dyn Sandbox, page: &str, mut session: Vec<(String, String)>) -> Vec<(String, String)> {
     let mut spec = RequestSpec::get(page.to_string());
     spec.headers = session.clone();
-    let fresh = csrf_of(&sandbox.send(&spec));
+    let mut answer = sandbox.send(&spec);
+    // A signed-in account is often sent on from the sign-in page (to its dashboard): once.
+    if (300..400).contains(&answer.status) {
+        if let Some(next) = answer.header("location").map(|location| location.split("://").nth(1).map_or(location.to_string(), |rest| rest.find('/').map_or("/".to_string(), |at| rest[at..].to_string()))) {
+            if next.starts_with('/') {
+                let mut again = RequestSpec::get(next);
+                again.headers = session.clone();
+                answer = sandbox.send(&again);
+            }
+        }
+    }
+    let fresh = csrf_of(&answer);
     let Some(token) = fresh.token.clone() else { return session };
     if !fresh.cookies.is_empty() {
         let names: Vec<&str> = fresh.cookies.iter().filter_map(|pair| pair.split('=').next()).collect();
@@ -1863,6 +1888,17 @@ fn default_attempts(plan: &Plan, csrf: &Csrf) -> Vec<RequestSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_layout_s_meta_tag_gives_the_anti_forgery_token() {
+        let response = crate::driver::Response {
+            status: 200,
+            body: "<html><head><meta name=\"csrf-param\" content=\"authenticity_token\" /><meta name=\"csrf-token\" content=\"Zk9x2mQw7Lp4Rt8VbN1cYd3E\" /></head><body>Dashboard</body></html>".to_string(),
+            ..crate::driver::Response::default()
+        };
+        let csrf = csrf_of(&response);
+        assert_eq!((csrf.field.as_deref(), csrf.token.as_deref()), (Some("authenticity_token"), Some("Zk9x2mQw7Lp4Rt8VbN1cYd3E")));
+    }
 
     #[test]
     fn a_rails_program_signs_in_through_devise() {

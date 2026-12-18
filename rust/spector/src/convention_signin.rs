@@ -751,7 +751,10 @@ pub fn plan(root: &Path, language: Language) -> Option<Plan> {
     let best = |wanted: Kind| found.iter().filter(|(kind, _, _)| *kind == wanted).min_by_key(|(_, rank, _)| *rank).map(|(_, _, step)| step.clone());
     let login = best(Kind::Login)?;
     let register = best(Kind::Register).filter(|step| step.path != login.path);
-    Some(Plan { register, login, ..Plan::default() })
+    // A framework that rotates its anti-forgery token with the session (Rails resets it at
+    // sign-in) is asked for the signed-in account's from the sign-in form's page.
+    let token_page = (language == Language::Ruby).then(|| login.page.clone()).flatten();
+    Some(Plan { register, login, token_page, ..Plan::default() })
 }
 
 #[cfg(test)]
@@ -795,6 +798,7 @@ mod tests {
         let plan = plan(&root, Language::Ruby).expect("a register-then-login plan");
         assert_eq!(plan.login.path, "/sessions");
         assert!(plan.login.page.as_deref().is_some_and(|page| page == "/sessions/new" || page == "/login"), "{:?}", plan.login.page);
+        assert_eq!(plan.token_page, plan.login.page, "Rails rotates its token at sign-in: read again from the form's page");
         assert_eq!(names(&plan.login), vec!["email", "password"]);
         let register = plan.register.as_ref().expect("the registration");
         assert_eq!(register.path, "/users");
