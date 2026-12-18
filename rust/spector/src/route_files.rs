@@ -277,6 +277,25 @@ fn calls<'t>(text: &'t str, names: &[&str], syntax: Syntax) -> Vec<Call<'t>> {
     found
 }
 
+/// The calls of one of `names` in `text`, those in another call's arguments too (a plugin
+/// registered inside an inline plugin), in order; each `at` is an offset in `text`.
+fn nested_calls<'t>(text: &'t str, names: &[&str], syntax: Syntax) -> Vec<Call<'t>> {
+    let mut found = Vec::new();
+    let mut pending = vec![(text, 0usize)];
+    while let Some((slice, base)) = pending.pop() {
+        if found.len() > 2000 {
+            break;
+        }
+        for mut call in calls(slice, names, syntax) {
+            pending.push((call.args, base + offset_in(slice, call.args)));
+            call.at += base;
+            found.push(call);
+        }
+    }
+    found.sort_by_key(|call| call.at);
+    found
+}
+
 /// The value of a plain string literal (`'x'`, `"x"`, Python's `r'x'`, a template without
 /// substitutions, C#'s `@"x"`), as written between its quotes.
 fn literal(expression: &str, syntax: Syntax) -> Option<String> {
@@ -1521,12 +1540,20 @@ fn exports_as(text: &str, name: &str, receiver: &str) -> bool {
         || text.contains(&format!("{name}: {receiver}"))
 }
 
-/// The prefixes the router `receiver` of `file` is served under: the paths every `use` that
-/// mounts it adds (in this file, or in another that requires or imports it, nested routers
-/// followed up to the application), and a Koa router's own prefix.
-pub fn script_prefixes(root: &Path, file: &str, receiver: &str) -> Mounted {
+/// The prefixes the router `receiver` of `file`, registering a route on line `line` (0-based),
+/// is served under: the paths every `use` that mounts it adds (in this file, or in another that
+/// requires or imports it, nested routers followed up to the application), and a Koa router's
+/// own prefix; a Hono application's `route` mounts and base paths; a Fastify plugin's
+/// registrations.
+pub fn script_prefixes(root: &Path, file: &str, receiver: &str, line: usize) -> Mounted {
     let base = nearest(root, file, holds_any(&["package.json"])).unwrap_or_default();
     let tree = Tree::walk(root, &base, SCRIPT_EXTENSIONS, Syntax::Script);
+    let at = tree.text(file).map_or(0, |text| text.split_inclusive('\n').take(line).map(str::len).sum());
+    match fastify_prefixes(&tree, &base, file, receiver, at, 0) {
+        Some(Ok(prefixes)) => return Mounted::At(prefixes),
+        Some(Err(())) => return Mounted::Unresolvable,
+        None => {}
+    }
     let mut visited = HashSet::new();
     match script_prefixes_in(&tree, &base, file, receiver, 0, &mut visited) {
         Ok(Some(prefixes)) => Mounted::At(prefixes),
@@ -1785,11 +1812,22 @@ fn callee(expression: &str) -> Option<&str> {
 struct ScriptFunction {
     /// Where its expression starts (`async`, `function`, its parameters).
     start: usize,
+    /// Its parameters as written, without the parentheses.
+    params: String,
     /// The braces of its body.
     open: usize,
     close: usize,
     /// The name it is declared with (`function name(`, a method).
     name: Option<String>,
+}
+
+impl ScriptFunction {
+    /// The name of its first parameter (`fastify` in `(fastify: FastifyInstance, opts)`).
+    fn first_param(&self) -> Option<&str> {
+        let first = split_top(&self.params, ",", Syntax::Script).into_iter().next()?;
+        let name = &first[..first.bytes().take_while(|byte| is_ident(*byte)).count()];
+        (!name.is_empty()).then_some(name)
+    }
 }
 
 /// The functions whose bodies hold the offset `at` of `text` (comments blanked), innermost first.
@@ -1832,7 +1870,7 @@ fn function_at(text: &str, brace: usize, parentheses: &HashMap<usize, usize>) ->
         // `x => {`, `async x => {`.
         let lead = head[..trailing].trim_end();
         let start = if lead.ends_with("async") { lead.len() - 5 } else { trailing };
-        return Some(ScriptFunction { start, open: brace, close: closing(text, brace, Syntax::Script).unwrap_or(text.len()), name: None });
+        return Some(ScriptFunction { start, params: head[trailing..].to_string(), open: brace, close: closing(text, brace, Syntax::Script).unwrap_or(text.len()), name: None });
     }
     // The parameters' closing parenthesis, past a return type (`): Promise<Router> {`).
     let close = if head.ends_with(')') {
@@ -1846,6 +1884,7 @@ fn function_at(text: &str, brace: usize, parentheses: &HashMap<usize, usize>) ->
         close
     };
     let open = *parentheses.get(&close)?;
+    let params = text[open + 1..close].to_string();
     let lead = text[..open].trim_end();
     let word_start = lead.len() - lead.bytes().rev().take_while(|byte| is_ident(*byte)).count();
     let word = &lead[word_start..];
@@ -1860,16 +1899,16 @@ fn function_at(text: &str, brace: usize, parentheses: &HashMap<usize, usize>) ->
     let body_close = closing(text, brace, Syntax::Script).unwrap_or(text.len());
     if arrow {
         let start = if word == "async" { word_start } else { open };
-        return Some(ScriptFunction { start, open: brace, close: body_close, name: None });
+        return Some(ScriptFunction { start, params, open: brace, close: body_close, name: None });
     }
     match word {
         "" | "if" | "for" | "while" | "switch" | "catch" | "with" | "return" => None,
-        "function" => Some(ScriptFunction { start: async_before(word_start), open: brace, close: body_close, name: None }),
+        "function" => Some(ScriptFunction { start: async_before(word_start), params, open: brace, close: body_close, name: None }),
         name => {
             let before = lead[..word_start].trim_end();
             let declared = before.strip_suffix('*').unwrap_or(before).trim_end();
             let start = if declared.ends_with("function") { async_before(declared.len() - "function".len()) } else { async_before(word_start) };
-            Some(ScriptFunction { start, open: brace, close: body_close, name: Some(name.to_string()) })
+            Some(ScriptFunction { start, params, open: brace, close: body_close, name: Some(name.to_string()) })
         }
     }
 }
@@ -2040,6 +2079,277 @@ fn script_prefixes_in(tree: &Tree, base: &str, file: &str, receiver: &str, depth
         prefixes.push(own);
     }
     Ok(Some(prefixes))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fastify: plugins registered with a prefix.
+
+/// How a Fastify application is made.
+const FASTIFY_ROOTS: &[&str] = &["Fastify(", "fastify(", "Fastify.default(", "fastify.default(", "Fastify.fastify(", "require('fastify')(", "require(\"fastify\")("];
+
+/// A registration of a plugin: the file and offset of the `register` call, the instance it is
+/// made on, and the prefix it gives the plugin's routes.
+struct Registration {
+    file: String,
+    at: usize,
+    receiver: String,
+    prefix: String,
+}
+
+/// True when the program around `base` depends on Fastify.
+fn fastify_program(tree: &Tree, base: &str) -> bool {
+    std::fs::read_to_string(tree.root.join(base).join("package.json")).is_ok_and(|manifest| manifest.contains("\"fastify\""))
+}
+
+/// True when a package script starts `file` (or what it is built to: `app.ts` → `dist/app.js`)
+/// as the application plugin with fastify-cli (`fastify start -l info dist/app.js`).
+fn fastify_cli_root(tree: &Tree, base: &str, file: &str) -> bool {
+    let Ok(manifest) = std::fs::read_to_string(tree.root.join(base).join("package.json")) else { return false };
+    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&manifest) else { return false };
+    let stem = Path::new(file).file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+    manifest.get("scripts").and_then(serde_json::Value::as_object).is_some_and(|scripts| {
+        scripts.values().filter_map(serde_json::Value::as_str).any(|script| {
+            script.split("&&").any(|command| {
+                let words: Vec<&str> = command.split_whitespace().collect();
+                let started = words.windows(2).any(|pair| pair[0].ends_with("fastify") && pair[1] == "start");
+                started && words.iter().filter(|word| !word.starts_with('-')).any(|word| Path::new(word).file_stem().is_some_and(|found| found.to_string_lossy() == stem) && word.contains('.'))
+            })
+        })
+    })
+}
+
+/// The prefixes the Fastify instance `receiver`, used at offset `at` of `file`, serves routes
+/// under: the application (`Fastify()`) at the root; a plugin's instance (its function's first
+/// parameter) under the prefix of every registration of the plugin (`register(plugin, { prefix
+/// })`, or `@fastify/autoload`'s directories), the instance it is registered on followed up to
+/// the application. `None` when `receiver` is neither (or a parameter in a program without
+/// Fastify); `Some(Err)` when where it is served is not certain.
+fn fastify_prefixes(tree: &Tree, base: &str, file: &str, receiver: &str, at: usize, depth: usize) -> Option<Result<Vec<String>, ()>> {
+    if depth > MAX_NESTING {
+        return Some(Err(()));
+    }
+    let text = tree.text(file)?;
+    let Some(plugin) = enclosing_functions(&text, at).into_iter().find(|function| function.first_param() == Some(receiver)) else {
+        let made = script_assignment(&text, receiver)?;
+        let compact: String = made.chars().filter(|c| !c.is_whitespace()).collect();
+        let compact = compact.strip_prefix("await").unwrap_or(&compact);
+        return FASTIFY_ROOTS.iter().any(|root| compact.starts_with(root)).then(|| Ok(vec![String::new()]));
+    };
+    let registrations = match fastify_registrations(tree, base, file, &text, &plugin) {
+        Ok(found) if found.is_empty() => match fastify_autoloaded(tree, base, file) {
+            Some(found) => found,
+            // The application plugin `fastify start <file>` (fastify-cli) loads.
+            None if fastify_cli_root(tree, base, file) => return Some(Ok(vec![String::new()])),
+            None if fastify_program(tree, base) => return Some(Err(())),
+            None => return None,
+        },
+        found => found,
+    };
+    let Ok(registrations) = registrations else { return Some(Err(())) };
+    let mut prefixes = Vec::new();
+    for registration in registrations {
+        let parents = match fastify_prefixes(tree, base, &registration.file, &registration.receiver, registration.at, depth + 1) {
+            Some(Ok(parents)) => parents,
+            _ => return Some(Err(())),
+        };
+        prefixes.extend(parents.iter().map(|parent| join_route(parent, &registration.prefix)));
+    }
+    Some(Ok(prefixes))
+}
+
+/// The prefix a registration's options give (`{ prefix: '/api' }`, a variable holding them).
+fn fastify_prefix(tree: &Tree, text: &str, options: Option<&str>, depth: usize) -> Result<String, ()> {
+    let Some(options) = options.map(str::trim) else { return Ok(String::new()) };
+    if let Some(inner) = options.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) {
+        let parts = split_top(inner, ",", Syntax::Script);
+        if parts.iter().any(|part| part.starts_with("...")) {
+            return Err(());
+        }
+        if parts.contains(&"prefix") {
+            return script_value(tree, text, "prefix", 0);
+        }
+        return keyword(&parts, "prefix", ':').map_or(Ok(String::new()), |value| script_value(tree, text, value, 0));
+    }
+    if depth < 2 && !options.is_empty() && options.bytes().all(is_ident) {
+        return fastify_prefix(tree, text, Some(script_assignment(text, options).ok_or(())?), depth + 1);
+    }
+    Err(())
+}
+
+/// The registrations of the plugin function `plugin` of `file`: inline (`register(async (app)
+/// => {…}, opts)`), or by its name or its module's export, here or in a file that imports it. A
+/// plugin wrapped with fastify-plugin (`fp(…)`) is not encapsulated: a registration's prefix does
+/// not apply to it.
+fn fastify_registrations(tree: &Tree, base: &str, file: &str, text: &str, plugin: &ScriptFunction) -> Result<Vec<Registration>, ()> {
+    // The plugin's value: the function, or the `fp(…)` call around it.
+    let mut start = plugin.start;
+    let mut wrapped = false;
+    let mut name = plugin.name.clone();
+    loop {
+        let before = text[..start].trim_end();
+        let Some(open) = before.strip_suffix('(').map(str::len) else { break };
+        let callee_start = open - text[..open].bytes().rev().take_while(|byte| is_ident(*byte) || *byte == b'.').count();
+        let callee = &text[callee_start..open];
+        let options = || closing(text, open, Syntax::Script).map(|close| split_top(&text[open + 1..close], ",", Syntax::Script).get(1).map(|options| options.to_string()));
+        if let Some(receiver) = callee.strip_suffix(".register") {
+            // Registered where it is written.
+            let options = options().ok_or(())?;
+            let prefix = if wrapped { String::new() } else { fastify_prefix(tree, text, options.as_deref(), 0)? };
+            return Ok(vec![Registration { file: file.to_string(), at: callee_start, receiver: receiver.to_string(), prefix }]);
+        }
+        let plugin_wrapper = ["fp", "fastifyPlugin"].contains(&callee)
+            || !callee.is_empty() && callee.bytes().all(is_ident) && text.lines().any(|line| line.contains("fastify-plugin") && line.contains(callee));
+        if !plugin_wrapper {
+            break;
+        }
+        wrapped = true;
+        name = None;
+        start = callee_start;
+    }
+    let identity = function_identity(text, &ScriptFunction { start, params: String::new(), open: plugin.open, close: plugin.close, name });
+    if identity.name.is_none() && !identity.default {
+        return Ok(Vec::new());
+    }
+    let sought = Sought { file, text, name: identity.name.as_deref().unwrap_or(DEFAULT_EXPORT), default: identity.default, exported: default_export(text) };
+    let stem = Path::new(file).file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+    let named = if stem == "index" { Path::new(file).parent().and_then(Path::file_name).map(|name| name.to_string_lossy().into_owned()).unwrap_or_default() } else { stem };
+    let mut registrations = Vec::new();
+    for (other, other_text) in tree.containing(".register(", Some(file)) {
+        if other != file && !other_text.contains(&named) {
+            continue;
+        }
+        let bindings = if other == file { Vec::new() } else { script_bindings(tree.root, base, &other, &other_text, file) };
+        for call in nested_calls(&other_text, &["register"], Syntax::Script) {
+            let args = split_top(call.args, ",", Syntax::Script);
+            let Some(first) = args.first() else { continue };
+            if !refers_to(tree, base, &other, &bindings, &sought, first) {
+                continue;
+            }
+            let receiver = if call.receiver.is_empty() { chain_owner(&other_text, call.at).ok_or(())? } else { call.receiver.to_string() };
+            let prefix = if wrapped { String::new() } else { fastify_prefix(tree, &other_text, args.get(1).copied(), 0)? };
+            registrations.push(Registration { file: other.clone(), at: call.at, receiver, prefix });
+        }
+    }
+    Ok(registrations)
+}
+
+/// The registrations `@fastify/autoload` makes of `file`: a plugin in a directory it loads, with
+/// the prefix of the subdirectories it is in (`routes/users/index.ts` → `/users`) after the one
+/// of the autoload's own `options`. `None` when no autoload loads it.
+fn fastify_autoloaded(tree: &Tree, base: &str, file: &str) -> Option<Result<Vec<Registration>, ()>> {
+    let mut registrations = Vec::new();
+    for (other, other_text) in tree.containing("autoload", None) {
+        // The name the autoload plugin is imported as.
+        let locals: Vec<String> = other_text
+            .lines()
+            .filter(|line| line.contains("@fastify/autoload") || line.contains("fastify-autoload"))
+            .filter_map(|line| {
+                let line = line.trim();
+                let left = match line.strip_prefix("import ") {
+                    Some(rest) => rest.split(" from ").next()?,
+                    None => line.split('=').next()?.trim().rsplit(' ').next()?,
+                };
+                let left = left.trim().split(',').next()?.trim();
+                (!left.is_empty() && left.bytes().all(is_ident)).then(|| left.to_string())
+            })
+            .collect();
+        for call in nested_calls(&other_text, &["register"], Syntax::Script) {
+            let args = split_top(call.args, ",", Syntax::Script);
+            let Some(first) = args.first() else { continue };
+            if !locals.iter().any(|local| first.trim() == local || first.trim() == format!("{local}.default")) {
+                continue;
+            }
+            let Some(options) = args.get(1).and_then(|options| options.trim().strip_prefix('{')).and_then(|rest| rest.strip_suffix('}')) else {
+                return Some(Err(()));
+            };
+            let parts = split_top(options, ",", Syntax::Script);
+            let Some(dir) = keyword(&parts, "dir", ':') else { return Some(Err(())) };
+            // The directory: the literals of its expression (`path.join(__dirname, 'routes')`),
+            // from the file's directory (or the program's, for `process.cwd()`).
+            let mut literals = Vec::new();
+            let bytes = dir.as_bytes();
+            let mut index = 0;
+            while index < bytes.len() {
+                match literal_end(bytes, index, Syntax::Script) {
+                    Some(end) => {
+                        if let Some(value) = literal(&dir[index..end], Syntax::Script) {
+                            literals.push(value);
+                        }
+                        index = end;
+                    }
+                    None => index += 1,
+                }
+            }
+            if literals.is_empty() {
+                return Some(Err(()));
+            }
+            let from = if dir.contains("process.cwd()") { base.to_string() } else { other.rsplit_once('/').map_or(String::new(), |(directory, _)| directory.to_string()) };
+            let directory = normalize(&format!("{from}/{}", literals.join("/")));
+            let Some(below) = file.strip_prefix(&format!("{directory}/")) else { continue };
+            // Only a directory's index is loaded when it has one; a plugin that names its own
+            // prefix, or options that change how the directories prefix it, are not read here.
+            let (folders, name) = below.rsplit_once('/').map_or(("", below), |(folders, name)| (folders, name));
+            let holder = Path::new(file).parent().map(Path::to_path_buf).unwrap_or_default();
+            let indexed = SCRIPT_EXTENSIONS.iter().any(|extension| tree.root.join(&holder).join(format!("index.{extension}")).is_file());
+            let plugin_text = tree.text(file).unwrap_or_default();
+            if indexed && !name.starts_with("index.")
+                || plugin_text.contains("autoPrefix")
+                || plugin_text.contains("prefixOverride")
+                || keyword(&parts, "dirNameRoutePrefix", ':').is_some_and(|value| value != "true" && value != "false")
+            {
+                return Some(Err(()));
+            }
+            let route_params = keyword(&parts, "routeParams", ':') == Some("true");
+            let segments: Vec<String> = if keyword(&parts, "dirNameRoutePrefix", ':') == Some("false") {
+                Vec::new()
+            } else {
+                folders
+                    .split('/')
+                    .filter(|folder| !folder.is_empty())
+                    .map(|folder| match folder.strip_prefix('_').filter(|_| route_params) {
+                        Some(parameter) => format!(":{parameter}"),
+                        None => folder.to_string(),
+                    })
+                    .collect()
+            };
+            let own = match keyword(&parts, "options", ':') {
+                Some(options) => match fastify_prefix(tree, &other_text, Some(options), 0) {
+                    Ok(prefix) => prefix,
+                    Err(()) => return Some(Err(())),
+                },
+                None => String::new(),
+            };
+            let receiver = if call.receiver.is_empty() { chain_owner(&other_text, call.at) } else { Some(call.receiver.to_string()) };
+            let Some(receiver) = receiver else { return Some(Err(())) };
+            registrations.push(Registration { file: other.clone(), at: call.at, receiver, prefix: join_route(&own, &segments.join("/")) });
+        }
+    }
+    (!registrations.is_empty()).then_some(Ok(registrations))
+}
+
+/// A Fastify route declared as an object (`fastify.route({ method: 'POST', url: '/x', handler
+/// })`) by the call that starts on line `call_line` (0-based) of `file`, when the call holds line
+/// `target_line`: (method, url, the instance it is declared on).
+pub fn route_object(root: &Path, file: &str, call_line: usize, target_line: usize) -> Option<(&'static str, String, String)> {
+    let path = root.join(file);
+    if std::fs::metadata(&path).ok()?.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let text = blank_comments(&std::fs::read_to_string(path).ok()?, Syntax::Script);
+    let start: usize = text.split_inclusive('\n').take(call_line).map(str::len).sum();
+    let end = start + text.get(start..)?.find('\n').unwrap_or(text.len() - start);
+    let call = nested_calls(&text, &["route"], Syntax::Script).into_iter().find(|call| call.at >= start && call.at < end)?;
+    let last = offset_in(&text, call.args) + call.args.len();
+    if text[..last].matches('\n').count() < target_line {
+        return None;
+    }
+    let object = call.args.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let parts = split_top(object, ",", Syntax::Script);
+    let method = keyword(&parts, "method", ':')?;
+    let method = literal(method, Syntax::Script).or_else(|| method.strip_prefix('[').and_then(|list| literal(split_top(list.trim_end_matches(']'), ",", Syntax::Script).first()?, Syntax::Script)))?;
+    let url = literal(keyword(&parts, "url", ':')?, Syntax::Script)?;
+    let receiver = if call.receiver.is_empty() { chain_owner(&text, call.at)? } else { call.receiver.to_string() };
+    Some((method_of(&method)?, url, receiver))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2871,6 +3181,57 @@ mod tests {
         write(&koa, "notes.js", "const Router = require('@koa/router');\nconst router = new Router({ prefix: '/notes' });\nrouter.get('/:id', async (ctx) => {\n  ctx.body = fs.readFileSync(ctx.query.path);\n});\nmodule.exports = router;\n");
         assert_eq!(route_at(&koa, "notes.js", "readFileSync"), pair("GET", "/api/notes/:id"));
         for directory in [root, es, koa] {
+            let _ = std::fs::remove_dir_all(directory);
+        }
+    }
+
+    #[test]
+    fn fastify_plugins_are_served_under_their_registration_prefix() {
+        let root = crate::util::temp_dir("spector-fastify").unwrap();
+        write(&root, "package.json", "{\"dependencies\": {\"fastify\": \"4\"}}");
+        write(
+            &root,
+            "src/server.ts",
+            "import Fastify from 'fastify';\nimport users from './routes/users';\nimport { adminRoutes } from './routes/admin';\nconst app = Fastify({ logger: true });\napp.register(users, { prefix: '/api/users' });\napp.register(async (instance) => {\n  instance.register(adminRoutes, { prefix: '/admin' });\n  instance.get('/health', async (request) => {\n    return exec(request.query.cmd);\n  });\n}, { prefix: '/v1' });\napp.register(import('./routes/files.js'), { prefix: '/files' });\napp.get('/ping', async (request) => {\n  return execSync(request.query.host);\n});\napp.listen({ port: 3000 });\n",
+        );
+        // A typed plugin assigned to a constant, its default export registered with a prefix.
+        write(&root, "src/routes/users.ts", "import { FastifyPluginAsync } from 'fastify';\nconst users: FastifyPluginAsync = async (fastify, opts) => {\n  fastify.get('/:id/avatar', async (request, reply) => {\n    return readFileSync(request.query.path);\n  });\n};\nexport default users;\n");
+        // A named plugin registered inside an inline one; a route declared as an object.
+        write(
+            &root,
+            "src/routes/admin.ts",
+            "export async function adminRoutes(fastify: FastifyInstance): Promise<void> {\n  fastify.route({\n    method: 'POST',\n    url: '/run',\n    handler: async (request, reply) => {\n      return exec(request.body.cmd);\n    },\n  });\n}\n",
+        );
+        // An anonymous default export loaded with a dynamic import.
+        write(&root, "src/routes/files.ts", "export default async function (app, opts) {\n  app.delete('/:name', async (req) => {\n    rmSync(req.params.name);\n  });\n}\n");
+        // A plugin wrapped with fastify-plugin is not encapsulated: the prefix does not apply.
+        write(&root, "src/routes/shared.ts", "import fp from 'fastify-plugin';\nexport default fp(async (fastify) => {\n  fastify.get('/shared', async (request) => readFileSync(request.query.f));\n});\n");
+        write(&root, "src/extra.ts", "import shared from './routes/shared';\nexport async function extra(server) {\n  server.register(shared, { prefix: '/ignored' });\n}\n");
+        write(&root, "src/main.ts", "import Fastify from 'fastify';\nimport { extra } from './extra';\nconst server = Fastify();\nserver.register(extra, { prefix: '/x' });\n");
+        // A plugin no file registers: where it is served is not known.
+        write(&root, "src/routes/orphan.ts", "export default async function (fastify) {\n  fastify.get('/orphan', async (request) => readFileSync(request.query.f));\n}\n");
+        assert_eq!(route_at(&root, "src/routes/users.ts", "readFileSync"), pair("GET", "/api/users/:id/avatar"));
+        assert_eq!(route_at(&root, "src/routes/admin.ts", "exec("), pair("POST", "/v1/admin/run"));
+        assert_eq!(route_at(&root, "src/server.ts", "exec("), pair("GET", "/v1/health"));
+        assert_eq!(route_at(&root, "src/server.ts", "execSync("), pair("GET", "/ping"));
+        assert_eq!(route_at(&root, "src/routes/files.ts", "rmSync"), pair("DELETE", "/files/:name"));
+        assert_eq!(route_at(&root, "src/routes/shared.ts", "readFileSync"), pair("GET", "/x/shared"));
+        assert_eq!(route_at(&root, "src/routes/orphan.ts", "readFileSync"), None);
+
+        // fastify-cli's layout: the application plugin `fastify start` loads, its routes autoloaded.
+        let cli = crate::util::temp_dir("spector-fastify-cli").unwrap();
+        write(&cli, "package.json", "{\"scripts\": {\"start\": \"npm run build:ts && fastify start -l info dist/app.js\"}, \"dependencies\": {\"fastify\": \"4\", \"@fastify/autoload\": \"5\"}}");
+        write(
+            &cli,
+            "src/app.ts",
+            "import AutoLoad from '@fastify/autoload';\nimport { join } from 'node:path';\nconst app: FastifyPluginAsync = async (fastify, opts): Promise<void> => {\n  void fastify.register(AutoLoad, {\n    dir: join(__dirname, 'routes'),\n    options: { prefix: '/api' },\n  });\n  fastify.get('/status', async (request) => execSync(request.query.cmd));\n};\nexport default app;\n",
+        );
+        write(&cli, "src/routes/root.ts", "const root: FastifyPluginAsync = async (fastify, opts): Promise<void> => {\n  fastify.post('/ping', async (request) => exec(request.body.host));\n};\nexport default root;\n");
+        write(&cli, "src/routes/users/index.ts", "export default async function (fastify) {\n  fastify.get('/:id', async (request) => readFileSync(request.query.f));\n}\n");
+        assert_eq!(route_at(&cli, "src/app.ts", "execSync"), pair("GET", "/status"));
+        assert_eq!(route_at(&cli, "src/routes/root.ts", "exec("), pair("POST", "/api/ping"));
+        assert_eq!(route_at(&cli, "src/routes/users/index.ts", "readFileSync"), pair("GET", "/api/users/:id"));
+        for directory in [root, cli] {
             let _ = std::fs::remove_dir_all(directory);
         }
     }

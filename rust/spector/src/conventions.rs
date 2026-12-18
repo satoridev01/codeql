@@ -490,9 +490,15 @@ fn python_route(root: &Path, file: &str, lines: &[&str], index: usize) -> Option
 }
 
 fn express_route(root: &Path, file: &str, lines: &[&str], index: usize) -> Option<(String, String)> {
-    // The nearest registration above (or on) the line: `app.get('/x', …`, `router.post("/x", …`.
-    let (method, path, receiver) = (0..=index).rev().take(200).find_map(|at| {
+    // The nearest registration above (or on) the line: `app.get('/x', …`, `router.post("/x", …`,
+    // `fastify.route({ method: 'POST', url: '/x', handler })` around it.
+    let (method, path, receiver, at) = (0..=index).rev().take(200).find_map(|at| {
         let line = lines[at];
+        if line.contains(".route(") {
+            if let Some((method, url, receiver)) = route_files::route_object(root, file, at, index) {
+                return Some((method, url, receiver, at));
+            }
+        }
         let (head, rest) = line.split_once('(')?;
         let word = head.trim().rsplit('.').next()?;
         let method = if word == "all" { "GET" } else { method_of(word).filter(|_| ["get", "post", "put", "patch", "delete"].contains(&word))? };
@@ -505,11 +511,11 @@ fn express_route(root: &Path, file: &str, lines: &[&str], index: usize) -> Optio
         let path = first_literal(written).filter(|path| path.starts_with('/'))?;
         // A link of a chain (`new Hono()\n  .get(…)\n  .post(…)`): the object the chain is on.
         let receiver = if receiver.is_empty() { route_files::chain_receiver(root, file, at)? } else { receiver.to_string() };
-        Some((method, path, receiver))
+        Some((method, path, receiver, at))
     })?;
     // The paths the router is mounted at (`app.use('/api', router)`), here or in the files that
     // require or import it, nested routers followed to the application.
-    match route_files::script_prefixes(root, file, &receiver) {
+    match route_files::script_prefixes(root, file, &receiver, at) {
         Mounted::At(prefixes) if prefixes.iter().any(|prefix| !prefix.is_empty() && prefix != "/") => under(method, &path, &prefixes),
         Mounted::Unresolvable => None,
         _ => Some((method.to_string(), path)),
