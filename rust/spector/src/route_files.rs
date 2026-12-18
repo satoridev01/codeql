@@ -874,10 +874,9 @@ fn py_view(lines: &[&str], index: usize) -> Option<PyView> {
     }
     let name = def_name(lines[outer])?;
     let mut method = None;
-    let mut at = outer;
-    while at > 0 && lines[at - 1].trim_start().starts_with('@') {
-        at -= 1;
-        let decorator = lines[at].trim();
+    // Its decorators, each read whole (`@api_view(\n    ["POST"]\n)`).
+    for (_, decorator) in crate::conventions::annotations_above(lines, outer, '@') {
+        let decorator = decorator.as_str();
         if decorator.contains("require_POST") {
             method = Some("POST");
         } else if decorator.contains("require_GET") || decorator.contains("require_safe") {
@@ -3304,15 +3303,14 @@ fn cs_declared_routes(tree: &Tree, name: &str, namespace: Option<&str>, partial:
             if namespace.is_some() && cs_namespace(&lines, at).is_some() && cs_namespace(&lines, at).as_deref() != namespace {
                 continue;
             }
-            // The attributes right above the declaration.
-            let mut above = at;
-            while above > 0 {
-                let previous = lines[above - 1].trim();
-                if !(previous.is_empty() || previous.starts_with('[')) {
-                    break;
+            // The attributes right above the declaration, each read whole.
+            for (_, attribute) in crate::conventions::annotations_above(&lines, at, '[') {
+                let Some((_, after)) = attribute.split_once("Route") else { continue };
+                if !after.trim_start().starts_with('(') {
+                    continue;
                 }
-                above -= 1;
-                if let Some(template) = previous.split("Route(").nth(1).and_then(crate::conventions::first_literal) {
+                let arguments = crate::conventions::annotation_arguments(after);
+                if let Ok(Some(template)) = crate::conventions::annotation_path(arguments, &["template"]) {
                     templates.push(template);
                 }
             }
@@ -3392,6 +3390,13 @@ mod tests {
         // A view no pattern names has no route.
         assert_eq!(route_at(&root, "shop/views.py", "request.GET['f']"), None);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_function_views_decorators_are_read_over_their_lines() {
+        let text = "@csrf_exempt\n@api_view(\n    [\"POST\"],\n)\ndef run(request):\n    os.system(request.query_params[\"cmd\"])\n";
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(py_view(&lines, 5).map(|view| view.method), Some("POST"));
     }
 
     #[test]

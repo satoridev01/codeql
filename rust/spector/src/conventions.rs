@@ -392,6 +392,191 @@ pub(crate) fn first_literal(text: &str) -> Option<String> {
     Some(rest[..rest.find(quote)?].to_string())
 }
 
+/// The most lines an annotation's arguments are read over.
+const MAX_ANNOTATION_LINES: usize = 30;
+
+/// The annotation (a Python or TypeScript decorator, a Java or Kotlin annotation, a C#
+/// attribute) that starts on line `start`, read up to the bracket that closes its arguments, so
+/// one a formatter spread over lines (`@router.get(\n    "/x",\n    response_model=X,\n)`,
+/// `@PostMapping(\n  value = "/x",\n  consumes = …)`, `[HttpPost(\n  "x")]`) is read whole: its text
+/// to that bracket, and the line the bracket is on. One without arguments is its line. `None`
+/// when the brackets do not close within `MAX_ANNOTATION_LINES` lines.
+pub(crate) fn annotation(lines: &[&str], start: usize) -> Option<(String, usize)> {
+    let mut text = String::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    for (at, line) in lines.iter().enumerate().skip(start).take(MAX_ANNOTATION_LINES) {
+        if at > start {
+            text.push('\n');
+        }
+        // Where the line's code ends: at a comment, or at the end.
+        let mut cut = line.len();
+        let mut chars = line.char_indices().peekable();
+        while let Some((offset, c)) = chars.next() {
+            if let Some(open) = quote {
+                if c == '\\' {
+                    chars.next();
+                } else if c == open {
+                    quote = None;
+                }
+                continue;
+            }
+            match c {
+                '"' | '\'' | '`' => quote = Some(c),
+                '#' => {
+                    cut = offset;
+                    break;
+                }
+                '/' if chars.peek().is_some_and(|(_, next)| *next == '/') => {
+                    cut = offset;
+                    break;
+                }
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        text.push_str(&line[..offset + 1]);
+                        return Some((text.trim().to_string(), at));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A string does not go on past its line (a template literal aside).
+        if quote != Some('`') {
+            quote = None;
+        }
+        text.push_str(line[..cut].trim_end());
+        if depth == 0 {
+            return Some((text.trim().to_string(), at));
+        }
+    }
+    None
+}
+
+/// The arguments of an annotation's text (`annotation`): what its first parentheses hold, or
+/// nothing when it has none.
+pub(crate) fn annotation_arguments(text: &str) -> &str {
+    let Some(open) = text.find('(') else { return "" };
+    let inner = &text[open + 1..];
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut chars = inner.char_indices();
+    while let Some((offset, c)) = chars.next() {
+        if let Some(open) = quote {
+            if c == '\\' {
+                chars.next();
+            } else if c == open {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' | '`' => quote = Some(c),
+            '(' | '[' | '{' => depth += 1,
+            ')' if depth == 0 => return &inner[..offset],
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    inner
+}
+
+/// The annotations right above line `at` (a function or class declaration) that start with
+/// `opener` (`@`, or `[` for C#), at its indentation, nearest first: each with the line it
+/// starts on and its text read whole (`annotation`).
+pub(crate) fn annotations_above(lines: &[&str], at: usize, opener: char) -> Vec<(usize, String)> {
+    let indent = indentation(lines[at]);
+    let mut found = Vec::new();
+    let mut end = at;
+    while end > 0 {
+        // The line above, past blank ones.
+        let Some(last) = (0..end).rev().find(|line| !lines[*line].trim().is_empty()) else { break };
+        // The first line of the annotation that ends on that line.
+        let start = (last.saturating_sub(MAX_ANNOTATION_LINES - 1)..=last)
+            .rev()
+            .find(|line| lines[*line].trim_start().starts_with(opener) && indentation(lines[*line]) == indent);
+        let Some(start) = start else { break };
+        match annotation(lines, start) {
+            Some((text, close)) if close == last => found.push((start, text)),
+            _ => break,
+        }
+        end = start;
+    }
+    found
+}
+
+/// `text` split at its commas outside strings and brackets.
+fn top_level_arguments(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut start = 0;
+    let mut chars = text.char_indices();
+    while let Some((offset, c)) = chars.next() {
+        if let Some(open) = quote {
+            if c == '\\' {
+                chars.next();
+            } else if c == open {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' | '`' => quote = Some(c),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(text[start..offset].trim());
+                start = offset + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = text[start..].trim();
+    if !last.is_empty() {
+        parts.push(last);
+    }
+    parts
+}
+
+/// The string an argument is, when it is one: a literal (Python's `r"…"` too), or the first of
+/// an array of them (`{"/a", "/b"}`, `["/a"]`).
+fn literal_argument(value: &str) -> Option<String> {
+    let value = value.trim();
+    let listed = value.strip_prefix(['{', '[']).and_then(|inner| inner.strip_suffix(['}', ']']));
+    let value = match listed {
+        Some(inner) => top_level_arguments(inner).first().copied().unwrap_or_default(),
+        None => value,
+    };
+    let unprefixed = value.strip_prefix(['r', 'R', 'u', 'U']).filter(|rest| rest.starts_with(['"', '\''])).unwrap_or(value);
+    let quote = unprefixed.chars().next().filter(|c| matches!(c, '"' | '\'' | '`'))?;
+    let inner = unprefixed[1..].strip_suffix(quote)?;
+    (!inner.contains(quote) && !(quote == '`' && inner.contains("${"))).then(|| inner.to_string())
+}
+
+/// The path an annotation's arguments give: the first positional argument, or the argument of
+/// one of `keys` (`value = "/x"`, `path="/x"`, `template: "x"`). `Ok(None)` when they give none
+/// (`@PostMapping(consumes = …)`: the class's path); `Err` when the path is not a literal (a
+/// constant, an expression), so the route is not certain.
+pub(crate) fn annotation_path(args: &str, keys: &[&str]) -> Result<Option<String>, ()> {
+    let arguments = top_level_arguments(args);
+    let named = |argument: &str| -> Option<(String, String)> {
+        let name: String = argument.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let rest = argument[name.len()..].trim_start();
+        let value = rest.strip_prefix('=').filter(|value| !value.starts_with('=')).or_else(|| rest.strip_prefix(':').filter(|value| !value.starts_with(':')))?;
+        (!name.is_empty()).then(|| (name, value.trim().to_string()))
+    };
+    let written = match arguments.first() {
+        Some(first) if named(first).is_none() => Some(first.to_string()),
+        _ => arguments.iter().filter_map(|argument| named(argument)).find(|(name, _)| keys.contains(&name.as_str())).map(|(_, value)| value),
+    };
+    match written {
+        None => Ok(None),
+        Some(value) => literal_argument(&value).map(Some).ok_or(()),
+    }
+}
+
 /// The HTTP method a registration's word names (`get`, `PostMapping`, `MapPut`, `HttpDelete`).
 pub(crate) fn method_of(word: &str) -> Option<&'static str> {
     let lower = word.to_ascii_lowercase();
@@ -448,21 +633,18 @@ fn python_route(root: &Path, file: &str, lines: &[&str], index: usize) -> Option
         let trimmed = lines[*at].trim_start();
         (trimmed.starts_with("def ") || trimmed.starts_with("async def ")) && (indentation(lines[*at]) < own || *at == index)
     })?;
-    let mut at = def;
-    while at > 0 {
-        at -= 1;
-        let decorator = lines[at].trim();
-        if !decorator.starts_with('@') {
-            break;
-        }
+    // Each decorator read whole, over the lines a formatter spread it on.
+    for (_, decorator) in annotations_above(lines, def, '@') {
         // `@app.route("/x", methods=["POST"])`, `@router.get("/x")`, `@bp.post("/x")`
         let call = decorator.trim_start_matches('@');
-        let Some((target, rest)) = call.split_once('(') else { continue };
+        let Some((target, _)) = call.split_once('(') else { continue };
+        let target = target.trim();
         let word = target.rsplit('.').next().unwrap_or_default();
         if !(word == "route" || method_of(word).is_some() && ["get", "post", "put", "patch", "delete"].contains(&word)) {
             continue;
         }
-        let path = first_literal(rest)?;
+        let rest = annotation_arguments(call);
+        let path = annotation_path(rest, &["path", "rule"]).ok().flatten()?;
         let method = if word == "route" {
             rest.split("methods").nth(1).and_then(first_literal).and_then(|method| method_of(&method)).unwrap_or("GET")
         } else {
@@ -525,24 +707,31 @@ fn express_route(root: &Path, file: &str, lines: &[&str], index: usize) -> Optio
 }
 
 fn spring_route(root: &Path, lines: &[&str], index: usize) -> Option<(String, String)> {
-    let mapping = |line: &str| -> Option<(Option<&'static str>, String)> {
-        let line = line.trim();
-        let annotation = line.strip_prefix('@')?;
-        let (name, rest) = annotation.split_once('(').unwrap_or((annotation, ""));
+    // A mapping annotation starting on line `at`, read whole: its method, and its path (`Err`
+    // when the path is not a literal).
+    let mapping = |at: usize| -> Option<(Option<&'static str>, Result<String, ()>)> {
+        let line = lines[at].trim();
+        let written = line.strip_prefix('@')?;
+        let name: String = written.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.').collect();
+        let name = name.rsplit('.').next().unwrap_or_default();
         if !name.ends_with("Mapping") {
             return None;
         }
+        let (text, _) = annotation(lines, at)?;
+        let rest = annotation_arguments(&text);
         let method = if name == "RequestMapping" { rest.split("RequestMethod.").nth(1).and_then(|method| method_of(method.split(|c: char| !c.is_alphabetic()).next()?)) } else { method_of(name) };
-        Some((method, first_literal(rest).unwrap_or_default()))
+        Some((method, annotation_path(rest, &["value", "path"]).map(Option::unwrap_or_default)))
     };
     // The method's mapping: the nearest annotation above the line.
-    let (at, method, path) = (0..=index).rev().take(120).find_map(|at| mapping(lines[at]).map(|(method, path)| (at, method, path)))?;
+    let (at, method, path) = (0..=index).rev().take(120).find_map(|at| mapping(at).map(|(method, path)| (at, method, path)))?;
+    let path = path.ok()?;
     // The class's mapping, above the class declaration that precedes the method's.
     let class_prefix = (0..at)
         .rev()
         .find(|line| lines[*line].contains(" class ") || lines[*line].trim_start().starts_with("class "))
-        .and_then(|class| (0..class).rev().take(10).find_map(|line| mapping(lines[line]).map(|(_, path)| path)))
-        .unwrap_or_default();
+        .and_then(|class| annotations_above(lines, class, '@').into_iter().find_map(|(line, _)| mapping(line).map(|(_, path)| path)))
+        .unwrap_or(Ok(String::new()))
+        .ok()?;
     let context = ["src/main/resources/application.properties", "src/main/resources/application.yml", "src/main/resources/application.yaml"]
         .iter()
         .filter_map(|file| std::fs::read_to_string(root.join(file)).ok())
@@ -572,22 +761,31 @@ fn aspnet_route(root: &Path, file: &str, lines: &[&str], index: usize) -> Option
         let start = line.find(".Map")?;
         let (word, rest) = line[start + 4..].split_once('(')?;
         let method = method_of(word).filter(|_| ["Get", "Post", "Put", "Patch", "Delete"].contains(&word))?;
-        Some((method.to_string(), first_literal(rest)?))
+        // The pattern is the first argument, on the line or (`app.MapPost(\n    "/x",`) the next.
+        let written = if rest.trim().is_empty() { lines.get(at + 1).map(|next| next.trim_start()).filter(|next| next.starts_with('"'))? } else { rest };
+        Some((method.to_string(), first_literal(written)?))
     });
     if minimal.is_some() {
         return minimal.map(|(method, path)| (method, join_route("", &path)));
     }
-    // A controller: `[HttpGet("x")]` above the action, `[Route("api/[controller]")]` above the class.
+    // A controller: `[HttpGet("x")]` above the action, `[Route("api/[controller]")]` above the class,
+    // each read whole (`[HttpPost(\n    "x",\n    Name = "y")]`).
     let (at, method, path) = (0..=index).rev().take(120).find_map(|at| {
         let line = lines[at].trim();
         let inner = line.strip_prefix("[Http")?;
-        let (word, rest) = inner.split_once(['(', ']'])?;
-        Some((at, method_of(word)?, first_literal(rest).unwrap_or_default()))
+        let word: String = inner.chars().take_while(|c| c.is_alphabetic()).collect();
+        let (text, _) = annotation(lines, at)?;
+        let args = if inner[word.len()..].trim_start().starts_with('(') { annotation_arguments(&text) } else { "" };
+        Some((at, method_of(&word)?, annotation_path(args, &["template"]).map(Option::unwrap_or_default)))
     })?;
+    let path = path.ok()?;
     let class = (0..at).rev().find(|line| lines[*line].contains(" class "))?;
     let name = lines[class].split(" class ").nth(1)?.split(|c: char| !c.is_alphanumeric() && c != '_').next()?;
     let controller = name.trim_end_matches("Controller").to_string();
-    let declared = (0..class).rev().take(10).find_map(|line| lines[line].trim().strip_prefix("[Route(").and_then(first_literal));
+    let declared = annotations_above(lines, class, '[').into_iter().find_map(|(_, text)| {
+        let args = text.strip_prefix("[Route")?.trim_start().strip_prefix('(').map(|_| annotation_arguments(&text))?;
+        annotation_path(args, &["template"]).ok().flatten()
+    });
     let prefix = match declared {
         Some(prefix) => prefix,
         // Declared on another part of a partial class, or on a base class (inherited).
@@ -719,5 +917,66 @@ mod tests {
         for directory in [root, flask_root, factory_root, java_root, cs_root, rb_root, routes_root] {
             let _ = std::fs::remove_dir_all(directory);
         }
+    }
+
+    #[test]
+    fn annotations_spread_over_lines_are_read_whole() {
+        let lines: Vec<&str> = "@router.get(\n    \"/x\",  # the path\n    response_model=X,\n)\nasync def x():".lines().collect();
+        assert_eq!(annotation(&lines, 0), Some(("@router.get(\n    \"/x\",\n    response_model=X,\n)".to_string(), 3)));
+        assert_eq!(annotations_above(&lines, 4, '@').len(), 1);
+        assert_eq!(annotation(&["@login_required"], 0), Some(("@login_required".to_string(), 0)));
+        // Unclosed within the bound: none.
+        let open = ["@app.route("; 40];
+        assert_eq!(annotation(&open, 0), None);
+        assert_eq!(annotation_arguments("[HttpGet(\"x\"), Authorize(Roles = \"a\")]"), "\"x\"");
+        assert_eq!(annotation_path("\"/x\", response_model=X", &["path"]), Ok(Some("/x".to_string())));
+        assert_eq!(annotation_path("consumes = ALL_VALUE, value = \"/upload\"", &["value", "path"]), Ok(Some("/upload".to_string())));
+        assert_eq!(annotation_path("path = {\"/a\", \"/b\"}", &["value", "path"]), Ok(Some("/a".to_string())));
+        assert_eq!(annotation_path("produces = \"application/json\"", &["value", "path"]), Ok(None), "not the path");
+        assert_eq!(annotation_path("", &["value"]), Ok(None));
+        assert_eq!(annotation_path("Routes.FILES", &["value"]), Err(()), "a constant: not certain");
+        assert_eq!(annotation_path("BASE + \"/x\"", &["value"]), Err(()));
+        assert_eq!(annotation_path("f\"/x/{y}\"", &["path"]), Err(()));
+    }
+
+    #[test]
+    fn multi_line_decorators_and_annotations_give_their_routes() {
+        let root = crate::util::temp_dir("spector-conventions-multiline").unwrap();
+        // A black-formatted FastAPI decorator.
+        write(
+            &root,
+            "admin.py",
+            "from fastapi import APIRouter\nrouter = APIRouter(prefix=\"/api\")\n\n\n@router.get(\n    \"/admin/stats/disk\",\n    response_model=DiskStats,\n)\nasync def disk(path: str):\n    return os.statvfs(path)\n",
+        );
+        assert_eq!(route(&root, "admin.py", 10), Some(("GET".to_string(), "/api/admin/stats/disk".to_string())));
+        // A multi-line route decorator above another decorator, its method on a later line.
+        write(&root, "flask_app.py", "@app.route(\n    \"/ping\",\n    methods=[\"POST\"],\n)\n@login_required\n\ndef ping():\n    os.system(request.form['host'])\n");
+        assert_eq!(route(&root, "flask_app.py", 8), Some(("POST".to_string(), "/ping".to_string())));
+        // A path that is no literal: not certain.
+        write(&root, "consts.py", "@router.get(\n    settings.DISK_PATH,\n)\ndef disk(path: str):\n    return os.statvfs(path)\n");
+        assert_eq!(route(&root, "consts.py", 5), None);
+
+        // Spring: the method's mapping over several lines (WebGoat's profile upload), and a class
+        // mapping whose first argument is not its path.
+        write(
+            &root,
+            "Upload.java",
+            "@RestController\n@RequestMapping(\n    produces = \"application/json\",\n    value = \"/lesson\")\npublic class Upload {\n  @PostMapping(\n      value = \"/PathTraversal/profile-upload\",\n      consumes = ALL_VALUE,\n      produces = APPLICATION_JSON_VALUE)\n  @ResponseBody\n  public AttackResult upload(@RequestParam(\"fullName\") String fullName) {\n    return write(fullName);\n  }\n\n  @GetMapping(path = {\"/files\", \"/documents\"})\n  public String files(@RequestParam String name) {\n    return read(name);\n  }\n\n  @GetMapping(Paths.REPORT)\n  public String report(@RequestParam String name) {\n    return read(name);\n  }\n}\n",
+        );
+        assert_eq!(route(&root, "Upload.java", 12), Some(("POST".to_string(), "/lesson/PathTraversal/profile-upload".to_string())));
+        assert_eq!(route(&root, "Upload.java", 17), Some(("GET".to_string(), "/lesson/files".to_string())));
+        assert_eq!(route(&root, "Upload.java", 22), None, "a constant path is not certain");
+
+        // C#: an action's attribute and the controller's route over several lines; a minimal
+        // API whose pattern is on the next line.
+        write(
+            &root,
+            "DocsController.cs",
+            "[ApiController]\n[Route(\n    \"api/[controller]\")]\npublic class DocsController : ControllerBase\n{\n    [HttpPost(\n        \"run\",\n        Name = \"Run\")]\n    public IActionResult Run(string cmd)\n    {\n        Process.Start(cmd);\n        return Ok();\n    }\n}\n",
+        );
+        assert_eq!(route(&root, "DocsController.cs", 11), Some(("POST".to_string(), "/api/Docs/run".to_string())));
+        write(&root, "Program.cs", "app.MapPost(\n    \"/ping\",\n    (string host) =>\n{\n    Process.Start(\"sh\", host);\n});\n");
+        assert_eq!(route(&root, "Program.cs", 5), Some(("POST".to_string(), "/ping".to_string())));
+        let _ = std::fs::remove_dir_all(root);
     }
 }
