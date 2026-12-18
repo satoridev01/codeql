@@ -166,6 +166,13 @@ fn app_object(files: &[(PathBuf, String)], constructor: &str) -> Vec<(PathBuf, S
             if variable.is_empty() || !variable.chars().all(|c| c.is_alphanumeric() || c == '_') {
                 return None;
             }
+            // A sub-application mounted on another (`app.mount("/v1", v1)`) is not the one served.
+            let mounted = text.lines().any(|line| {
+                line.contains(".mount(") && [format!(", {variable})"), format!(", {variable},"), format!("app={variable}")].iter().any(|form| line.contains(form.as_str()))
+            });
+            if mounted {
+                return None;
+            }
             if trimmed.len() == line.len() {
                 return Some((path.clone(), variable.to_string(), false));
             }

@@ -652,7 +652,8 @@ fn py_prefixes(tree: &Tree, file: &str, receiver: &str, depth: usize, visited: &
     let Some(text) = tree.text(file) else { return Ok(None) };
     let Some((constructor, open)) = py_constructed(&text, receiver) else { return Ok(None) };
     let own_key = match constructor.as_str() {
-        "FastAPI" | "Flask" | "Quart" | "Starlette" | "Sanic" => return Ok(Some(vec![String::new()])),
+        "FastAPI" | "Starlette" => return py_mounted_app(tree, file, receiver, depth, visited).map(Some),
+        "Flask" | "Quart" | "Sanic" => return Ok(Some(vec![String::new()])),
         "APIRouter" => "prefix",
         "Blueprint" | "APIBlueprint" => "url_prefix",
         _ => return Ok(None),
@@ -692,6 +693,57 @@ fn py_prefixes(tree: &Tree, file: &str, receiver: &str, depth: usize, visited: &
         prefixes.push(own);
     }
     Ok(Some(prefixes))
+}
+
+/// The arguments of a Python call that are not keyword arguments.
+fn py_positional<'t>(args: &[&'t str]) -> Vec<&'t str> {
+    args.iter()
+        .copied()
+        .filter(|arg| {
+            let name: String = arg.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            let rest = arg[name.len()..].trim_start();
+            name.is_empty() || !rest.starts_with('=') || rest.starts_with("==")
+        })
+        .filter(|arg| !arg.starts_with('*'))
+        .collect()
+}
+
+/// The argument of a Python call by its position or its keyword.
+fn py_argument<'t>(args: &[&'t str], position: usize, key: &str) -> Option<&'t str> {
+    keyword(args, key, '=').or_else(|| py_positional(args).get(position).copied())
+}
+
+/// The prefixes a FastAPI (or Starlette) application `receiver` of `file` is served under: the
+/// path of every `mount` of it on another application (a sub-application), else the root.
+fn py_mounted_app(tree: &Tree, file: &str, receiver: &str, depth: usize, visited: &mut HashSet<(String, String)>) -> Result<Vec<String>, ()> {
+    let mut prefixes = Vec::new();
+    for (other, other_text) in tree.containing("ount(", Some(file)) {
+        let imports = py_imports(&other, &other_text);
+        for call in calls(&other_text, &["mount", "Mount"], Syntax::Python) {
+            let args = split_top(call.args, ",", Syntax::Python);
+            let Some(app) = py_argument(&args, 1, "app") else { continue };
+            if !py_refers(app, &imports, &other, file, receiver) {
+                continue;
+            }
+            // A Starlette `Mount(…)` in a list of routes: which application serves the list is
+            // not read here.
+            if call.name == "Mount" || call.receiver.is_empty() {
+                return Err(());
+            }
+            // Only an application serves what is mounted on it (an included router drops it).
+            let parent = tree.text(&other).and_then(|text| py_constructed(&text, call.receiver)).map(|(constructor, _)| constructor);
+            if !matches!(parent.as_deref(), Some("FastAPI" | "Starlette")) {
+                return Err(());
+            }
+            let path = py_value(tree, py_argument(&args, 0, "path").ok_or(())?)?;
+            let parents = py_prefixes(tree, &other, call.receiver, depth + 1, visited)?.unwrap_or_else(|| vec![String::new()]);
+            prefixes.extend(parents.iter().map(|parent| join_route(parent, &path)));
+        }
+    }
+    if prefixes.is_empty() {
+        prefixes.push(String::new());
+    }
+    Ok(prefixes)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2287,6 +2339,31 @@ mod tests {
         write(&root, "svc/app.py", "from flask import Flask\nfrom views.files import bp as files_bp\napp = Flask(__name__)\napp.register_blueprint(files_bp, url_prefix='/files')\n");
         write(&root, "svc/views/files.py", "from flask import Blueprint, request\nbp = Blueprint('files', __name__, url_prefix='/f')\n\n@bp.route('/read')\ndef read():\n    return open(request.args['name']).read()\n");
         assert_eq!(route_at(&root, "svc/views/files.py", "open(request"), pair("GET", "/files/read"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fastapi_sub_applications_are_served_under_their_mount() {
+        let root = crate::util::temp_dir("spector-fastapi-mount").unwrap();
+        write(&root, "requirements.txt", "fastapi\n");
+        // The docs' layout: the sub-application declared first, mounted on the served one.
+        write(
+            &root,
+            "main.py",
+            "from fastapi import FastAPI\nfrom admin.app import admin_app\n\nsubapi = FastAPI()\n\n@subapi.get(\"/files/{name}\")\ndef read(name: str):\n    return open(name).read()\n\napp = FastAPI()\n\n@app.get(\"/ping\")\ndef ping(host: str):\n    return os.system(host)\n\napp.mount(\"/subapi\", subapi)\napp.mount(path=\"/admin\", app=admin_app)\napp.mount(\"/static\", StaticFiles(directory=\"static\"))\n",
+        );
+        // A sub-application in another module, with its own router.
+        write(&root, "admin/app.py", "from fastapi import FastAPI\nfrom admin.tools import router\n\nadmin_app = FastAPI()\nadmin_app.include_router(router, prefix=\"/tools\")\n");
+        write(&root, "admin/tools.py", "from fastapi import APIRouter\n\nrouter = APIRouter()\n\n@router.post(\"/run\")\ndef run(cmd: str):\n    return os.system(cmd)\n");
+        assert_eq!(route_at(&root, "main.py", "open(name)"), pair("GET", "/subapi/files/{name}"));
+        assert_eq!(route_at(&root, "main.py", "os.system(host)"), pair("GET", "/ping"));
+        assert_eq!(route_at(&root, "admin/tools.py", "os.system(cmd)"), pair("POST", "/admin/tools/run"));
+        // The plan starts the served application, not the mounted one declared before it.
+        let plan = crate::conventions::plan(&root, crate::language::Language::Python, &["main.py".to_string()]).unwrap();
+        assert!(plan.start.contains("uvicorn main:app "), "{}", plan.start);
+        // Mounted through a Starlette `Mount` in a list of routes: not certain.
+        write(&root, "main.py", "from fastapi import FastAPI\nfrom starlette.routing import Mount\n\nsubapi = FastAPI()\n\n@subapi.get(\"/files/{name}\")\ndef read(name: str):\n    return open(name).read()\n\napp = FastAPI(routes=[Mount(\"/subapi\", app=subapi)])\n");
+        assert_eq!(route_at(&root, "main.py", "open(name)"), None);
         let _ = std::fs::remove_dir_all(root);
     }
 
