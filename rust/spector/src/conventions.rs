@@ -422,7 +422,8 @@ pub fn route(root: &Path, file: &str, line: usize) -> Option<(String, String)> {
     let extension = file.rsplit('.').next().unwrap_or_default();
     match extension {
         "py" => python_route(root, file, &lines, index).or_else(|| route_files::django(root, file, &lines, index)),
-        "js" | "mjs" | "cjs" | "ts" | "mts" => express_route(root, file, &lines, index),
+        // A NestJS controller's handler, else a registration (Express, Koa, Hono, Fastify).
+        "js" | "mjs" | "cjs" | "ts" | "mts" => route_files::nest(root, file, index).unwrap_or_else(|| express_route(root, file, &lines, index)),
         "java" | "kt" => spring_route(root, &lines, index),
         "rb" => sinatra_route(&lines, index).or_else(|| route_files::rails(root, file, &lines, index)),
         "cs" => aspnet_route(root, file, &lines, index),

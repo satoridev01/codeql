@@ -413,7 +413,26 @@ fn candidate(
                     None => {}
                 }
             }
-            if COLLECTIONS.contains(&guess.as_str()) {
+            // A NestJS handler's parameter: its decorator says where the input goes, and its name
+            // when it gives one (`@Query('q') q`, `@Param('id') id`); `@Body() dto` is the whole body.
+            let mut location = location;
+            let mut whole = COLLECTIONS.contains(&guess.as_str());
+            let script = [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"].iter().any(|extension| step.location.file.ends_with(extension));
+            let decorated = script
+                .then(|| {
+                    let line = sources.line(&step.location)?;
+                    let before = &line[..sarif::utf16_offset(&line, step.location.col)];
+                    nest_parameter(&before[before.trim_end().rfind('@')?..]).or_else(|| nest_parameter(&expr))
+                })
+                .flatten();
+            if let Some((decorated, named)) = decorated {
+                location = decorated;
+                whole = named.is_none();
+                if let Some(named) = named {
+                    guess = named;
+                }
+            }
+            if whole {
                 // Still the whole collection (`request.body`): the field a later step of the flow
                 // takes from it (`{ hlsUrl } = request.body`, `data["url"]`, `body.url`).
                 let line = sources.line(&step.location).unwrap_or_default();
@@ -737,6 +756,29 @@ fn unsourced_input(class: &str) -> Option<(InputLocation, &'static str)> {
         "insecure-cookie" => Some((InputLocation::Query, "q")),
         _ => None,
     }
+}
+
+/// What a NestJS parameter decorator (`@Query('q')`, `@Param('id')`, `@Body()`,
+/// `@Headers('x-token')`, the text of the decorator alone) says of the parameter: where the input
+/// goes, and the name the decorator gives it.
+fn nest_parameter(decorator: &str) -> Option<(InputLocation, Option<String>)> {
+    let decorator = decorator.trim().strip_prefix('@')?;
+    let (name, args) = decorator.split_once('(')?;
+    let args = args.strip_suffix(')')?;
+    let location = match name.trim() {
+        "Query" => InputLocation::Query,
+        "Param" => InputLocation::Path,
+        "Body" => InputLocation::Json,
+        "Headers" => InputLocation::Header,
+        _ => return None,
+    };
+    let first = args.split(',').next().unwrap_or_default().trim();
+    let named = first
+        .strip_prefix(['\'', '"', '`'])
+        .and_then(|rest| rest.strip_suffix(['\'', '"', '`']))
+        .filter(|name| !name.is_empty() && name.len() <= 60 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+        .map(str::to_string);
+    Some((location, named))
 }
 
 /// Whether a source's text is the import of a framework's request object, not a read of it.
@@ -1580,6 +1622,47 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         assert_eq!(request_input_name("r.URL.Query().Get(\"name\")"), "name");
         assert_eq!(request_input_name("req.query.file"), "file");
         assert_eq!(request_input_name("c.Param('id')"), "id");
+    }
+
+    #[test]
+    fn a_nestjs_parameter_decorator_places_the_input() {
+        assert_eq!(nest_parameter("@Query('file') "), Some((InputLocation::Query, Some("file".to_string()))));
+        assert_eq!(nest_parameter("@Param('id', ParseIntPipe)"), Some((InputLocation::Path, Some("id".to_string()))));
+        assert_eq!(nest_parameter("@Body()"), Some((InputLocation::Json, None)));
+        assert_eq!(nest_parameter("@Headers('x-token')"), Some((InputLocation::Header, Some("x-token".to_string()))));
+        assert_eq!((nest_parameter("@UseGuards(AuthGuard)"), nest_parameter("@Query('q') q: string, ")), (None, None));
+        // Through a flow: `@Body() dto` is the JSON body, its field the later step reads.
+        let root = util::temp_dir("spector-nest-input").unwrap();
+        let source = "import { Body, Controller, Post, Query } from '@nestjs/common';\n@Controller('cats')\nexport class CatsController {\n  @Post()\n  create(@Body() dto: CreateDto, @Query('file') file: string) {\n    exec(dto.cmd);\n    return readFileSync(file);\n  }\n}\n";
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/cats.controller.ts"), source).unwrap();
+        let step = |line: usize, start: usize, end: usize, text: &str| {
+            format!("{{\"location\": {{\"physicalLocation\": {{\"artifactLocation\": {{\"uri\": \"src/cats.controller.ts\", \"uriBaseId\": \"%SRCROOT%\"}}, \"region\": {{\"startLine\": {line}, \"startColumn\": {start}, \"endColumn\": {end}}}}}, \"message\": {{\"text\": \"{text}\"}}}}}}")
+        };
+        let result = |rule: &str, sink: (usize, usize, usize), steps: Vec<String>| {
+            format!(
+                "{{\"ruleId\": \"{rule}\", \"message\": {{\"text\": \"depends on a [user-provided value](1).\"}}, \"locations\": [{{\"physicalLocation\": {{\"artifactLocation\": {{\"uri\": \"src/cats.controller.ts\", \"uriBaseId\": \"%SRCROOT%\"}}, \"region\": {{\"startLine\": {}, \"startColumn\": {}, \"endColumn\": {}}}}}}}], \"codeFlows\": [{{\"threadFlows\": [{{\"locations\": [{}]}}]}}]}}",
+                sink.0,
+                sink.1,
+                sink.2,
+                steps.join(", ")
+            )
+        };
+        let line5 = source.lines().nth(4).unwrap();
+        let column = |line: &str, needle: &str| line.find(needle).unwrap() + 1;
+        let dto = column(line5, "dto:");
+        let file = column(line5, "file:");
+        let results = [
+            result("js/command-line-injection", (6, 10, 17), vec![step(5, dto, dto + 3, "dto"), step(6, 10, 17, "dto.cmd")]),
+            result("js/path-injection", (7, 25, 29), vec![step(5, file, file + 4, "file"), step(7, 25, 29, "file")]),
+        ];
+        let sarif = format!("{{\"version\": \"2.1.0\", \"runs\": [{{\"tool\": {{\"driver\": {{\"name\": \"CodeQL\", \"rules\": []}}}}, \"results\": [{}]}}]}}", results.join(", "));
+        let log = sarif::parse(&sarif).unwrap();
+        let candidates = build(&root, &log, &Project::load(&root)).candidates;
+        let plan = |class: &str| candidates.iter().find(|candidate| candidate.class == class).and_then(|candidate| candidate.input.clone()).map(|plan| (plan.location, plan.names));
+        assert_eq!(plan("command-injection"), Some((InputLocation::Json, vec!["cmd".to_string()])));
+        assert_eq!(plan("path-traversal"), Some((InputLocation::Query, vec!["file".to_string()])));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

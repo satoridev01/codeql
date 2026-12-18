@@ -2353,6 +2353,387 @@ pub fn route_object(root: &Path, file: &str, call_line: usize, target_line: usiz
 }
 
 // ---------------------------------------------------------------------------------------------
+// NestJS: controllers, the application's global prefix and versioning, RouterModule paths.
+
+/// The method decorators of a NestJS handler and the HTTP method each serves (`@All` any).
+const NEST_METHODS: &[(&str, &str)] = &[("Get", "GET"), ("Post", "POST"), ("Put", "PUT"), ("Patch", "PATCH"), ("Delete", "DELETE"), ("All", "GET")];
+
+/// The decorator at `at` of `text` (`@Name(…)` or `@Name`): its name, its arguments, and the
+/// offset after it.
+fn decorator_at(text: &str, at: usize) -> Option<(&str, &str, usize)> {
+    let rest = text.get(at..)?.strip_prefix('@')?;
+    let name = &rest[..rest.bytes().take_while(|byte| is_ident(*byte) || *byte == b'.').count()];
+    if name.is_empty() {
+        return None;
+    }
+    let after = at + 1 + name.len();
+    let open = after + text[after..].bytes().take_while(|byte| *byte == b' ' || *byte == b'\t').count();
+    if text.as_bytes().get(open) == Some(&b'(') {
+        let close = closing(text, open, Syntax::Script)?;
+        return Some((name, &text[open + 1..close], close + 1));
+    }
+    Some((name, "", after))
+}
+
+/// From `at`, past whitespace, decorators and `export`/`default`/`abstract`: the class declared
+/// there (its name and the braces of its body).
+fn class_after(text: &str, mut at: usize) -> Option<(String, usize, usize)> {
+    loop {
+        at += text.get(at..)?.len() - text[at..].trim_start().len();
+        if let Some((_, _, end)) = text[at..].starts_with('@').then(|| decorator_at(text, at)).flatten() {
+            at = end;
+            continue;
+        }
+        let keyword = ["export ", "default ", "abstract "].iter().find(|keyword| text[at..].starts_with(**keyword));
+        match keyword {
+            Some(keyword) => at += keyword.len(),
+            None => break,
+        }
+    }
+    let rest = text[at..].strip_prefix("class ")?.trim_start();
+    let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect();
+    let open = offset_in(text, rest) + rest.find('{')?;
+    Some((name, open, closing(text, open, Syntax::Script)?))
+}
+
+/// A handler of a NestJS controller.
+struct NestHandler<'t> {
+    /// Its method decorators: (HTTP method, arguments).
+    methods: Vec<(&'static str, &'t str)>,
+    /// The arguments of its `@Version`.
+    version: Option<&'t str>,
+    /// From its first decorator to the end of its body.
+    start: usize,
+    end: usize,
+}
+
+/// The handlers in the class body between the braces `open` and `close`.
+fn nest_handlers(text: &str, open: usize, close: usize) -> Vec<NestHandler<'_>> {
+    let bytes = text.as_bytes();
+    let mut handlers = Vec::new();
+    let mut decorators: Vec<(&str, &str, usize)> = Vec::new();
+    let mut cursor = open + 1;
+    while cursor < close {
+        if let Some(end) = literal_end(bytes, cursor, Syntax::Script) {
+            cursor = end;
+            continue;
+        }
+        match bytes[cursor] {
+            b'@' => {
+                if let Some((name, args, end)) = decorator_at(text, cursor) {
+                    decorators.push((name, args, cursor));
+                    cursor = end;
+                    continue;
+                }
+            }
+            // Parameters (with their own decorators) and lists are not members.
+            b'(' | b'[' => {
+                cursor = closing(text, cursor, Syntax::Script).unwrap_or(close) + 1;
+                continue;
+            }
+            b'{' => {
+                // A member's body: the handler the decorators before it make.
+                let end = closing(text, cursor, Syntax::Script).unwrap_or(close);
+                let methods: Vec<(&'static str, &str)> =
+                    decorators.iter().filter_map(|(name, args, _)| NEST_METHODS.iter().find(|(decorator, _)| decorator == name).map(|(_, method)| (*method, *args))).collect();
+                if !methods.is_empty() {
+                    let version = decorators.iter().find(|(name, _, _)| *name == "Version").map(|(_, args, _)| *args);
+                    handlers.push(NestHandler { methods, version, start: decorators[0].2, end });
+                }
+                decorators.clear();
+                cursor = end + 1;
+                continue;
+            }
+            b';' => decorators.clear(),
+            _ => {}
+        }
+        cursor += 1;
+    }
+    handlers
+}
+
+/// The paths a NestJS decorator's argument gives: none (`''`), a string, a list of strings, a
+/// constant; with an object (`{ path, version, host }`), its `path` and its `version`.
+fn nest_paths(tree: &Tree, text: &str, args: &str) -> Result<(Vec<String>, Option<String>), ()> {
+    let args = args.trim();
+    if args.is_empty() {
+        return Ok((vec![String::new()], None));
+    }
+    if let Some(inner) = args.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) {
+        let parts = split_top(inner, ",", Syntax::Script);
+        // A controller served on a host is reached with its Host header only.
+        if parts.iter().any(|part| part.starts_with("host") || part.starts_with("...")) {
+            return Err(());
+        }
+        let paths = match keyword(&parts, "path", ':') {
+            Some(path) => nest_paths(tree, text, path)?.0,
+            None => vec![String::new()],
+        };
+        return Ok((paths, keyword(&parts, "version", ':').map(str::to_string)));
+    }
+    if let Some(inner) = args.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        let paths = split_top(inner, ",", Syntax::Script).into_iter().map(|item| script_value(tree, text, item, 0)).collect::<Result<Vec<_>, _>>()?;
+        return if paths.is_empty() { Err(()) } else { Ok((paths, None)) };
+    }
+    Ok((vec![script_value(tree, text, args, 0)?], None))
+}
+
+/// The versions an expression names: `'1'`, `['1', '2']`, `VERSION_NEUTRAL` (`None`), a constant.
+fn nest_versions(tree: &Tree, text: &str, expression: &str) -> Result<Vec<Option<String>>, ()> {
+    let expression = expression.trim();
+    let one = |item: &str| -> Result<Option<String>, ()> {
+        if item.trim().ends_with("VERSION_NEUTRAL") {
+            Ok(None)
+        } else {
+            script_value(tree, text, item, 0).map(Some)
+        }
+    };
+    match expression.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        Some(inner) => split_top(inner, ",", Syntax::Script).into_iter().map(one).collect(),
+        None => Ok(vec![one(expression)?]),
+    }
+}
+
+/// How a NestJS application serves its controllers, by its bootstrap (`NestFactory.create`).
+#[derive(Clone, PartialEq, Default)]
+struct NestApp {
+    /// `setGlobalPrefix`'s prefix and the routes its `exclude` leaves out of it (path, method).
+    prefix: String,
+    exclude: Vec<(String, Option<&'static str>)>,
+    /// `enableVersioning`: whether the version is in the URI (and its prefix), and the default.
+    versioning: Option<(bool, String, Vec<Option<String>>)>,
+}
+
+/// The bootstrap of the application that serves `file`: the one nearest it (several equally
+/// near must agree). `Err` when none is found or one is not read.
+fn nest_app(tree: &Tree, file: &str) -> Result<NestApp, ()> {
+    let bootstraps: Vec<(String, std::rc::Rc<str>)> =
+        tree.containing("NestFactory.create", None).into_iter().filter(|(_, text)| text.contains("NestFactory.create(") || text.contains("NestFactory.create<")).collect();
+    let nearest = bootstraps.iter().map(|(bootstrap, _)| common_directories(bootstrap, file)).max().ok_or(())?;
+    let mut apps = Vec::new();
+    for (_, text) in bootstraps.iter().filter(|(bootstrap, _)| common_directories(bootstrap, file) == nearest) {
+        let mut app = NestApp::default();
+        let prefixes = calls(text, &["setGlobalPrefix"], Syntax::Script);
+        if prefixes.len() > 1 {
+            return Err(());
+        }
+        if let Some(call) = prefixes.first() {
+            let args = split_top(call.args, ",", Syntax::Script);
+            app.prefix = script_value(tree, text, args.first().ok_or(())?, 0)?;
+            if let Some(options) = args.get(1) {
+                let inner = options.trim().strip_prefix('{').and_then(|rest| rest.strip_suffix('}')).ok_or(())?;
+                let parts = split_top(inner, ",", Syntax::Script);
+                if let Some(exclude) = keyword(&parts, "exclude", ':') {
+                    let items = exclude.trim().strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).ok_or(())?;
+                    for item in split_top(items, ",", Syntax::Script) {
+                        match item.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) {
+                            Some(route) => {
+                                let fields = split_top(route, ",", Syntax::Script);
+                                let path = script_value(tree, text, keyword(&fields, "path", ':').ok_or(())?, 0)?;
+                                let method = keyword(&fields, "method", ':').ok_or(())?;
+                                let method = if method.ends_with(".ALL") { None } else { Some(method_of(method.rsplit('.').next().unwrap_or_default()).ok_or(())?) };
+                                app.exclude.push((path, method));
+                            }
+                            None => app.exclude.push((script_value(tree, text, item, 0)?, None)),
+                        }
+                    }
+                }
+            }
+        }
+        let versioning = calls(text, &["enableVersioning"], Syntax::Script);
+        if let Some(call) = versioning.first() {
+            let parts = match call.args.trim().strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) {
+                Some(inner) => split_top(inner, ",", Syntax::Script),
+                None if call.args.trim().is_empty() => Vec::new(),
+                None => return Err(()),
+            };
+            let uri = keyword(&parts, "type", ':').is_none_or(|kind| kind.ends_with("URI"));
+            let prefix = match keyword(&parts, "prefix", ':') {
+                Some("false") => String::new(),
+                Some(prefix) => script_value(tree, text, prefix, 0)?,
+                None => "v".to_string(),
+            };
+            let default = match keyword(&parts, "defaultVersion", ':') {
+                Some(versions) => nest_versions(tree, text, versions)?,
+                None => Vec::new(),
+            };
+            app.versioning = Some((uri, prefix, default));
+        }
+        apps.push(app);
+    }
+    let first = apps.first().cloned().ok_or(())?;
+    if apps.iter().any(|app| *app != first) {
+        return Err(());
+    }
+    Ok(first)
+}
+
+/// True when the route `path` (without the global prefix) matches an `exclude` path: segment by
+/// segment, a `:param` matching any one, a final `*`/`(.*)`/`{*name}` the rest.
+fn nest_excluded(exclude: &str, path: &str) -> bool {
+    let excluded: Vec<&str> = exclude.split('/').filter(|segment| !segment.is_empty()).collect();
+    let segments: Vec<&str> = path.split('/').filter(|segment| !segment.is_empty()).collect();
+    for (index, pattern) in excluded.iter().enumerate() {
+        if *pattern == "*" || *pattern == "(.*)" || pattern.starts_with("{*") || pattern.starts_with('*') {
+            return true;
+        }
+        match segments.get(index) {
+            Some(segment) if pattern.starts_with(':') || pattern == segment => {}
+            _ => return false,
+        }
+    }
+    excluded.len() == segments.len()
+}
+
+/// The paths `RouterModule.register` (or `forRoutes`) gives the module `module`: `Ok(empty)` when
+/// no such routes name it.
+fn nest_module_paths(tree: &Tree, module: &str) -> Result<Vec<String>, ()> {
+    fn walk(tree: &Tree, text: &str, expression: &str, parent: &str, module: &str, depth: usize, found: &mut Vec<String>) -> Result<(), ()> {
+        let expression = expression.trim();
+        if depth > MAX_NESTING {
+            return Err(());
+        }
+        if !expression.is_empty() && expression.bytes().all(is_ident) {
+            // A module listed as a child (served at the parent's path), or the routes' variable.
+            if expression == module {
+                found.push(parent.to_string());
+                return Ok(());
+            }
+            return match script_assignment(text, expression) {
+                Some(value) if value.trim_start().starts_with('[') => walk(tree, text, value, parent, module, depth + 1, found),
+                _ => Ok(()),
+            };
+        }
+        let items = expression.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).ok_or(())?;
+        for item in split_top(items, ",", Syntax::Script) {
+            if item.starts_with("...") {
+                return Err(());
+            }
+            let Some(inner) = item.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) else {
+                walk(tree, text, item, parent, module, depth + 1, found)?;
+                continue;
+            };
+            let parts = split_top(inner, ",", Syntax::Script);
+            let path = match keyword(&parts, "path", ':') {
+                Some(path) => join_route(parent, &script_value(tree, text, path, 0)?),
+                None => parent.to_string(),
+            };
+            if keyword(&parts, "module", ':').is_some_and(|named| named.trim() == module) {
+                found.push(path.clone());
+            }
+            if let Some(children) = keyword(&parts, "children", ':') {
+                walk(tree, text, children, &path, module, depth + 1, found)?;
+            }
+        }
+        Ok(())
+    }
+    let mut found = Vec::new();
+    for (_, text) in tree.containing("RouterModule", None) {
+        for call in calls(&text, &["register", "forRoutes"], Syntax::Script) {
+            if call.receiver.ends_with("RouterModule") {
+                walk(tree, &text, call.args, "", module, 0, &mut found)?;
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The modules whose `@Module({ controllers: [...] })` lists the controller `name`.
+fn nest_controller_modules(tree: &Tree, name: &str) -> Vec<String> {
+    let mut modules = Vec::new();
+    for (_, text) in tree.containing("@Module", None) {
+        for (at, _) in text.match_indices("@Module") {
+            let Some(("Module", args, end)) = decorator_at(&text, at) else { continue };
+            let Some(inner) = args.trim().strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) else { continue };
+            let parts = split_top(inner, ",", Syntax::Script);
+            let Some(listed) = keyword(&parts, "controllers", ':').and_then(|list| list.trim().strip_prefix('[')?.strip_suffix(']')) else { continue };
+            if split_top(listed, ",", Syntax::Script).contains(&name) {
+                if let Some((module, _, _)) = class_after(&text, end) {
+                    modules.push(module);
+                }
+            }
+        }
+    }
+    modules
+}
+
+/// The route of the NestJS handler that holds line `index` of `file` (a controller's method
+/// decorated `@Get(':id')`, `@Post()`, …): the application's global prefix (unless its `exclude`
+/// names the route), the URI version, the `RouterModule` path of the controller's module, the
+/// controller's path, the handler's. `None` when the line is in no NestJS controller;
+/// `Some(None)` when it is but the route is not certain.
+pub fn nest(root: &Path, file: &str, index: usize) -> Option<Option<(String, String)>> {
+    let raw = std::fs::read_to_string(root.join(file)).ok()?;
+    if !raw.contains("@nestjs/") || !raw.contains("@Controller") {
+        return None;
+    }
+    let base = nearest(root, file, holds_any(&["package.json"])).unwrap_or_default();
+    let tree = Tree::walk(root, &base, SCRIPT_EXTENSIONS, Syntax::Script);
+    let text = tree.text(file)?;
+    let at: usize = text.split_inclusive('\n').take(index).map(str::len).sum::<usize>() + text.split('\n').nth(index).map_or(0, |line| line.len() - line.trim_start().len());
+    // The controller around the line.
+    let (controller, name, open, close) = text.match_indices("@Controller").find_map(|(start, _)| {
+        let ("Controller", args, end) = decorator_at(&text, start)? else { return None };
+        let (name, open, close) = class_after(&text, end)?;
+        (open < at && at < close).then_some((args, name, open, close))
+    })?;
+    Some(nest_route(&tree, file, &text, controller, &name, open, close, at))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nest_route(tree: &Tree, file: &str, text: &str, controller: &str, name: &str, open: usize, close: usize, at: usize) -> Option<(String, String)> {
+    let handler = nest_handlers(text, open, close).into_iter().find(|handler| handler.start <= at && at <= handler.end)?;
+    let (controller_paths, controller_version) = nest_paths(tree, text, controller).ok()?;
+    let app = nest_app(tree, file).ok()?;
+    // The controller's module's paths, when the program routes modules.
+    let module_paths = if tree.containing("RouterModule", None).is_empty() {
+        vec![String::new()]
+    } else {
+        let modules = nest_controller_modules(tree, name);
+        if modules.is_empty() {
+            return None;
+        }
+        let mut paths = Vec::new();
+        for module in modules {
+            paths.extend(nest_module_paths(tree, &module).ok()?);
+        }
+        if paths.is_empty() {
+            vec![String::new()]
+        } else {
+            paths
+        }
+    };
+    // The versions: the handler's, else the controller's, else the application's default.
+    let versions = match (handler.version, controller_version.as_deref()) {
+        (Some(version), _) | (None, Some(version)) => nest_versions(tree, text, version).ok()?,
+        (None, None) => app.versioning.as_ref().map(|(_, _, default)| default.clone()).unwrap_or_default(),
+    };
+    let version_segments: Vec<String> = match &app.versioning {
+        Some((true, prefix, _)) if !versions.is_empty() => versions.iter().map(|version| version.as_ref().map_or(String::new(), |version| format!("{prefix}{version}"))).collect(),
+        // A version read from a header or a media type: the request needs it, which is not built.
+        Some((false, _, _)) if versions.iter().any(Option::is_some) => return None,
+        _ => vec![String::new()],
+    };
+    let mut routes = Vec::new();
+    for (method, args) in &handler.methods {
+        let (paths, _) = nest_paths(tree, text, args).ok()?;
+        for module in &module_paths {
+            for controller in &controller_paths {
+                for path in &paths {
+                    let route = join_route(&join_route(module, controller), path);
+                    let excluded = app.exclude.iter().any(|(exclude, only)| only.is_none_or(|only| only == *method) && nest_excluded(exclude, &route));
+                    let prefix = if excluded { "" } else { app.prefix.as_str() };
+                    for version in &version_segments {
+                        routes.push((method.to_string(), join_route(&join_route(prefix, version), &route)));
+                    }
+                }
+            }
+        }
+    }
+    most_specific(routes)
+}
+
+// ---------------------------------------------------------------------------------------------
 // Rails: config/routes.rb.
 
 struct RailsRoute {
@@ -3181,6 +3562,67 @@ mod tests {
         write(&koa, "notes.js", "const Router = require('@koa/router');\nconst router = new Router({ prefix: '/notes' });\nrouter.get('/:id', async (ctx) => {\n  ctx.body = fs.readFileSync(ctx.query.path);\n});\nmodule.exports = router;\n");
         assert_eq!(route_at(&koa, "notes.js", "readFileSync"), pair("GET", "/api/notes/:id"));
         for directory in [root, es, koa] {
+            let _ = std::fs::remove_dir_all(directory);
+        }
+    }
+
+    #[test]
+    fn nestjs_handlers_are_routed_by_controller_prefix_and_version() {
+        let root = crate::util::temp_dir("spector-nest").unwrap();
+        write(&root, "package.json", "{\"dependencies\": {\"@nestjs/core\": \"10\"}}");
+        write(
+            &root,
+            "src/main.ts",
+            "import { NestFactory } from '@nestjs/core';\nimport { RequestMethod, VersioningType } from '@nestjs/common';\nimport { AppModule } from './app.module';\n\nasync function bootstrap() {\n  const app = await NestFactory.create(AppModule);\n  app.setGlobalPrefix('api', {\n    exclude: ['health', { path: 'files/:name', method: RequestMethod.DELETE }],\n  });\n  app.enableVersioning({ type: VersioningType.URI });\n  await app.listen(3000);\n}\nbootstrap();\n",
+        );
+        write(
+            &root,
+            "src/cats/cats.controller.ts",
+            "import { Body, Controller, Get, HttpCode, Param, Post, Query, Version } from '@nestjs/common';\n\n@Controller('cats')\nexport class CatsController {\n  constructor(private readonly cats: CatsService) {}\n\n  @Get(':id')\n  findOne(@Param('id') id: string, @Query('file') file: string): string {\n    return readFileSync(file).toString();\n  }\n\n  @Post()\n  @HttpCode(204)\n  async create(@Body() dto: CreateCatDto): Promise<void> {\n    exec(dto.cmd);\n  }\n\n  @Version('2')\n  @Get(['v2/:id', 'second/:id'])\n  findV2(@Query('url') url: string) {\n    return fetch(url);\n  }\n\n  private helper(x: string) {\n    return readFileSync(x);\n  }\n}\n",
+        );
+        write(&root, "src/health.controller.ts", "import { Controller, Get, Query } from '@nestjs/common';\n\n@Controller()\nexport class HealthController {\n  @Get('health')\n  check(@Query('host') host: string) {\n    return execSync('ping ' + host);\n  }\n}\n");
+        write(
+            &root,
+            "src/files.controller.ts",
+            "import { Controller, Delete, Get, Param } from '@nestjs/common';\n\n@Controller({ path: 'files', version: '1' })\nexport class FilesController {\n  @Delete(':name')\n  remove(@Param('name') name: string) {\n    rmSync(name);\n  }\n\n  @Get(':name')\n  read(@Param('name') name: string) {\n    return readFileSync(name);\n  }\n}\n",
+        );
+        let cats = "src/cats/cats.controller.ts";
+        assert_eq!(route_at(&root, cats, "readFileSync(file)"), pair("GET", "/api/cats/:id"));
+        // A parameter's line is the handler's too.
+        assert_eq!(route_at(&root, cats, "@Query('file')"), pair("GET", "/api/cats/:id"));
+        assert_eq!(route_at(&root, cats, "exec(dto.cmd)"), pair("POST", "/api/cats"));
+        // URI versioning, and the most specific of a handler's paths.
+        assert_eq!(route_at(&root, cats, "fetch(url)"), pair("GET", "/api/v2/cats/second/:id"));
+        // A method no route decorates is no handler.
+        assert_eq!(route_at(&root, cats, "readFileSync(x)"), None);
+        // Excluded from the global prefix: by path, and by path and method.
+        assert_eq!(route_at(&root, "src/health.controller.ts", "execSync"), pair("GET", "/health"));
+        assert_eq!(route_at(&root, "src/files.controller.ts", "rmSync"), pair("DELETE", "/v1/files/:name"));
+        assert_eq!(route_at(&root, "src/files.controller.ts", "readFileSync"), pair("GET", "/api/v1/files/:name"));
+        // A version read from a header: the request is not built.
+        write(&root, "src/main.ts", "import { NestFactory } from '@nestjs/core';\nasync function bootstrap() {\n  const app = await NestFactory.create(AppModule);\n  app.enableVersioning({ type: VersioningType.HEADER, header: 'X-Version' });\n  await app.listen(3000);\n}\n");
+        assert_eq!(route_at(&root, cats, "fetch(url)"), None);
+        assert_eq!(route_at(&root, cats, "exec(dto.cmd)"), pair("POST", "/cats"));
+
+        // RouterModule: a module's path (and its children's) before its controllers'.
+        let modules = crate::util::temp_dir("spector-nest-modules").unwrap();
+        write(&modules, "package.json", "{}");
+        write(&modules, "src/main.ts", "import { NestFactory } from '@nestjs/core';\nasync function bootstrap() {\n  const app = await NestFactory.create(AppModule);\n  await app.listen(3000);\n}\n");
+        write(
+            &modules,
+            "src/app.module.ts",
+            "import { Module } from '@nestjs/common';\nimport { RouterModule, Routes } from '@nestjs/core';\n\nconst routes: Routes = [\n  {\n    path: 'admin',\n    module: AdminModule,\n    children: [{ path: 'reports', module: ReportsModule }],\n  },\n];\n\n@Module({\n  imports: [AdminModule, ReportsModule, RouterModule.register(routes)],\n})\nexport class AppModule {}\n",
+        );
+        write(&modules, "src/admin/admin.module.ts", "import { Module } from '@nestjs/common';\n@Module({ controllers: [UsersController] })\nexport class AdminModule {}\n");
+        write(&modules, "src/admin/users.controller.ts", "import { Controller, Get, Query } from '@nestjs/common';\n@Controller('users')\nexport class UsersController {\n  @Get(':id')\n  find(@Query('f') f: string) {\n    return readFileSync(f);\n  }\n}\n");
+        write(&modules, "src/reports/reports.module.ts", "import { Module } from '@nestjs/common';\n@Module({\n  controllers: [ReportsController],\n  providers: [ReportsService],\n})\nexport class ReportsModule {}\n");
+        write(&modules, "src/reports/reports.controller.ts", "import { Body, Controller, Post } from '@nestjs/common';\n@Controller()\nexport class ReportsController {\n  @Post('run')\n  run(@Body('cmd') cmd: string) {\n    exec(cmd);\n  }\n}\n");
+        // A controller no module lists: where it is served is not known.
+        write(&modules, "src/stray.controller.ts", "import { Controller, Get, Query } from '@nestjs/common';\n@Controller('stray')\nexport class StrayController {\n  @Get()\n  get(@Query('f') f: string) {\n    return readFileSync(f);\n  }\n}\n");
+        assert_eq!(route_at(&modules, "src/admin/users.controller.ts", "readFileSync"), pair("GET", "/admin/users/:id"));
+        assert_eq!(route_at(&modules, "src/reports/reports.controller.ts", "exec("), pair("POST", "/admin/reports/run"));
+        assert_eq!(route_at(&modules, "src/stray.controller.ts", "readFileSync"), None);
+        for directory in [root, modules] {
             let _ = std::fs::remove_dir_all(directory);
         }
     }
