@@ -39,6 +39,9 @@ LANE_THREADS = 8
 RESOURCE_PERIOD_S = 15.0
 #: Wait between two walks of discovery once the window is covered.
 REWALK_S = 600.0
+#: Repositories an earlier pass handed over and did not settle that a pass takes up again, the most
+#: promising first: the rest were passed over for better ones, and come back when pushed again.
+REOFFER_LIMIT = 600
 #: Candidates one walk hands over in a pass of several languages before the next search's turn.
 WALK_QUOTA = 60
 
@@ -174,6 +177,13 @@ class Controller:
             if not self._put(self.fresh, candidate):
                 return
 
+    def _reoffer_guarded(self) -> None:
+        try:
+            self._reoffer()
+        except Exception as error:  # noqa: BLE001
+            if self.pipeline is not None:
+                self.pipeline.log("warning", "taking up what an earlier pass left failed: %s: %s" % (type(error).__name__, error))
+
     def _reoffer(self) -> None:
         """Take up again what an earlier pass was handed and did not settle."""
         since = util.github_time(util.parse_since(self.options.since))
@@ -185,8 +195,10 @@ class Controller:
             except (TypeError, ValueError):
                 continue
         if left:
-            self.store.emit("log", level="info", message="%d repositories an earlier pass did not settle are taken up again" % len(left))
-            self._offer(discover.order_candidates(left), record=False)
+            ordered = discover.order_candidates(left)[:REOFFER_LIMIT]
+            self.store.emit("log", level="info", message="%d repositories an earlier pass did not settle are taken up again (%d left for when they are pushed again)"
+                            % (len(ordered), len(left) - len(ordered)))
+            self._offer(ordered, record=False)
 
     def _walk(self, terms: str, license: str = "", language: str = "Rust") -> int:
         """One walk of the window for one search. Returns how many candidates it handed over.
@@ -280,8 +292,9 @@ class Controller:
         phases = self._phases()
         try:
             if not (options.repos_file or options.repos):
-                self._discovering = "what an earlier pass left"
-                self._reoffer()
+                # Beside the walks, not before them: a long backlog must not keep the searches
+                # (and every language after the first) waiting for hours.
+                threading.Thread(target=self._reoffer_guarded, name="reoffer", daemon=True).start()
             while not self.stopping():
                 handed = 0
                 if options.repos_file or options.repos:
