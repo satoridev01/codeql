@@ -113,6 +113,34 @@ fn kind_of(literal: &str) -> Option<Kind> {
 
 /// Whether a line declares a route (a registration call, a decorator, an annotation, an
 /// attribute, a URL pattern, a Sinatra or Rails verb), rather than only naming one.
+/// The fields of the form a Rails controller's `new` view renders (`app/views/users/new.html.erb`):
+/// `f.text_field :email` in `form_for @user` is `user[email]`.
+fn rails_form_fields(root: &Path, controller: &str) -> Vec<String> {
+    let Some(resource) = Path::new(controller).file_stem().and_then(|stem| stem.to_str()).and_then(|stem| stem.strip_suffix("_controller")) else { return Vec::new() };
+    let Ok(view) = std::fs::read_to_string(root.join("app/views").join(resource).join("new.html.erb")) else { return Vec::new() };
+    let after = |marker: &str| view.split(marker).nth(1).map(|rest| rest.trim_start_matches(['(', ' ', ':', '@']).chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<String>());
+    let model = after("form_for")
+        .or_else(|| after("form_with(model:"))
+        .or_else(|| after("form_with model:"))
+        .filter(|model| !model.is_empty())
+        .unwrap_or_else(|| resource.trim_end_matches('s').to_string());
+    let mut names: Vec<String> = Vec::new();
+    for (at, _) in view.match_indices("f.") {
+        let rest = &view[at + 2..];
+        let helper: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        if !(helper.ends_with("_field") || helper == "text_area" || helper == "select" || helper == "check_box") || helper == "hidden_field" {
+            continue;
+        }
+        let argument = rest[helper.len()..].trim_start_matches(['(', ' ']);
+        let Some(name) = argument.strip_prefix(':').map(|name| name.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<String>()) else { continue };
+        let full = format!("{model}[{name}]");
+        if !name.is_empty() && !names.contains(&full) {
+            names.push(full);
+        }
+    }
+    names
+}
+
 /// A declaration's text: its line and, when it opens a parenthesis it does not close there (a
 /// black-formatted `@router.post(\n    "/register",`), the lines up to the one that closes it.
 fn declaration(lines: &[&str], index: usize) -> String {
@@ -697,7 +725,11 @@ pub fn plan(root: &Path, language: Language) -> Option<Plan> {
                         handler.push_str(&handler_window(&lines, at));
                     }
                 }
-                let (fields, json) = handler_fields(&handler, &sources, language, text);
+                let (mut fields, json) = handler_fields(&handler, &sources, language, text);
+                if !fields.iter().any(|field| crate::signin::credential(&field.name) == Some("password")) {
+                    // Strong parameters that name no field (`permit!`): the action's form does.
+                    fields = rails_form_fields(root, file).iter().map(|name| field(name, "String", false)).collect();
+                }
                 if !fields.iter().any(|field| crate::signin::credential(&field.name) == Some("password")) {
                     continue;
                 }
@@ -767,6 +799,12 @@ mod tests {
         let register = plan.register.as_ref().expect("the registration");
         assert_eq!(register.path, "/users");
         assert!(names(register).contains(&"user[password]") && names(register).contains(&"user[email]"), "{:?}", names(register));
+        // Strong parameters that name no field (`permit!`): the `new` view's form does.
+        write(&root, "app/controllers/users_controller.rb", "class UsersController < ApplicationController\n  def new\n    @user = User.new\n  end\n\n  def create\n    user = User.new(user_params)\n  end\n\n  private\n\n  def user_params\n    params.require(:user).permit!\n  end\nend\n");
+        write(&root, "app/views/users/new.html.erb", "<%= form_for @user, html: { id: \"signup\" } do |f| %>\n  <%= f.text_field :email, { class: \"x\" } %>\n  <%= f.hidden_field :admin %>\n  <%= f.password_field :password %>\n  <%= f.password_field :password_confirmation %>\n<% end %>\n");
+        let permitted = super::plan(&root, Language::Ruby).expect("a plan");
+        let register = permitted.register.as_ref().expect("the registration from the form");
+        assert_eq!(names(register), vec!["user[email]", "user[password]", "user[password_confirmation]"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
