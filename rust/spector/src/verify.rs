@@ -1867,12 +1867,11 @@ fn run_group_steps(
                 }
             }
         }
-        // A model's request shapes: not for Rust, whose routes, inputs and their types are read
-        // from the source (363 tries in a day of the online pass, none enabled a verification;
-        // on Go, 2 of 108 did).
+        // A model's request shapes, for every language: a Rust finding's route and input are read
+        // from the source, but not always where the program serves it (mysaturnus/goya-ledger's
+        // snapshot path traversal verified only with the model's route, method and setup).
         if exploitation.outcome == "not-reproduced"
             && !mcp
-            && language != crate::language::Language::Rust
             && hints < MAX_HINTS
             && !progress.exhausted()
         {
