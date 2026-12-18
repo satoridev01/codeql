@@ -320,7 +320,7 @@ def screen(root: Path, language: str = "rust") -> Screen:
     key = {"c#": "csharp", "typescript": "javascript"}.get(language.lower(), language.lower())
     dialect = DIALECTS.get(key)
     if dialect is not None:
-        return _screen_dialect(root, dialect, PROGRAMS[key])
+        return _screen_dialect(root, dialect, PROGRAMS[key], go_modules=key == "go")
     result = Screen()
     near: set = set()
     direct: set = set()
@@ -363,12 +363,61 @@ def _dialect_files(root: Path, dialect: Dialect) -> List[Path]:
     return found
 
 
-def _screen_dialect(root: Path, dialect: Dialect, program: "re.Pattern[str]") -> Screen:
+def _go_module_of(root: Path, path: Path, known: Dict[Path, Optional[str]]) -> Path:
+    """The directory of the Go module `path` belongs to: the nearest `go.mod` above it (the
+    tree's root when there is none). `known` keeps each module's path (`module x/y`)."""
+    directory = path.parent
+    while True:
+        if directory in known:
+            return directory
+        manifest = directory / "go.mod"
+        if manifest.is_file():
+            try:
+                text = manifest.read_text(encoding="utf-8", errors="replace")[:200_000]
+            except OSError:
+                text = ""
+            found = re.search(r"^module\s+(\S+)", text, re.M)
+            known[directory] = found.group(1) if found else None
+            return directory
+        if directory == root or root not in directory.parents:
+            known.setdefault(root, None)
+            return root
+        directory = directory.parent
+
+
+def _go_serving_mains(root: Path, mains: Dict[Path, int], handlers: set, known: Dict[Path, Optional[str]]) -> int:
+    """The `package main` files of the modules that can serve the handlers: a module whose own
+    files handle requests, or whose `go.mod` requires or replaces a module that does. A CLI or
+    an example in a module of its own (`cmd/x/go.mod`) does not start the library's handlers:
+    the verifier finds no program for the module the findings are in."""
+    if not handlers:
+        # No handler the screen recognizes (a framework it does not know): any program counts.
+        return sum(mains.values())
+    handler_paths = {known.get(module) for module in handlers} - {None}
+    count = 0
+    for module, files in mains.items():
+        if module in handlers:
+            count += files
+            continue
+        try:
+            text = (module / "go.mod").read_text(encoding="utf-8", errors="replace")[:200_000]
+        except OSError:
+            text = ""
+        if any(re.search(r"(?:^|\s)%s(?:\s|$)" % re.escape(path), text, re.M) for path in handler_paths):
+            count += files
+    return count
+
+
+def _screen_dialect(root: Path, dialect: Dialect, program: "re.Pattern[str]", go_modules: bool = False) -> Screen:
     """The screen of another language: `binaries` counts the files that start a program
-    (`PROGRAMS`), and a Rack `config.ru` or a Django `manage.py` is one too."""
+    (`PROGRAMS`), and a Rack `config.ru` or a Django `manage.py` is one too. For Go
+    (`go_modules`), only the `package main` files of a module that can serve the handlers count."""
     result = Screen()
     near: set = set()
     direct: set = set()
+    modules: Dict[Path, Optional[str]] = {}
+    mains_by_module: Dict[Path, int] = {}
+    handler_modules: set = set()
     for path in _dialect_files(root, dialect):
         try:
             if path.is_symlink() or path.stat().st_size > MAX_FILE_BYTES:
@@ -377,9 +426,17 @@ def _screen_dialect(root: Path, dialect: Dialect, program: "re.Pattern[str]") ->
         except OSError:
             continue
         result.files += 1
-        result.binaries += bool(program.search(text))
+        starts = bool(program.search(text))
         marks = [match.start() for match in dialect.handler.finditer(text)]
         serves = bool(marks)
+        if go_modules:
+            module = _go_module_of(root, path, modules)
+            if starts:
+                mains_by_module[module] = mains_by_module.get(module, 0) + 1
+            if serves:
+                handler_modules.add(module)
+        else:
+            result.binaries += starts
         result.handler_files += serves
         named = [family for family in dialect.families if _names(dialect, family, text)]
         for family in named:
@@ -394,6 +451,8 @@ def _screen_dialect(root: Path, dialect: Dialect, program: "re.Pattern[str]") ->
                 direct.update(family for family in named if _names(dialect, family, window))
                 if len(direct) == len(named):
                     break
+    if go_modules:
+        result.binaries += _go_serving_mains(root, mains_by_module, handler_modules, modules)
     result.binaries += sum(1 for name in ("config.ru", "manage.py") if (root / name).is_file())
     result.with_handlers = tuple(sorted(near))
     result.direct = tuple(sorted(direct))

@@ -132,6 +132,27 @@ class Screens(unittest.TestCase):
         framework = screen.screen(self.tree({"ctx.go": "package fiber\n\nfunc (c *Ctx) SendFile(p string) {\n\tos.ReadFile(p)\n}\n",
                                              "_examples/hello/main.go": "package main\n"}), "go")
         self.assertEqual(screen.skip_reason(framework), "library")
+        # A Go library whose only program is a tool in a module of its own (`cmd/x/go.mod`): the
+        # verifier would find no program for the library's module.
+        handler = "package fuego\n\nfunc Serve(w http.ResponseWriter, r *http.Request) {\n\tos.ReadFile(r.URL.Query().Get(\"p\"))\n}\n"
+        tool_module = screen.screen(self.tree({"go.mod": "module example.com/fw\n", "serve.go": handler,
+                                               "cmd/fw/go.mod": "module example.com/fw/cmd/fw\n\nrequire github.com/spf13/cobra v1.8.0\n",
+                                               "cmd/fw/main.go": "package main\n\nfunc main() {}\n"}), "go")
+        self.assertEqual(screen.skip_reason(tool_module), "library")
+        # A server module of the repository that requires the handlers' module serves them.
+        server_module = screen.screen(self.tree({"go.mod": "module example.com/fw\n", "serve.go": handler,
+                                                 "server/go.mod": "module example.com/server\n\nrequire example.com/fw v0.0.0\n",
+                                                 "server/main.go": "package main\n\nfunc main() {}\n"}), "go")
+        self.assertEqual(screen.skip_reason(server_module), None)
+        # One module, a program in cmd/: it serves its handlers.
+        one_module = screen.screen(self.tree({"go.mod": "module example.com/app\n", "internal/api/serve.go": handler,
+                                              "cmd/app/main.go": "package main\n\nfunc main() {}\n"}), "go")
+        self.assertEqual(screen.skip_reason(one_module), None)
+        # Handlers the screen does not recognize (a framework it does not know): any program counts.
+        unknown = screen.screen(self.tree({"go.mod": "module example.com/gfapp\n",
+                                           "api/a.go": "package api\n\nfunc A(r *ghttp.Request) {\n\tos.ReadFile(r.Get(\"p\"))\n}\n",
+                                           "tools/x/go.mod": "module example.com/gfapp/tools/x\n", "tools/x/main.go": "package main\n"}), "go")
+        self.assertNotEqual(screen.skip_reason(unknown), "library")
         tests_only = screen.screen(self.tree({"tests/test_app.py": "@app.route('/x')\ndef x():\n    open(request.args['f'])\n"}), "python")
         self.assertEqual(screen.skip_reason(tests_only), "empty")
 
