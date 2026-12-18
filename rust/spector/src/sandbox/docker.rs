@@ -1463,6 +1463,25 @@ impl Sandbox for DockerSandbox {
         }
     }
 
+    fn run_in_service(&mut self, service: Service, command: &[&str], input: Option<&str>) -> Result<String, String> {
+        if !self.services.contains(&service) {
+            return Err(format!("no {} service runs beside the program", service.name()));
+        }
+        let name = self.name(&format!("svc-{}", service.name()));
+        let mut full = vec!["exec"];
+        if input.is_some() {
+            full.push("-i");
+        }
+        full.push(&name);
+        full.extend_from_slice(command);
+        let run = docker(&full, input.map(str::as_bytes), QUICK);
+        if run.ok() {
+            Ok(run.out())
+        } else {
+            Err(util::clip(&run.combined(), 400))
+        }
+    }
+
     fn written_anywhere(&mut self, needle: &str) -> bool {
         let mut roots = vec![self.app_dir(), "/tmp".to_string(), "/data".to_string()];
         roots.extend(self.writable.iter().cloned());

@@ -103,6 +103,24 @@ impl Service {
         command.iter().map(|part| (*part).to_string()).collect()
     }
 
+    /// The command, run inside the service's own container, that runs the SQL on its standard
+    /// input in the program's database and prints rows tab-separated, without headers, failing
+    /// on the first error. `None` for a service that is not a SQL database.
+    pub fn client(self) -> Option<Vec<String>> {
+        let (password, command): (&str, &[&str]) = match self {
+            Service::Postgres => (
+                "PGPASSWORD",
+                &["psql", "-X", "-q", "-A", "-t", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", USER, "-d", DATABASE],
+            ),
+            // Its root has every table of every database (`MYSQL_ROOT_PASSWORD`).
+            Service::Mysql => ("MYSQL_PWD", &["mysql", "-h", "127.0.0.1", "-uroot", "-N", "-B", DATABASE]),
+            Service::Redis | Service::Mongo => return None,
+        };
+        let mut client = vec!["env".to_string(), format!("{password}={PASSWORD}")];
+        client.extend(command.iter().map(|part| (*part).to_string()));
+        Some(client)
+    }
+
     pub fn port(self) -> u16 {
         match self {
             Service::Postgres => 5432,

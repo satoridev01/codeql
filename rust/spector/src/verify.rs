@@ -1767,22 +1767,14 @@ fn run_group_steps(
             ));
         }
         if exploitation.outcome == "not-reproduced" && !keyless && !session.auth.is_empty() && session.answered_with(&[403]) && !session.admin {
-            match session.promote() {
-                Ok(changes) => {
-                    progress.debug(format!("answered 403 to a signed-in account: {}; trying again", changes.join("; ")));
-                    let (retried, retried_hit) = exploit::verify(&mut session);
+            match promoted_retry(&mut session) {
+                Ok((retried, retried_hit)) => {
                     tried_by.push("db-promotion".to_string());
                     if retried.is_verified() {
                         enabled_by.push("db-promotion".to_string());
-                        exploitation = retried;
-                        exploitation.how = exploitation.how.take().map(|how| {
-                            format!("{how}; the account was given an administrator's role in the program's own database first, as an operator would ({})", changes.join("; "))
-                        });
-                        hit = retried_hit;
-                    } else {
-                        exploitation = retried;
-                        hit = retried_hit;
                     }
+                    exploitation = retried;
+                    hit = retried_hit;
                 }
                 Err(reason) => progress.debug(format!("answered 403 to a signed-in account; no promotion: {reason}")),
             }
@@ -2375,6 +2367,47 @@ fn token_flow(operator: &str, framework: &str, headers: &[(String, String)]) -> 
         session: crate::signin::session_names(headers),
         ..crate::signin::Flow::default()
     }
+}
+
+/// Signed in and still refused (403): roles are rows an administrator writes. The account is
+/// given each role the program's database offers in turn (its SQLite files, the PostgreSQL or
+/// MySQL service beside it), the likeliest first and at most `promote::MAX_VALUES`, and the
+/// attack is made again after each until one verifies; its `how` then names the role it needed.
+/// A retry the program no longer refuses says the role was not what the attack lacked: no other
+/// is tried. The last retry's verdict and request, or why the account could not be promoted.
+fn promoted_retry(session: &mut Session) -> Result<(Exploitation, Option<exploit::Attempt>), String> {
+    let progress = session.progress;
+    let promotions = crate::promote::plan(&mut *session.sandbox)?;
+    let mut last = None;
+    let mut reasons = Vec::new();
+    for promotion in promotions.iter().take(crate::promote::MAX_VALUES) {
+        let changes = match session.promote(promotion) {
+            Ok(changes) => changes,
+            Err(reason) => {
+                progress.debug(format!("the account could not be {}: {reason}", promotion.describe()));
+                reasons.push(reason);
+                continue;
+            }
+        };
+        progress.debug(format!("answered 403 to a signed-in account: {}; trying again", changes.join("; ")));
+        // What the promoted account's requests are answered is counted afresh.
+        session.counts.signed.clear();
+        let (mut retried, retried_hit) = exploit::verify(session);
+        if retried.is_verified() {
+            retried.how = retried
+                .how
+                .take()
+                .map(|how| format!("{how}; the account was {} first, as an operator would ({})", promotion.describe(), changes.join("; ")));
+            return Ok((retried, retried_hit));
+        }
+        let refused = session.answered_with(&[403]);
+        last = Some((retried, retried_hit));
+        if !refused {
+            progress.debug(format!("no longer refused once {}: no other role is tried", promotion.describe()));
+            break;
+        }
+    }
+    last.ok_or_else(|| format!("no promotion could be applied ({})", reasons.join("; ")))
 }
 
 /// Signs in before the attack, for a program whose routes asked an earlier candidate for
@@ -3270,6 +3303,95 @@ mod tests {
         assert!(session.auth.is_empty() && session.signed_by.is_none());
         drop(session);
         assert_eq!(posts(&sandbox, "/login/"), 1, "no sign-in for it");
+    }
+
+    #[test]
+    fn a_route_refused_to_a_signed_in_account_verifies_once_the_account_holds_the_role_it_wants() {
+        use crate::sandbox::fake::Fake;
+        use crate::sandbox::services::Service;
+        use std::{cell::RefCell, rc::Rc};
+        // RESTaurant: roles are the PostgreSQL enum `userrole` (Chef, Employee, Customer) and a
+        // registered account is a `Customer`. This route serves `Employee`s alone: `Chef`, tried
+        // first, is refused as well.
+        let role = Rc::new(RefCell::new("Customer".to_string()));
+        let given: Rc<RefCell<Vec<String>>> = Rc::default();
+        let held = role.clone();
+        let program: crate::sandbox::fake::Handler = Box::new(move |spec, app| {
+            let signed = spec.headers.iter().any(|(key, value)| key.eq_ignore_ascii_case("cookie") && value.contains("sessionid="));
+            match (spec.method.as_str(), spec.path.split('?').next().unwrap_or_default()) {
+                ("GET", "/login/") => (Fake::answer(200, "<form method=\"post\"></form>"), false),
+                ("POST", "/login/") => {
+                    let mut response = Fake::answer(302, "");
+                    response.headers = vec![("Set-Cookie".into(), "sessionid=s3ss10n; Path=/".into()), ("Location".into(), "/".into())];
+                    (response, false)
+                }
+                ("POST", "/x") if signed && *held.borrow() == "Employee" => {
+                    let body: serde_json::Value = serde_json::from_str(spec.body.as_deref().unwrap_or("{}")).unwrap_or_default();
+                    match std::fs::read_to_string(app.join(body["path"].as_str().unwrap_or_default())) {
+                        Ok(content) => (Fake::answer(200, content), true),
+                        Err(_) => (Fake::answer(404, "no such file"), true),
+                    }
+                }
+                _ if signed => (Fake::answer(403, "{\"detail\":\"Only Employee can access this\"}"), false),
+                _ => (Fake::answer(401, ""), false),
+            }
+        });
+        let schema = "C\tpublic\tusers\tid\tINTEGER\tint4\tNO\t1\tnextval('users_id_seq'::regclass)\t1\n\
+            C\tpublic\tusers\tusername\tCHARACTER VARYING\tvarchar\tNO\t0\t\t0\n\
+            C\tpublic\tusers\trole\tUSER-DEFINED\tuserrole\tNO\t0\t\t0\n\
+            E\tpublic\tuserrole\tChef\nE\tpublic\tuserrole\tEmployee\nE\tpublic\tuserrole\tCustomer\n";
+        let (state, record) = (role.clone(), given.clone());
+        let psql: crate::sandbox::fake::ServiceHandler = Box::new(move |service, command, input| {
+            assert_eq!((service, command.get(2).copied()), (Service::Postgres, Some("psql")));
+            let sql = input.unwrap_or_default();
+            if sql.contains("information_schema.columns") {
+                return Ok(schema.to_string());
+            }
+            if sql.starts_with("SELECT DISTINCT \"role\"::text FROM \"public\".\"users\"") {
+                return Ok(format!("{}\n", state.borrow()));
+            }
+            let (_, rest) = sql.split_once("SET \"role\" = CAST('").ok_or("not a promotion")?;
+            let label = rest.split('\'').next().unwrap_or_default().to_string();
+            record.borrow_mut().push(label.clone());
+            *state.borrow_mut() = label;
+            Ok(String::new())
+        });
+        let lab = crate::learned::tests_candidate();
+        let mut sandbox = Fake::new(&lab.fingerprint, program);
+        sandbox.provided = vec![Service::Postgres];
+        sandbox.service = Some(psql);
+        let field = |name: &str| crate::routes::Field { name: name.into(), ty: "String".into(), optional: false };
+        let plan = crate::signin::Plan {
+            login: crate::signin::Step { method: "POST".into(), path: "/login/".into(), fields: vec![field("username"), field("password")], ..Default::default() },
+            accounts: vec![crate::signin::Known {
+                username: Some("spectorab12".into()),
+                password: crate::signin::Secret::Given("Tz0123!Qa#9w".into()),
+                by_email: false,
+                operator: "sign-in".into(),
+                provision: None,
+                admin: false,
+            }],
+            ..Default::default()
+        };
+        let progress = Progress::new(false, false, None);
+        let mut session = Session::new(&mut sandbox, &lab, &progress, "original");
+        session.sign_in(&plan).unwrap();
+        let (refused, _) = exploit::verify(&mut session);
+        assert!(!refused.is_verified() && session.answered_with(&[403]), "{refused:?}");
+        let (verified, hit) = promoted_retry(&mut session).unwrap();
+        assert!(verified.is_verified() && hit.is_some(), "{verified:?}");
+        assert_eq!(*given.borrow(), ["Chef", "Employee"], "the other end of the declaration first, then the next label");
+        let how = verified.how.clone().unwrap_or_default();
+        assert!(how.contains("; the account was promoted in the program's PostgreSQL database to role `Employee` first, as an operator would ("), "{how}");
+        assert_eq!(verified.privileges.as_deref(), Some("high"));
+        assert_eq!(session.promoted.as_ref().and_then(|promotion| promotion.role.as_deref()), Some("Employee"), "done again after a start");
+        drop(session);
+        // Without a database service, nothing to promote: why, and no retry.
+        let mut bare = Fake::new(&lab.fingerprint, Box::new(|_, _| (Fake::answer(403, ""), false)));
+        let mut session = Session::new(&mut bare, &lab, &progress, "original");
+        let reason = promoted_retry(&mut session).unwrap_err();
+        assert!(reason.contains("no PostgreSQL or MySQL service"), "{reason}");
+        assert_eq!(session.tried, 0);
     }
 
     #[test]

@@ -10,6 +10,10 @@ use crate::driver::{RequestSpec, Response};
 /// What the program does with a request: its answer, and whether the planned sink ran.
 pub type Handler = Box<dyn FnMut(&RequestSpec, &Path) -> (Response, bool)>;
 
+/// What a service beside the program does with a command run in its container (its command
+/// line and standard input): what it printed, or why it failed.
+pub type ServiceHandler = Box<dyn FnMut(services::Service, &[&str], Option<&str>) -> Result<String, String>>;
+
 pub struct Fake {
     pub root: PathBuf,
     pub handler: Handler,
@@ -25,6 +29,9 @@ pub struct Fake {
     pub workdir: Option<String>,
     pub writable: Vec<String>,
     pub sources: Vec<(String, String)>,
+    /// The services running beside the program, and what they answer.
+    pub provided: Vec<services::Service>,
+    pub service: Option<ServiceHandler>,
 }
 
 impl Fake {
@@ -44,6 +51,8 @@ impl Fake {
             workdir: None,
             writable: Vec::new(),
             sources: Vec::new(),
+            provided: Vec::new(),
+            service: None,
         }
     }
 
@@ -178,6 +187,13 @@ impl Sandbox for Fake {
         Vec::new()
     }
 
+    fn run_in_service(&mut self, service: services::Service, command: &[&str], input: Option<&str>) -> Result<String, String> {
+        match &mut self.service {
+            Some(handler) if self.provided.contains(&service) => handler(service, command, input),
+            _ => Err(format!("no {} service runs beside the program", service.name())),
+        }
+    }
+
     fn take_sink_hits(&mut self) -> Vec<String> {
         std::mem::take(&mut self.hits)
     }
@@ -195,7 +211,7 @@ impl Sandbox for Fake {
     }
 
     fn services(&self) -> Vec<services::Service> {
-        Vec::new()
+        self.provided.clone()
     }
 
     fn teardown(&mut self) {}

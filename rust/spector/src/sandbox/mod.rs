@@ -285,6 +285,12 @@ pub trait Sandbox {
         Err("this runtime runs nothing beside the program".to_string())
     }
 
+    /// Runs `command` in the container of `service`, one the sandbox runs beside the program
+    /// (`services`), with `input` on its standard input: what it printed, or why it failed.
+    fn run_in_service(&mut self, service: services::Service, _command: &[&str], _input: Option<&str>) -> Result<String, String> {
+        Err(format!("this runtime runs no {} service beside the program: not available", service.name()))
+    }
+
     /// Sink identifiers recorded since the last call; the record is cleared.
     fn take_sink_hits(&mut self) -> Vec<String>;
 
