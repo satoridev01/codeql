@@ -355,6 +355,9 @@ class StatusTests(unittest.TestCase):
             self.assertEqual(summary["static"]["undrivable"], {"no-oracle:xss": 2})
             self.assertEqual(len(summary["verified"]), 2, "a finding reviewed later is one finding")
             self.assertEqual(summary["ledger"], {"sign-in": {"tried": 2, "enabled": 1}, "model-hint": {"tried": 1, "enabled": 0}})
+            # Without a language on the repository, Rust; one language, no breakdown printed.
+            self.assertEqual(summary["ledger_by_language"], [["model-hint", "Rust", 1, 0], ["sign-in", "Rust", 2, 1]])
+            self.assertNotIn("BY LANGUAGE", status.render(summary))
             self.assertEqual(summary["decisions"], {"publish_fixed": 1})
             self.assertEqual(summary["sync"]["issues"], 1)
             self.assertEqual(summary["score"]["6"]["verified"], 1)

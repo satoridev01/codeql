@@ -114,6 +114,9 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
     enablers: Counter = Counter()
     #: operator -> [findings it was tried for, of those it enabled a verification]
     ledger: Dict[str, List[int]] = defaultdict(lambda: [0, 0])
+    #: (operator, language) -> [tried, enabled]: what an operator is worth in each language
+    ledger_by_language: Dict[Tuple[str, str], List[int]] = defaultdict(lambda: [0, 0])
+    languages: Dict[str, str] = {}
     #: What the engine learned: [outcome, class, recipe, repository, why].
     learning: List[List[str]] = []
     windows = {"count": 0, "total": 0, "kept": 0}
@@ -149,6 +152,8 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
         elif kind == "repo_queued":
             counters["queued"] += 1
             scores[repository] = int(event.get("score") or 0)
+            if event.get("language"):
+                languages[repository] = str(event.get("language"))
             for name in event.get("frameworks") or []:
                 frameworks[name] += 1
             for name in event.get("families") or []:
@@ -234,10 +239,13 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
             reasons[(family, re.sub(r"rss1-[0-9a-f]+", "another finding", str(entry.get("reason"))))] += 1
         elif entry.get("outcome") == "not-reproduced":
             reasons[(family, "not reproduced (behind authentication)" if entry.get("auth") else "not reproduced")] += 1
+        language = languages.get(str(entry.get("repository")), "Rust")
         for operator in set(entry.get("tried_by") or []):
+            enabled = entry.get("outcome") == "verified" and operator in (entry.get("enabled_by") or [])
             ledger[str(operator)][0] += 1
-            if entry.get("outcome") == "verified" and operator in (entry.get("enabled_by") or []):
-                ledger[str(operator)][1] += 1
+            ledger[str(operator)][1] += enabled
+            ledger_by_language[(str(operator), language)][0] += 1
+            ledger_by_language[(str(operator), language)][1] += enabled
         if entry.get("outcome") == "verified":
             verified.append(entry)
             for operator in entry.get("enabled_by") or ["built-in request"]:
@@ -279,6 +287,8 @@ def collect(root: util.PathLike, scope: str = "last") -> Dict[str, Any]:
         "enablers": dict(enablers.most_common()),
         "ledger": {name: {"tried": counts[0], "enabled": counts[1]}
                    for name, counts in sorted(ledger.items(), key=lambda item: -item[1][0])},
+        "ledger_by_language": [[operator, language, counts[0], counts[1]]
+                               for (operator, language), counts in sorted(ledger_by_language.items(), key=lambda item: (item[0][0], -item[1][0]))],
         "reasons": [[family, reason, count] for (family, reason), count in reasons.most_common(25)],
         "builds": dict(builds.most_common()),
         "build_errors": [[error, count] for error, count in build_errors.most_common(15)],
@@ -378,6 +388,11 @@ def render(summary: Dict[str, Any]) -> str:
         lines.append("")
         lines.append("OPERATOR LEDGER (operator, findings it was tried for, verifications it enabled)")
         lines += _table([[name, table["tried"], table["enabled"]] for name, table in summary["ledger"].items()])
+        by_language = summary.get("ledger_by_language") or []
+        if len({row[1] for row in by_language}) > 1:
+            lines.append("")
+            lines.append("OPERATOR LEDGER BY LANGUAGE (operator, language, tried, enabled)")
+            lines += _table(by_language)
     if summary.get("learning"):
         lines.append("")
         lines.append("WHAT THE ENGINE LEARNED (recipe proposals of proven, reviewed fixes: outcome, class, recipe, from, why)")
