@@ -13,7 +13,7 @@ use crate::sandbox::Sandbox;
 use crate::util;
 
 /// One request of the sign-in: a route and the body fields its handler reads.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Step {
     pub method: String,
     pub path: String,
@@ -24,9 +24,14 @@ pub struct Step {
     /// The page that holds the step's form, and so its anti-CSRF token, when it is not the
     /// step's own path (Devise registers at `POST /users` from `/users/sign_up`).
     pub page: Option<String>,
+    /// Fields sent with a value of their own (Django's `next`).
+    pub fixed: Vec<(String, String)>,
+    /// Headers the step is sent with; a `Referer` given as a path is made absolute against
+    /// the program's address (`driver::curl_args`), as Django's CSRF check over HTTPS wants.
+    pub headers: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Plan {
     pub register: Option<Step>,
     /// A first-run setup route that creates the program's first (administrator) account while
@@ -37,6 +42,85 @@ pub struct Plan {
     pub seeded: bool,
     /// Accounts the program's own source gives a default password (`source_credentials`).
     pub defaults: Vec<(String, String)>,
+    /// The operator the ledger names a session of this plan's registered or seeded account
+    /// with (`identity-register`); `sign-in` when empty.
+    pub operator: String,
+    /// Other spellings of the login, tried after it with a known account and after a
+    /// registration (`POST /login?useCookies=true`, a project's own login view).
+    pub also: Vec<Step>,
+    /// Accounts the web framework configures or the verifier creates in the program's own
+    /// store (Spring Boot's user, a Django superuser), tried first, each under its operator.
+    pub accounts: Vec<Known>,
+    /// The known accounts may also be presented with HTTP Basic (Spring Security).
+    pub basic: bool,
+    /// A route that hands a signed-in account an API token (Django REST framework).
+    pub token: Option<TokenStep>,
+    /// A page read with the new session for the anti-CSRF token that belongs to it: a
+    /// framework that issues another one at sign-in (Spring Security, ASP.NET antiforgery).
+    pub token_page: Option<String>,
+    /// After a registration redirected to a page with a link to confirm the account (ASP.NET
+    /// Core Identity in development, with no e-mail sender), the link containing this is followed.
+    pub confirm: Option<String>,
+    /// What the source says that limits the plan, for the reason when no session opens.
+    pub notes: Vec<String>,
+}
+
+/// An account the program has without a registration of the verifier's: the user a web
+/// framework configures (Spring Boot's `user`), or one the verifier creates in the program's
+/// own store before signing in (a Django superuser).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Known {
+    /// The user name; `None` for the run's own account (`run_account`).
+    pub username: Option<String>,
+    pub password: Secret,
+    /// The login takes the e-mail address as the user name (a Django user model whose
+    /// `USERNAME_FIELD` is `email`).
+    pub by_email: bool,
+    /// The operator the ledger names a session of this account with.
+    pub operator: String,
+    /// How the account is created in the program, before each sign-in.
+    pub provision: Option<Provision>,
+}
+
+/// Where a known account's password comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Secret {
+    /// The program's configuration or source gives it.
+    Given(String),
+    /// The program prints it at start after this text (`Using generated security password: `).
+    Logged(String),
+    /// The run's own password (`run_account`), for an account the verifier creates.
+    Run,
+}
+
+/// The creation of an account in the program's own store, in its container, after it started:
+/// Django's `manage.py migrate` then `createsuperuser --noinput`, the password on standard
+/// input (never on a command line or in a log).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Provision {
+    /// The directory of `manage.py`, relative to the repository root.
+    pub dir: String,
+    /// Fields a custom user model requires beyond its identity (`REQUIRED_FIELDS`).
+    pub required: Vec<String>,
+}
+
+/// A route that exchanges an account's credentials for an API token, and how the token is
+/// presented (`Authorization: Token <key>` for Django REST framework's `obtain_auth_token`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenStep {
+    pub path: String,
+    /// The answer's key that holds the token (`token`, `access`).
+    pub key: String,
+    /// The scheme of the `Authorization` header (`Token`, `Bearer`).
+    pub scheme: String,
+}
+
+/// A session a sign-in opened: its headers, its privileges and the operator that opened it.
+#[derive(Debug, Clone)]
+pub struct Signed {
+    pub headers: Vec<(String, String)>,
+    pub privileges: Privilege,
+    pub operator: String,
 }
 
 /// The account a program seeds from its own settings, as the PySpector fork sets them: a
@@ -264,10 +348,48 @@ pub fn seed_settings(variables: &[String], program_names: &[&str]) -> Vec<(Strin
 impl Plan {
     /// The routes, for a report: `POST /register, POST /login`.
     pub fn describe(&self) -> String {
-        let mut steps: Vec<String> =
-            self.setup.iter().chain(self.register.iter()).map(|step| format!("{} {}", step.method, step.path)).collect();
+        let mut steps: Vec<String> = Vec::new();
+        if self.accounts.iter().any(|known| known.provision.is_some()) {
+            steps.push("manage.py createsuperuser".to_string());
+        }
+        steps.extend(self.setup.iter().chain(self.register.iter()).map(|step| format!("{} {}", step.method, step.path)));
         steps.push(format!("{} {}", self.login.method, self.login.path));
+        steps.extend(self.also.iter().map(|step| format!("{} {}", step.method, step.path)));
+        if self.basic && !self.accounts.is_empty() {
+            steps.push("HTTP Basic".to_string());
+        }
+        if let Some(token) = &self.token {
+            steps.push(format!("POST {}", token.path));
+        }
         steps.join(", ")
+    }
+
+    /// The operator a session of the registered or seeded account is named with.
+    pub fn operator(&self) -> &str {
+        if self.operator.is_empty() { "sign-in" } else { &self.operator }
+    }
+
+    /// Every operator a session of this plan may be named with, for the exploit recipes.
+    pub fn operators(&self) -> Vec<String> {
+        let mut names: Vec<String> = vec![self.operator().to_string()];
+        for known in &self.accounts {
+            if !names.contains(&known.operator) {
+                names.push(known.operator.clone());
+            }
+        }
+        names
+    }
+}
+
+/// What the report says of the session an operator opened, after "the requests carried".
+pub fn session_how(operator: &str, plan: &Plan) -> String {
+    let routes = plan.describe();
+    match operator {
+        "spring-default-user" => format!("the session of the user Spring Boot configures, with the password the program printed at start ({routes})"),
+        "spring-configured-user" => format!("the session of the user the program's own Spring Security configuration sets ({routes})"),
+        "django-superuser" => format!("the session of a superuser the verifier created with the program's `manage.py createsuperuser` ({routes})"),
+        "identity-register" | "identity-api" => format!("the session of an account the verifier registered through ASP.NET Core Identity ({routes})"),
+        _ => format!("the session of an account the verifier registered and signed in with ({routes})"),
     }
 }
 
@@ -346,13 +468,13 @@ fn step(project: &Project, route: &Route) -> Option<Step> {
             json: true,
             fields: vec![field("username"), field("email"), field("password")],
             untyped: true,
-            page: None,
+            ..Step::default()
         });
     };
     if !body.fields.iter().any(|field| credential(&field.name) == Some("password")) {
         return None;
     }
-    Some(Step { method: "POST".to_string(), path: route.path.clone(), json: body.extractor == Extractor::Json, fields: body.fields.clone(), untyped: false, page: None })
+    Some(Step { method: "POST".to_string(), path: route.path.clone(), json: body.extractor == Extractor::Json, fields: body.fields.clone(), ..Step::default() })
 }
 
 /// The program's registration and login, when its source has a login route that reads a
@@ -374,18 +496,17 @@ pub fn devise_plan(root: &std::path::Path) -> Option<Plan> {
         path: format!("/{resource}/sign_in"),
         json: false,
         fields: vec![field("email"), field("password")],
-        untyped: false,
-        page: None,
+        ..Step::default()
     };
     let register = Step {
         method: "POST".to_string(),
         path: format!("/{resource}"),
         json: false,
         fields: vec![field("email"), field("password"), field("password_confirmation")],
-        untyped: false,
         page: Some(format!("/{resource}/sign_up")),
+        ..Step::default()
     };
-    Some(Plan { register: Some(register), setup: None, login, seeded: false, defaults: Vec::new() })
+    Some(Plan { register: Some(register), login, ..Plan::default() })
 }
 
 pub fn plan(project: &Project) -> Option<Plan> {
@@ -399,7 +520,7 @@ pub fn plan(project: &Project) -> Option<Plan> {
         .iter()
         .filter(|route| is_setup(&route.path) && route.path != login.path)
         .find_map(|route| step(project, route));
-    Some(Plan { register, setup, login, seeded: false, defaults: Vec::new() })
+    Some(Plan { register, setup, login, ..Plan::default() })
 }
 
 struct Account {
@@ -420,16 +541,50 @@ pub struct Csrf {
     cookies: Vec<String>,
     field: Option<String>,
     token: Option<String>,
+    /// The page's hidden inputs (`next`, `_handler`, a checkbox's `false`), which a form
+    /// posts as the page gave them.
+    hidden: Vec<(String, String)>,
 }
 
 /// The header that carries the anti-CSRF token in a session's headers.
 pub const CSRF_HEADER: &str = "X-CSRF-Token";
 
 /// Whether a field or cookie name is an anti-CSRF token's (`csrf`, `_csrf_token`,
-/// `csrfmiddlewaretoken`, `XSRF-TOKEN`, `authenticity_token`, `_token`).
+/// `csrfmiddlewaretoken`, `XSRF-TOKEN`, `authenticity_token`, `_token`, ASP.NET's
+/// `__RequestVerificationToken`).
 pub fn is_csrf_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.contains("csrf") || lower.contains("xsrf") || lower == "authenticity_token" || lower == "_token"
+    lower.contains("csrf") || lower.contains("xsrf") || lower == "authenticity_token" || lower == "_token" || lower.contains("requestverificationtoken")
+}
+
+/// A cookie that guards against forged requests rather than carrying a session: an anti-CSRF
+/// token's, or ASP.NET's antiforgery cookie.
+fn is_csrf_cookie(name: &str) -> bool {
+    is_csrf_name(name) || name.to_ascii_lowercase().starts_with(".aspnetcore.antiforgery")
+}
+
+/// The headers a framework reads its anti-CSRF token from, beside `CSRF_HEADER` (which Spring
+/// Security and Rails read): Django's `X-CSRFToken`, ASP.NET's `RequestVerificationToken`,
+/// Angular-style `X-XSRF-TOKEN`.
+fn csrf_header_names(field: Option<&str>, cookies: &[String]) -> Vec<&'static str> {
+    let mut names = vec![CSRF_HEADER];
+    let field = field.unwrap_or_default().to_ascii_lowercase();
+    let cookie = |wanted: &str| cookies.iter().any(|pair| pair.split('=').next().is_some_and(|name| name.eq_ignore_ascii_case(wanted)));
+    if field == "csrfmiddlewaretoken" || cookie("csrftoken") {
+        names.push("X-CSRFToken");
+    }
+    if field.contains("requestverificationtoken") {
+        names.push("RequestVerificationToken");
+    }
+    if cookie("XSRF-TOKEN") {
+        names.push("X-XSRF-TOKEN");
+    }
+    names
+}
+
+/// Whether a session header carries the anti-CSRF token.
+fn is_csrf_header(name: &str) -> bool {
+    [CSRF_HEADER, "X-CSRFToken", "RequestVerificationToken", "X-XSRF-TOKEN"].iter().any(|known| known.eq_ignore_ascii_case(name))
 }
 
 /// The value of attribute `name` in an HTML tag.
@@ -453,29 +608,62 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
     None
 }
 
-/// What a form page's answer hands out for CSRF protection.
-pub fn csrf_of(response: &crate::driver::Response) -> Csrf {
-    let cookies: Vec<String> = response
+/// The `name=value` pairs of the cookies an answer sets, leaving out those it clears (an
+/// empty value, `Max-Age=0`, an expiry in 1970: a sign-out of another scheme is no session).
+fn live_cookies(response: &crate::driver::Response) -> Vec<String> {
+    response
         .headers
         .iter()
         .filter(|(key, _)| key.eq_ignore_ascii_case("set-cookie"))
-        .filter_map(|(_, value)| value.split(';').next().map(str::trim).filter(|pair| pair.contains('=')).map(str::to_string))
-        .collect();
-    let mut csrf = Csrf { cookies, ..Csrf::default() };
+        .filter_map(|(_, value)| {
+            let mut parts = value.split(';');
+            let pair = parts.next()?.trim();
+            let (_, content) = pair.split_once('=')?;
+            let attributes = parts.map(|part| part.trim().to_ascii_lowercase()).collect::<Vec<_>>();
+            let cleared = content.trim_matches('"').is_empty()
+                || attributes.iter().any(|attribute| attribute.replace(' ', "") == "max-age=0" || (attribute.starts_with("expires=") && attribute.contains("1970")));
+            (!cleared).then(|| pair.to_string())
+        })
+        .collect()
+}
+
+/// `&amp;` and the other entities an attribute value is written with.
+fn unescape_html(value: &str) -> String {
+    value.replace("&#x2B;", "+").replace("&#43;", "+").replace("&#x2F;", "/").replace("&#x3D;", "=").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+}
+
+/// What a form page's answer hands out for CSRF protection.
+pub fn csrf_of(response: &crate::driver::Response) -> Csrf {
+    let mut csrf = Csrf { cookies: live_cookies(response), ..Csrf::default() };
     let lower = response.body.to_ascii_lowercase();
+    // The hidden inputs of the form that asks for a password, when the page has one; another
+    // form of the page (a `button_to` with `_method=delete`) posts elsewhere.
+    let forms: Vec<(usize, usize)> = lower
+        .match_indices("<form")
+        .map(|(start, _)| (start, lower[start..].find("</form").map_or(lower.len(), |end| start + end)))
+        .collect();
+    let password_form = forms.iter().find(|(start, end)| lower[*start..*end].contains("type=\"password\"") || lower[*start..*end].contains("type='password'")).copied();
     let mut from = 0;
     while let Some(at) = lower[from..].find("<input") {
         let start = from + at;
         let end = lower[start..].find('>').map_or(lower.len(), |end| start + end);
         let tag = &response.body[start..end];
         from = end;
-        if let (Some(name), Some(value)) = (attribute(tag, "name"), attribute(tag, "value")) {
-            if is_csrf_name(&name) && (8..=512).contains(&value.len()) {
-                csrf.field = Some(name);
-                csrf.token = Some(value);
-                return csrf;
-            }
+        let (Some(name), Some(value)) = (attribute(tag, "name"), attribute(tag, "value")) else { continue };
+        let value = unescape_html(&value);
+        if csrf.token.is_none() && is_csrf_name(&name) && (8..=512).contains(&value.len()) {
+            csrf.field = Some(name.clone());
+            csrf.token = Some(value.clone());
         }
+        let hidden = attribute(tag, "type").is_some_and(|kind| kind.eq_ignore_ascii_case("hidden"));
+        let in_form = password_form.is_none_or(|(form_start, form_end)| (form_start..form_end).contains(&start));
+        let method_override = name.eq_ignore_ascii_case("_method");
+        if hidden && in_form && !method_override && csrf.hidden.len() < 16 && !csrf.hidden.iter().any(|(known, _)| *known == name) {
+            csrf.hidden.push((name, value));
+        }
+    }
+    if csrf.token.is_some() {
+        return csrf;
     }
     csrf.token = csrf.cookies.iter().find_map(|pair| {
         let (name, value) = pair.split_once('=')?;
@@ -492,6 +680,18 @@ fn fetch_csrf(sandbox: &mut dyn Sandbox, step: &Step) -> Csrf {
 /// `session` (a sign-in's headers) with the anti-CSRF cookies and token the program handed
 /// out, for the requests that follow.
 fn with_csrf(mut session: Vec<(String, String)>, csrf: &Csrf) -> Vec<(String, String)> {
+    // A framework that issues a new token at sign-in sets its cookie on the login's answer
+    // (Django rotates `csrftoken`): that one, not the login page's, is valid from then on.
+    let own: Vec<String> = session
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("cookie"))
+        .flat_map(|(_, value)| value.split("; ").map(str::to_string).collect::<Vec<_>>())
+        .collect();
+    let rotated = own.iter().find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (is_csrf_name(name) && value.len() >= 8).then(|| util::percent_decode(value))
+    });
+    let names = csrf_header_names(csrf.field.as_deref(), &csrf.cookies.iter().chain(own.iter()).cloned().collect::<Vec<_>>());
     if !csrf.cookies.is_empty() {
         let opened: Vec<String> = session
             .iter()
@@ -504,8 +704,46 @@ fn with_csrf(mut session: Vec<(String, String)>, csrf: &Csrf) -> Vec<(String, St
         session.retain(|(key, _)| !key.eq_ignore_ascii_case("cookie"));
         session.push(("Cookie".to_string(), jar.join("; ")));
     }
-    if let Some(token) = &csrf.token {
-        session.push((CSRF_HEADER.to_string(), token.clone()));
+    if let Some(token) = rotated.or_else(|| csrf.token.clone()) {
+        session.retain(|(key, _)| !is_csrf_header(key));
+        for name in names {
+            session.push((name.to_string(), token.clone()));
+        }
+    }
+    session
+}
+
+/// `session` with the anti-CSRF token of `page` read with it: the token a framework issues to
+/// the signed-in account (Spring Security and ASP.NET antiforgery refuse the anonymous one), and
+/// the cookies the page set, which replace those of the same name.
+fn refreshed(sandbox: &mut dyn Sandbox, page: &str, mut session: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut spec = RequestSpec::get(page.to_string());
+    spec.headers = session.clone();
+    let fresh = csrf_of(&sandbox.send(&spec));
+    let Some(token) = fresh.token.clone() else { return session };
+    if !fresh.cookies.is_empty() {
+        let names: Vec<&str> = fresh.cookies.iter().filter_map(|pair| pair.split('=').next()).collect();
+        let mut jar: Vec<String> = session
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("cookie"))
+            .flat_map(|(_, value)| value.split("; ").map(str::to_string).collect::<Vec<_>>())
+            .filter(|pair| !names.contains(&pair.split('=').next().unwrap_or_default()))
+            .collect();
+        jar.extend(fresh.cookies.iter().cloned());
+        session.retain(|(key, _)| !key.eq_ignore_ascii_case("cookie"));
+        session.push(("Cookie".to_string(), jar.join("; ")));
+    }
+    let mut names = csrf_header_names(fresh.field.as_deref(), &fresh.cookies);
+    for (key, _) in session.iter().filter(|(key, _)| is_csrf_header(key)) {
+        if let Some(known) = [CSRF_HEADER, "X-CSRFToken", "RequestVerificationToken", "X-XSRF-TOKEN"].into_iter().find(|known| known.eq_ignore_ascii_case(key)) {
+            if !names.contains(&known) {
+                names.push(known);
+            }
+        }
+    }
+    session.retain(|(key, _)| !is_csrf_header(key));
+    for name in names {
+        session.push((name.to_string(), token.clone()));
     }
     session
 }
@@ -554,8 +792,18 @@ fn request_with(step: &Step, account: &Account, use_email: bool, csrf: &Csrf) ->
         };
         object.insert(field.name.clone(), value);
     }
+    for (name, value) in &step.fixed {
+        object.insert(name.clone(), serde_json::Value::String(value.clone()));
+    }
     if let (Some(field), Some(token)) = (&csrf.field, &csrf.token) {
         object.entry(field.clone()).or_insert_with(|| serde_json::Value::String(token.clone()));
+    }
+    // A form posts its hidden inputs as its page gave them (Django's `next`, a Blazor form's
+    // `_handler`, the `false` of an unticked checkbox), after the fields the step fills.
+    if !step.json {
+        for (name, value) in &csrf.hidden {
+            object.entry(name.clone()).or_insert_with(|| serde_json::Value::String(value.clone()));
+        }
     }
     let (content_type, body) = if step.json {
         ("application/json", serde_json::Value::Object(object).to_string())
@@ -581,6 +829,7 @@ fn request_with(step: &Step, account: &Account, use_email: bool, csrf: &Csrf) ->
             headers.push((name.to_string(), token.clone()));
         }
     }
+    headers.extend(step.headers.iter().cloned());
     RequestSpec { method: step.method.clone(), path: step.path.clone(), headers, body: Some(body) }
 }
 
@@ -613,16 +862,25 @@ fn session_of(response: &crate::driver::Response) -> Vec<(String, String)> {
             headers.push(("Authorization".to_string(), format!("Bearer {token}")));
         }
     }
-    let cookies: Vec<String> = response
-        .headers
-        .iter()
-        .filter(|(key, _)| key.eq_ignore_ascii_case("set-cookie"))
-        .filter_map(|(_, value)| value.split(';').next().map(str::trim).filter(|pair| pair.contains('=')).map(str::to_string))
-        .collect();
-    if !cookies.is_empty() {
+    // A cookie is a session only beside one that is not an anti-CSRF token's: a page that
+    // refused the login still renews the token's cookie (Django sets `csrftoken` again).
+    let cookies = live_cookies(response);
+    if cookies.iter().any(|pair| !is_csrf_cookie(pair.split('=').next().unwrap_or_default())) {
         headers.push(("Cookie".to_string(), cookies.join("; ")));
     }
     headers
+}
+
+/// Whether a login's redirect sends the client back to sign in: to the form it posted
+/// (Spring Security's `/login?error`, Devise's `/users/sign_in`) or to a page of failure.
+fn refused_redirect(path: &str, response: &crate::driver::Response) -> bool {
+    let Some(location) = response.header("location") else { return false };
+    let lower = location.to_ascii_lowercase();
+    let target = lower.split_once("://").map_or(lower.as_str(), |(_, rest)| rest.find('/').map_or("/", |slash| &rest[slash..]));
+    let target_path = target.split(['?', '#']).next().unwrap_or_default().trim_end_matches('/');
+    let posted = path.to_ascii_lowercase();
+    let posted = posted.split('?').next().unwrap_or_default().trim_end_matches('/');
+    target_path == posted || ["error", "lockout", "failure", "denied"].iter().any(|word| target.contains(word))
 }
 
 /// The privileges a session carries.
@@ -659,7 +917,205 @@ fn run_account() -> Account {
     Account { username: format!("spector{nonce}"), email: format!("spector{nonce}@example.com"), password: password.clone() }
 }
 
-pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, String)>, Privilege), String> {
+/// The run's own user name and password (made once per run, never a constant), for a setting
+/// the verifier must give the program's account (`spring.security.user.password=${ADMIN_PASSWORD}`).
+pub fn run_identity() -> (String, String) {
+    let account = run_account();
+    (account.username, account.password)
+}
+
+/// Opens a session with `plan`: an account the web framework configures or the verifier
+/// creates in the program's store first, then the program's own setup, seeded, default and
+/// registered accounts. The session's headers, its privileges and the operator that opened it,
+/// or why none was opened.
+pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<Signed, String> {
+    let mut answers: Vec<String> = Vec::new();
+    if !plan.accounts.is_empty() {
+        if let Some(signed) = known_accounts(sandbox, plan, &mut answers)? {
+            return Ok(signed);
+        }
+        // Nothing of the program's own to try beyond them: a login with an account of the
+        // verifier's would only count a failure against a lockout.
+        if plan.register.is_none() && plan.setup.is_none() && !plan.seeded && plan.defaults.is_empty() {
+            return Err(format!("signing in through {} opened no session ({}{})", plan.describe(), answers.join(", "), limits(plan)));
+        }
+    }
+    let (headers, privileges) = sign_in_routes(sandbox, plan).map_err(|reason| {
+        let earlier = if answers.is_empty() { String::new() } else { format!("; before it, {}", answers.join(", ")) };
+        format!("{reason}{earlier}{}", limits(plan))
+    })?;
+    let headers = match &plan.token_page {
+        Some(page) => refreshed(sandbox, page, headers),
+        None => headers,
+    };
+    Ok(Signed { headers, privileges, operator: plan.operator().to_string() })
+}
+
+/// What the source says that limits the plan, for a reason.
+fn limits(plan: &Plan) -> String {
+    plan.notes.iter().map(|note| format!("; {note}")).collect()
+}
+
+/// The account a known account stands for, with its password: the run's own, the one the
+/// configuration gives, or the one the program printed at start. Why not, when there is none.
+fn resolve(sandbox: &mut dyn Sandbox, known: &Known) -> Result<Account, String> {
+    let run = run_account();
+    let password = match &known.password {
+        Secret::Given(password) => password.clone(),
+        Secret::Run => run.password.clone(),
+        Secret::Logged(marker) => logged_value(&sandbox.logs(), marker).ok_or_else(|| format!("{}: the program printed no `{}` at start", known.operator, marker.trim()))?,
+    };
+    let (username, email) = match &known.username {
+        Some(name) => (name.clone(), name.clone()),
+        None if known.by_email => (run.email.clone(), run.email.clone()),
+        None => (run.username.clone(), run.email.clone()),
+    };
+    Ok(Account { username, email, password })
+}
+
+/// The last value a program printed after `marker` on a line of its output (Spring Boot's
+/// `Using generated security password: 7c1e…`): the word that follows it.
+pub fn logged_value(logs: &str, marker: &str) -> Option<String> {
+    logs.lines().rev().find_map(|line| {
+        let (_, rest) = line.split_once(marker.trim_end())?;
+        let value: String = rest.trim_start().chars().take_while(|c| !c.is_whitespace()).collect();
+        (value.len() >= 6 && value.len() <= 128).then_some(value)
+    })
+}
+
+/// Signs in with the accounts a framework configures or the verifier creates, each through the
+/// plan's logins, then HTTP Basic, then the token route. `Ok(None)` when none opened a session.
+fn known_accounts(sandbox: &mut dyn Sandbox, plan: &Plan, answers: &mut Vec<String>) -> Result<Option<Signed>, String> {
+    for known in &plan.accounts {
+        let account = match resolve(sandbox, known) {
+            Ok(account) => account,
+            Err(why) => {
+                answers.push(why);
+                continue;
+            }
+        };
+        if let Some(provision) = &known.provision {
+            match provision.run(sandbox, &account) {
+                Ok(()) => answers.push(format!("{}: created in the program's store", known.operator)),
+                Err(why) => {
+                    answers.push(format!("{}: {why}", known.operator));
+                    continue;
+                }
+            }
+        }
+        let signed = |headers: Vec<(String, String)>| Signed { headers, privileges: Privilege::High, operator: known.operator.clone() };
+        let token_path = plan.token.as_ref().map(|token| token.path.as_str());
+        for step in std::iter::once(&plan.login).chain(plan.also.iter()).filter(|step| Some(step.path.as_str()) != token_path) {
+            let form = fetch_csrf(sandbox, step);
+            for spec in login_requests(step, &account, false, &form, false) {
+                match tried(sandbox, &spec) {
+                    Tried::Session(session) => {
+                        let mut headers = with_csrf(session, &form);
+                        if let Some(page) = &plan.token_page {
+                            headers = refreshed(sandbox, page, headers);
+                        }
+                        // An API token too, for the routes that read one rather than the session.
+                        if let Some(header) = plan.token.as_ref().and_then(|token| token_header(sandbox, token, &account)) {
+                            headers.retain(|(key, _)| !key.eq_ignore_ascii_case("authorization"));
+                            headers.push(header);
+                        }
+                        return Ok(Some(signed(headers)));
+                    }
+                    Tried::Limited => return Err(format!("signing in through {} opened no session: the login answered 429 ({})", plan.describe(), answers.join(", "))),
+                    Tried::Refused(status, _) => answers.push(format!("{}: {} {} answered {status}", known.operator, step.method, step.path)),
+                }
+            }
+        }
+        if plan.basic {
+            match basic_session(sandbox, &account) {
+                Some(headers) => return Ok(Some(signed(headers))),
+                None => answers.push(format!("{}: HTTP Basic was not accepted", known.operator)),
+            }
+        }
+        if let Some(token) = &plan.token {
+            match token_header(sandbox, token, &account) {
+                Some(header) => return Ok(Some(signed(vec![header]))),
+                None => answers.push(format!("{}: POST {} handed out no token", known.operator, token.path)),
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The `Authorization` header with the API token `token`'s route hands `account`.
+fn token_header(sandbox: &mut dyn Sandbox, token: &TokenStep, account: &Account) -> Option<(String, String)> {
+    let body = serde_json::json!({ "username": account.username, "password": account.password }).to_string();
+    let spec = RequestSpec {
+        method: "POST".to_string(),
+        path: token.path.clone(),
+        headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+        body: Some(body),
+    };
+    let response = sandbox.send(&spec);
+    if response.status / 100 != 2 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(&response.body).ok()?;
+    let key = value.get(&token.key)?.as_str().filter(|key| key.len() >= 8 && !key.contains(char::is_whitespace))?;
+    Some(("Authorization".to_string(), format!("{} {key}", token.scheme)))
+}
+
+/// HTTP Basic with `account`, when the program checks it: its credentials are not refused and
+/// the same user with a password minted now is (401), so the header is what lets a request in.
+fn basic_session(sandbox: &mut dyn Sandbox, account: &Account) -> Option<Vec<(String, String)>> {
+    let header = |password: &str| ("Authorization".to_string(), format!("Basic {}", util::base64_encode(format!("{}:{password}", account.username).as_bytes())));
+    let mut spec = RequestSpec::get("/");
+    spec.headers = vec![header(&account.password)];
+    let right = sandbox.send(&spec);
+    if !right.answered() || right.status == 401 {
+        return None;
+    }
+    spec.headers = vec![header(&format!("Wq{}!x{}", util::hex(&util::random_bytes(6)), util::hex(&util::random_bytes(2))))];
+    (sandbox.send(&spec).status == 401).then(|| vec![header(&account.password)])
+}
+
+impl Provision {
+    /// The shell script that creates the superuser in the program's container: `manage.py`'s
+    /// directory, the project's interpreter (its virtualenv first), `migrate`, then
+    /// `createsuperuser --noinput` with the identity in its settings and the password read
+    /// from standard input.
+    fn script(&self, account: &Account) -> String {
+        let mut settings = vec![
+            format!("DJANGO_SUPERUSER_USERNAME={}", util::shell_quote(&account.username)),
+            format!("DJANGO_SUPERUSER_EMAIL={}", util::shell_quote(&account.email)),
+        ];
+        for field in &self.required {
+            let name = field.to_ascii_uppercase();
+            if name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') && !["USERNAME", "EMAIL", "PASSWORD"].contains(&name.as_str()) {
+                settings.push(format!("DJANGO_SUPERUSER_{name}={}", util::shell_quote(&crate::candidates::benign_field_value(field, "String").as_str().map(str::to_string).unwrap_or_else(|| "Spector".to_string()))));
+            }
+        }
+        let dir = if self.dir.is_empty() { ".".to_string() } else { util::shell_quote(&self.dir) };
+        format!(
+            "cd {dir} || exit 3; PY=; for p in ./.venv/bin/python ./venv/bin/python ../.venv/bin/python /app/.venv/bin/python /app/venv/bin/python python3 python; do \
+             if [ -x \"$p\" ] || command -v \"$p\" >/dev/null 2>&1; then PY=$p; break; fi; done; [ -n \"$PY\" ] || {{ echo 'no Python interpreter'; exit 4; }}; \
+             IFS= read -r DJANGO_SUPERUSER_PASSWORD; export DJANGO_SUPERUSER_PASSWORD {settings}; \
+             \"$PY\" manage.py migrate --noinput >/dev/null 2>&1; \"$PY\" manage.py createsuperuser --noinput 2>&1 | tail -n 3",
+            settings = settings.join(" ")
+        )
+    }
+
+    /// Creates the superuser in the running program's container. An account that exists
+    /// already (a second sign-in on the same start) is no failure.
+    fn run(&self, sandbox: &mut dyn Sandbox, account: &Account) -> Result<(), String> {
+        let said = sandbox.run_in_app(&self.script(account), Some(&format!("{}\n", account.password)))?;
+        let lower = said.to_ascii_lowercase();
+        if lower.contains("superuser created") || lower.contains("already taken") || lower.contains("already exists") {
+            Ok(())
+        } else {
+            Err(format!("`manage.py createsuperuser` did not create it: {}", util::clip(said.trim(), 300)))
+        }
+    }
+}
+
+/// The program's own sign-in routes: setup, seeded and default accounts, then an account the
+/// verifier registers.
+fn sign_in_routes(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, String)>, Privilege), String> {
     let account = run_account();
     // A program that protects its forms against CSRF hands the token out on the form's page.
     let csrf = fetch_csrf(sandbox, &plan.login);
@@ -680,7 +1136,8 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, S
     if let Some(setup) = &plan.setup {
         let form = match fetch_csrf(sandbox, setup) {
             found if found.token.is_some() => found,
-            _ => csrf.clone(),
+            // The login page's token, not its form's other fields.
+            _ => Csrf { hidden: Vec::new(), ..csrf.clone() },
         };
         let first = Account { username: SEED_USERNAME.to_string(), email: SEED_EMAIL.to_string(), password: SEED_PASSWORD.to_string() };
         let mut spec = request_with(setup, &first, false, &form);
@@ -751,29 +1208,45 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, S
         // the path it posts to: the login page's token, valid for the session, stands in.
         let mut form = fetch_csrf(sandbox, register);
         if form.token.is_none() && csrf.token.is_some() {
-            form = csrf.clone();
+            form = Csrf { hidden: Vec::new(), ..csrf.clone() };
         }
         let response = sandbox.send(&request_with(register, &account, false, &form));
         answers.push(format!("registration {} {} answered {}", register.method, register.path, response.status));
         // Some programs open the session at registration already.
         opened = session_of(&response);
+        if let Some(needle) = plan.confirm.as_deref().filter(|_| opened.is_empty()) {
+            answers.push(confirm_account(sandbox, &response, needle));
+        }
     }
-    for use_email in [false, true] {
-        for spec in login_requests(&plan.login, &account, use_email, &csrf, false) {
-            match tried(sandbox, &spec) {
-                Tried::Session(session) => return Ok((opened_with(session), Privilege::Low)),
-                Tried::Limited => return Err(limited(&answers)),
-                Tried::Refused(status, said) if !use_email && !answers.iter().any(|answer| answer.starts_with("login")) => {
-                    // A login answered 2xx without a session says why in its body.
-                    let why = if status / 100 == 2 && !said.is_empty() { format!(": {said}") } else { String::new() };
-                    answers.push(format!("login answered {status}{why}"))
+    // The login, then its other spellings, each with the token of its own page.
+    let others: Vec<(&Step, Csrf)> = plan.also.iter().map(|step| (step, fetch_csrf(sandbox, step))).collect();
+    let logins = std::iter::once((&plan.login, csrf.clone())).chain(others);
+    for (step, form) in logins {
+        for use_email in [false, true] {
+            // A login without a user-name field takes the e-mail address either way.
+            if use_email && !step.fields.iter().any(|field| credential(&field.name) == Some("username")) {
+                continue;
+            }
+            for spec in login_requests(step, &account, use_email, &form, false) {
+                match tried(sandbox, &spec) {
+                    Tried::Session(session) => return Ok((with_csrf(session, &form), Privilege::Low)),
+                    Tried::Limited => return Err(limited(&answers)),
+                    Tried::Refused(status, said) if !use_email && !answers.iter().any(|answer| answer.starts_with("login")) => {
+                        // A login answered 2xx without a session says why in its body.
+                        let why = if status / 100 == 2 && !said.is_empty() { format!(": {said}") } else { String::new() };
+                        answers.push(format!("login answered {status}{why}"))
+                    }
+                    Tried::Refused(..) => {}
                 }
-                Tried::Refused(..) => {}
             }
         }
     }
     if !opened.is_empty() {
         return Ok((opened_with(opened), Privilege::Low));
+    }
+    // A framework's own accounts have no first-run defaults to try.
+    if !plan.operator.is_empty() {
+        return Err(format!("signing in through {} opened no session ({})", plan.describe(), answers.join(", ")));
     }
     // A first account the program creates with a password of its own: the published first-run
     // defaults, as JSSpector tries them. Few, since a login that counts failures locks.
@@ -786,6 +1259,45 @@ pub fn sign_in(sandbox: &mut dyn Sandbox, plan: &Plan) -> Result<(Vec<(String, S
     }
     let protection = if csrf.token.is_some() { "; the login page handed out an anti-CSRF token" } else { "" };
     Err(format!("signing in through {} opened no session ({}{protection})", plan.describe(), answers.join(", ")))
+}
+
+/// The path and query of `location` (a redirect's target), against the path `from` it answered.
+fn local_path(from: &str, location: &str) -> String {
+    let location = location.trim();
+    if let Some((_, rest)) = location.split_once("://") {
+        return rest.find('/').map_or("/".to_string(), |slash| rest[slash..].to_string());
+    }
+    if location.starts_with('/') {
+        return location.to_string();
+    }
+    let directory = from.split('?').next().unwrap_or_default().rsplit_once('/').map_or("", |(directory, _)| directory);
+    format!("{directory}/{}", location.trim_start_matches("./"))
+}
+
+/// Follows the link that confirms a registered account, on the page the registration
+/// redirected to: ASP.NET Core Identity's `RegisterConfirmation` shows it in development when no
+/// e-mail sender is configured. What came of it, for the reason when no session opens.
+fn confirm_account(sandbox: &mut dyn Sandbox, registered: &crate::driver::Response, needle: &str) -> String {
+    let Some(location) = registered.header("location") else { return "the registration redirected to no confirmation page".to_string() };
+    let page_path = local_path("/", location);
+    let page = sandbox.send(&RequestSpec::get(page_path.clone()));
+    match confirmation_link(&page.body, needle) {
+        Some(link) => {
+            let confirmed = sandbox.send(&RequestSpec::get(local_path(&page_path, &link)));
+            format!("the account confirmation link answered {}", confirmed.status)
+        }
+        None => format!("the confirmation page answered {} with no link to confirm the account", page.status),
+    }
+}
+
+/// The first link of `html` whose target contains `needle` (`ConfirmEmail`), unescaped.
+fn confirmation_link(html: &str, needle: &str) -> Option<String> {
+    let lower_needle = needle.to_ascii_lowercase();
+    html.split("href=").skip(1).find_map(|rest| {
+        let quote = rest.chars().next().filter(|quote| *quote == '"' || *quote == '\'')?;
+        let target = unescape_html(rest[1..].split(quote).next()?);
+        target.to_ascii_lowercase().contains(&lower_needle).then_some(target)
+    })
 }
 
 /// The content of the first-start code file a setup field names: a file whose name contains the
@@ -859,7 +1371,7 @@ fn tried(sandbox: &mut dyn Sandbox, spec: &RequestSpec) -> Tried {
             return Tried::Limited;
         }
     }
-    if response.status / 100 == 2 || is_redirect(response.status) {
+    if response.status / 100 == 2 || (is_redirect(response.status) && !refused_redirect(&spec.path, &response)) {
         let session = session_of(&response);
         if !session.is_empty() {
             return Tried::Session(session);
@@ -1162,7 +1674,7 @@ mod tests {
         assert_eq!(csrf.token.as_deref(), Some("t0k3n-AAAAAAAA"));
         assert_eq!(csrf.field.as_deref(), Some("csrf"));
         let field = |name: &str| Field { name: name.to_string(), ty: "String".to_string(), optional: false };
-        let login = Step { method: "POST".into(), path: "/login".into(), json: false, fields: vec![field("csrf"), field("login"), field("password")], untyped: false, page: None };
+        let login = Step { method: "POST".into(), path: "/login".into(), json: false, fields: vec![field("csrf"), field("login"), field("password")], ..Step::default() };
         let account = Account { username: "u1".into(), email: "u1@example.com".into(), password: "pw".into() };
         let spec = request_with(&login, &account, false, &csrf);
         assert!(spec.body.as_deref().unwrap().contains("csrf=t0k3n-AAAAAAAA"), "{:?}", spec.body);
@@ -1186,16 +1698,16 @@ mod tests {
     #[test]
     fn the_first_run_defaults_are_tried_last_and_few() {
         let field = |name: &str| Field { name: name.to_string(), ty: "String".to_string(), optional: false };
-        let login = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("login"), field("password")], untyped: false, page: None };
-        let attempts = default_attempts(&Plan { register: None, setup: None, login, seeded: false, defaults: Vec::new() }, &Csrf::default());
+        let login = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("login"), field("password")], ..Step::default() };
+        let attempts = default_attempts(&Plan { login, ..Plan::default() }, &Csrf::default());
         assert!(attempts.len() <= 12, "{}", attempts.len());
         let bodies: Vec<serde_json::Value> = attempts.iter().map(|spec| serde_json::from_str(spec.body.as_deref().unwrap()).unwrap()).collect();
         assert_eq!((bodies[0]["login"].as_str(), bodies[0]["password"].as_str()), (Some("admin"), Some("admin")));
         assert!(bodies.iter().any(|body| body["password"] == "123456" && body["login"] == "admin@example.com"));
         assert!(bodies.iter().any(|body| body["password"] == ""));
         // A `username` field takes no email: one request per password.
-        let named = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("username"), field("password")], untyped: false, page: None };
-        assert_eq!(default_attempts(&Plan { register: None, setup: None, login: named, seeded: false, defaults: Vec::new() }, &Csrf::default()).len(), DEFAULT_PASSWORDS.len());
+        let named = Step { method: "POST".into(), path: "/api/login".into(), json: true, fields: vec![field("username"), field("password")], ..Step::default() };
+        assert_eq!(default_attempts(&Plan { login: named, ..Plan::default() }, &Csrf::default()).len(), DEFAULT_PASSWORDS.len());
     }
 
     #[test]
@@ -1319,5 +1831,402 @@ mod tests {
         assert_eq!(session[0], ("Authorization".to_string(), "Bearer eyJhbGciOiJIUzI1NiJ9.e30.x".to_string()));
         assert_eq!(session[1], ("Cookie".to_string(), "sid=abc123".to_string()));
         assert!(session_of(&crate::driver::Response { status: 200, headers: vec![], body: "ok".into(), error: None }).is_empty());
+    }
+
+    fn page(status: u16, cookies: &[&str], body: &str) -> crate::driver::Response {
+        crate::driver::Response {
+            status,
+            headers: cookies.iter().map(|cookie| ("Set-Cookie".to_string(), cookie.to_string())).collect(),
+            body: body.to_string(),
+            error: None,
+        }
+    }
+
+    fn redirect(location: &str, cookies: &[&str]) -> crate::driver::Response {
+        let mut response = page(302, cookies, "");
+        response.headers.push(("Location".to_string(), location.to_string()));
+        response
+    }
+
+    fn form_fields(body: &str) -> Vec<(String, String)> {
+        body.split('&').filter_map(|pair| pair.split_once('=')).map(|(name, value)| (util::percent_decode(name), util::percent_decode(value))).collect()
+    }
+
+    fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
+    }
+
+    /// A program answered by a script, with what the sign-in sent and ran in its container.
+    struct Scripted {
+        answer: Box<dyn FnMut(&RequestSpec) -> crate::driver::Response>,
+        logs: String,
+        ran: Vec<(String, Option<String>)>,
+        sent: Vec<RequestSpec>,
+    }
+
+    impl Scripted {
+        fn new(logs: &str, answer: impl FnMut(&RequestSpec) -> crate::driver::Response + 'static) -> Scripted {
+            Scripted { answer: Box::new(answer), logs: logs.to_string(), ran: Vec::new(), sent: Vec::new() }
+        }
+    }
+
+    impl Sandbox for Scripted {
+        fn runtime(&self) -> &'static str {
+            "scripted"
+        }
+        fn build(&mut self, _: &str) -> Result<(), crate::sandbox::StageError> {
+            Ok(())
+        }
+        fn update_source(&mut self, _: &str, _: &str) -> Result<(), crate::sandbox::StageError> {
+            Ok(())
+        }
+        fn start(&mut self, _: &str) -> Result<(), crate::sandbox::StageError> {
+            Ok(())
+        }
+        fn set_env(&mut self, _: &str, _: &str) {}
+        fn remove_env(&mut self, _: &str) {}
+        fn set_args(&mut self, _: Vec<String>) {}
+        fn set_workdir(&mut self, _: String) {}
+        fn alive(&mut self) -> bool {
+            true
+        }
+        fn send(&mut self, spec: &RequestSpec) -> crate::driver::Response {
+            self.sent.push(spec.clone());
+            (self.answer)(spec)
+        }
+        fn canary_dir(&self) -> String {
+            "/spector-canary".to_string()
+        }
+        fn out_dir(&self) -> String {
+            "/spector-out".to_string()
+        }
+        fn app_dir(&self) -> String {
+            "/app".to_string()
+        }
+        fn plant(&mut self, _: &str, _: &str, _: bool) -> Result<String, String> {
+            Err("scripted".to_string())
+        }
+        fn plant_in_app(&mut self, _: &str, _: &str) -> Result<(), String> {
+            Err("scripted".to_string())
+        }
+        fn read_file(&mut self, _: &str) -> Option<String> {
+            None
+        }
+        fn list_out(&mut self) -> Vec<String> {
+            Vec::new()
+        }
+        fn find_in_app(&mut self, _: &str) -> Vec<String> {
+            Vec::new()
+        }
+        fn run_in_app(&mut self, script: &str, input: Option<&str>) -> Result<String, String> {
+            self.ran.push((script.to_string(), input.map(str::to_string)));
+            Ok("Superuser created successfully.\n".to_string())
+        }
+        fn take_sink_hits(&mut self) -> Vec<String> {
+            Vec::new()
+        }
+        fn marker_paths(&mut self) -> Vec<String> {
+            Vec::new()
+        }
+        fn marker_base(&self, _: bool) -> Option<String> {
+            None
+        }
+        fn logs(&mut self) -> String {
+            self.logs.clone()
+        }
+        fn teardown(&mut self) {}
+    }
+
+    #[test]
+    fn the_password_spring_boot_generates_is_read_from_its_start_log() {
+        let logs = "2026-12-17T10:00:01.123Z  WARN 1 --- [main] .s.s.UserDetailsServiceAutoConfiguration : \n\nUsing generated security password: 3f1c2a9e-7b6d-4c1e-9a8f-0d2e4b6c8a1f\n\nThis generated password is for development use only. Your security configuration must be updated before running your application in production.\n";
+        assert_eq!(logged_value(logs, crate::framework_signin::SPRING_GENERATED_PASSWORD).as_deref(), Some("3f1c2a9e-7b6d-4c1e-9a8f-0d2e4b6c8a1f"));
+        // A restart in the same output: the last start's.
+        let twice = format!("{logs}Using generated security password: 99999999-1111-2222-3333-444444444444\n");
+        assert_eq!(logged_value(&twice, crate::framework_signin::SPRING_GENERATED_PASSWORD).as_deref(), Some("99999999-1111-2222-3333-444444444444"));
+        assert_eq!(logged_value("Started App in 2.3 seconds", crate::framework_signin::SPRING_GENERATED_PASSWORD), None);
+    }
+
+    #[test]
+    fn the_anti_forgery_tokens_of_django_spring_and_aspnet_pages_are_read() {
+        // Django's admin login: the token in the form (masked) and its cookie (the secret).
+        let django = page(
+            200,
+            &["csrftoken=Q7v2xS9kLm3Np8Rt4Wy6Za1Bc5De7Fg0; expires=Thu, 16 Dec 2027 10:00:00 GMT; Max-Age=31449600; Path=/; SameSite=Lax"],
+            r#"<form action="/admin/login/?next=/admin/" method="post" id="login-form"><input type="hidden" name="csrfmiddlewaretoken" value="h3Jk9LmNpQrStUvWxYz0123456789abcdefGHIJKLMNOPqrstuvwxyzABCDEFGHIJ">
+  <div class="form-row"><label for="id_username">Username:</label> <input type="text" name="username" autofocus autocapitalize="none" autocomplete="username" maxlength="150" required id="id_username"></div>
+  <input type="hidden" name="next" value="/admin/"></form>"#,
+        );
+        let csrf = csrf_of(&django);
+        assert_eq!(csrf.field.as_deref(), Some("csrfmiddlewaretoken"));
+        assert_eq!(csrf.token.as_deref(), Some("h3Jk9LmNpQrStUvWxYz0123456789abcdefGHIJKLMNOPqrstuvwxyzABCDEFGHIJ"));
+        assert!(csrf.hidden.contains(&("next".to_string(), "/admin/".to_string())));
+        assert_eq!(csrf_header_names(csrf.field.as_deref(), &csrf.cookies), vec![CSRF_HEADER, "X-CSRFToken"]);
+        // Spring Security's generated login page.
+        let spring = page(200, &["JSESSIONID=8E1C4F; Path=/; HttpOnly"], r#"<form class="login-form" method="post" action="/login"><input type="text" id="username" name="username" placeholder="Username" required autofocus><input name="_csrf" type="hidden" value="Zx_9Kq2LmN8pR4sT6vW1yA3bC5dE7fG0hJ2kL4mN6pQ8rS0tU2vW4xY6zA8bC0dE" /></form>"#);
+        assert_eq!(csrf_of(&spring).field.as_deref(), Some("_csrf"));
+        assert_eq!(csrf_of(&spring).token.as_deref().map(str::len), Some(64));
+        // ASP.NET Core Identity's login: the antiforgery field, the checkbox's hidden `false`,
+        // and a cleared external-scheme cookie that is not handed back.
+        let identity = page(
+            200,
+            &[".AspNetCore.Antiforgery.VyLW6ORzMgk=CfDJ8Cookie000; path=/; samesite=strict; httponly", "Identity.External=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/"],
+            r#"<form id="account" method="post"><input class="form-control" autocomplete="username" aria-required="true" placeholder="name@example.com" type="email" data-val="true" id="Input_Email" name="Input.Email" value="" />
+<input class="form-check-input" type="checkbox" data-val="true" id="Input_RememberMe" name="Input.RememberMe" value="true" />
+<input name="__RequestVerificationToken" type="hidden" value="CfDJ8Request&#x2B;Token_0123456789" /><input name="Input.RememberMe" type="hidden" value="false" /></form>"#,
+        );
+        let csrf = csrf_of(&identity);
+        assert_eq!(csrf.token.as_deref(), Some("CfDJ8Request+Token_0123456789"));
+        assert_eq!(csrf.cookies, vec![".AspNetCore.Antiforgery.VyLW6ORzMgk=CfDJ8Cookie000".to_string()]);
+        assert!(csrf.hidden.contains(&("Input.RememberMe".to_string(), "false".to_string())));
+        assert_eq!(csrf_header_names(csrf.field.as_deref(), &csrf.cookies), vec![CSRF_HEADER, "RequestVerificationToken"]);
+        // The antiforgery cookie alone is not a session.
+        assert!(session_of(&page(200, &[".AspNetCore.Antiforgery.X=abc12345; path=/"], "")).is_empty());
+        // Only the hidden inputs of the form that asks for the password are posted with it.
+        let rails = page(
+            200,
+            &[],
+            r#"<form class="button_to" method="post" action="/locale"><input type="hidden" name="_method" value="patch"><input type="hidden" name="locale" value="fr"><input type="hidden" name="authenticity_token" value="AbCdEf0123456789"></form>
+<form action="/users/sign_in" method="post"><input type="hidden" name="authenticity_token" value="AbCdEf0123456789"><input type="email" name="user[email]"><input type="password" name="user[password]"><input name="user[remember_me]" type="hidden" value="0"></form>"#,
+        );
+        let csrf = csrf_of(&rails);
+        assert_eq!(csrf.token.as_deref(), Some("AbCdEf0123456789"));
+        assert_eq!(csrf.hidden, vec![("authenticity_token".to_string(), "AbCdEf0123456789".to_string()), ("user[remember_me]".to_string(), "0".to_string())]);
+    }
+
+    #[test]
+    fn a_django_login_posts_its_form_as_the_admin_page_gave_it() {
+        let django = page(200, &["csrftoken=Q7v2xS9kLm3Np8Rt4Wy6Za1Bc5De7Fg0; Path=/"], r#"<input type="hidden" name="csrfmiddlewaretoken" value="masked0123456789masked0123456789"><input type="hidden" name="next" value="/admin/">"#);
+        let csrf = csrf_of(&django);
+        let step = Step {
+            method: "POST".into(),
+            path: "/admin/login/".into(),
+            fields: vec![Field { name: "username".into(), ty: "String".into(), optional: false }, Field { name: "password".into(), ty: "String".into(), optional: false }],
+            fixed: vec![("next".into(), "/admin/".into())],
+            headers: vec![("Referer".into(), "/admin/login/".into())],
+            ..Step::default()
+        };
+        let account = Account { username: "spector1a2b".into(), email: "spector1a2b@example.com".into(), password: "Tz!pw#9w".into() };
+        let spec = request_with(&step, &account, false, &csrf);
+        let fields = form_fields(spec.body.as_deref().unwrap());
+        for expected in [("csrfmiddlewaretoken", "masked0123456789masked0123456789"), ("username", "spector1a2b"), ("password", "Tz!pw#9w"), ("next", "/admin/")] {
+            assert!(fields.contains(&(expected.0.to_string(), expected.1.to_string())), "{expected:?} in {fields:?}");
+        }
+        assert_eq!(fields.len(), 4);
+        assert_eq!(header(&spec.headers, "Cookie"), Some("csrftoken=Q7v2xS9kLm3Np8Rt4Wy6Za1Bc5De7Fg0"));
+        assert_eq!(header(&spec.headers, "Referer"), Some("/admin/login/"));
+        assert_eq!(header(&spec.headers, "Content-Type"), Some("application/x-www-form-urlencoded"));
+        // A refused login renders the form again and renews the token's cookie: no session.
+        assert!(session_of(&page(200, &["csrftoken=Q7v2xS9kLm3Np8Rt4Wy6Za1Bc5De7Fg0; Path=/"], "<form>")).is_empty());
+        // A signed-in session carries the token Django rotated at login, in its own header.
+        let opened = session_of(&redirect("/admin/", &["csrftoken=Rotated0Rotated0Rotated0Rotated0; Path=/", "sessionid=k3y; HttpOnly; Path=/"]));
+        let session = with_csrf(opened, &csrf);
+        assert_eq!(header(&session, "X-CSRFToken"), Some("Rotated0Rotated0Rotated0Rotated0"));
+        assert_eq!(header(&session, CSRF_HEADER), Some("Rotated0Rotated0Rotated0Rotated0"));
+        assert_eq!(header(&session, "Cookie"), Some("csrftoken=Rotated0Rotated0Rotated0Rotated0; sessionid=k3y"));
+    }
+
+    #[test]
+    fn a_login_sent_back_to_its_form_or_an_error_is_refused() {
+        assert!(refused_redirect("/login", &redirect("/login?error", &[])));
+        assert!(refused_redirect("/login", &redirect("http://127.0.0.1:8080/login?error", &[])));
+        assert!(refused_redirect("/users/sign_in", &redirect("/users/sign_in", &["_app_session=x1; path=/"])));
+        assert!(refused_redirect("/Identity/Account/Login", &redirect("./Lockout", &[])));
+        assert!(!refused_redirect("/login", &redirect("http://127.0.0.1:8080/?continue", &[])));
+        assert!(!refused_redirect("/admin/login/", &redirect("/admin/", &[])));
+        assert!(!refused_redirect("/login", &page(302, &[], "")));
+        // Cleared cookies are no session.
+        assert!(session_of(&redirect("/", &["sid=; Max-Age=0; Path=/", "remember=deleted; expires=Thu, 01 Jan 1970 00:00:01 GMT"])).is_empty());
+    }
+
+    #[test]
+    fn a_confirmation_link_is_found_and_followed_from_where_it_is() {
+        let html = r#"<p>Please check your email to confirm your account.</p><p>This app does not currently have a real email sender registered. <a id="confirm-link" href="/Identity/Account/ConfirmEmail?userId=0b1c&amp;code=Q2ZESjhD&amp;returnUrl=%2F">Click here to confirm your account</a></p>"#;
+        assert_eq!(confirmation_link(html, "ConfirmEmail").as_deref(), Some("/Identity/Account/ConfirmEmail?userId=0b1c&code=Q2ZESjhD&returnUrl=%2F"));
+        assert_eq!(confirmation_link("<a href='/home'>home</a>", "ConfirmEmail"), None);
+        assert_eq!(local_path("/", "http://localhost:8080/Identity/Account/RegisterConfirmation?email=a%40b"), "/Identity/Account/RegisterConfirmation?email=a%40b");
+        assert_eq!(local_path("/Identity/Account/Register", "./RegisterConfirmation?email=x"), "/Identity/Account/RegisterConfirmation?email=x");
+    }
+
+    #[test]
+    fn the_superuser_script_reads_its_password_from_standard_input() {
+        let provision = Provision { dir: "backend".to_string(), required: vec!["team".to_string(), "bad;name".to_string()] };
+        let account = Account { username: "spectorab12".into(), email: "spectorab12@example.com".into(), password: "TzSecretValue!Qa#9w".into() };
+        let script = provision.script(&account);
+        assert!(!script.contains("TzSecretValue"), "the password stays off the command line");
+        assert!(script.starts_with("cd backend ||"), "{script}");
+        for expected in ["DJANGO_SUPERUSER_USERNAME=spectorab12", "DJANGO_SUPERUSER_EMAIL=spectorab12@example.com", "DJANGO_SUPERUSER_TEAM=", "IFS= read -r DJANGO_SUPERUSER_PASSWORD", "manage.py migrate --noinput", "manage.py createsuperuser --noinput", "./.venv/bin/python"] {
+            assert!(script.contains(expected), "{expected} in {script}");
+        }
+        assert!(!script.contains("BAD;NAME"));
+        // The script runs as a shell would run it: the identity reaches createsuperuser.
+        let root = crate::util::temp_dir("spector-provision").unwrap();
+        std::fs::create_dir_all(root.join("backend")).unwrap();
+        std::fs::write(root.join("backend/manage.py"), "").unwrap();
+        let shim = root.join("backend/.venv/bin");
+        std::fs::create_dir_all(&shim).unwrap();
+        std::fs::write(shim.join("python"), "#!/bin/sh\n[ \"$2\" = createsuperuser ] && echo \"Superuser created successfully. $DJANGO_SUPERUSER_USERNAME ${#DJANGO_SUPERUSER_PASSWORD}\"\nexit 0\n").unwrap();
+        let chmod = std::process::Command::new("chmod").arg("755").arg(shim.join("python")).status().unwrap();
+        assert!(chmod.success());
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .current_dir(&root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(b"TzSecretValue!Qa#9w\n").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "Superuser created successfully. spectorab12 19");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_django_superuser_signs_in_through_the_admin_and_gets_an_api_token() {
+        let (username, password) = run_identity();
+        let expected = (username.clone(), password.clone());
+        let mut sandbox = Scripted::new("", move |spec| match (spec.method.as_str(), spec.path.as_str()) {
+            ("GET", "/admin/login/") => page(200, &["csrftoken=Q7v2xS9kLm3Np8Rt4Wy6Za1Bc5De7Fg0; Path=/"], r#"<input type="hidden" name="csrfmiddlewaretoken" value="masked0123456789masked0123456789"><input type="hidden" name="next" value="/admin/">"#),
+            ("POST", "/admin/login/") => {
+                let fields = form_fields(spec.body.as_deref().unwrap_or_default());
+                let has = |name: &str, value: &str| fields.contains(&(name.to_string(), value.to_string()));
+                let cookie = header(&spec.headers, "Cookie").unwrap_or_default().contains("csrftoken=Q7v2");
+                if cookie && has("csrfmiddlewaretoken", "masked0123456789masked0123456789") && has("username", &expected.0) && has("password", &expected.1) && has("next", "/admin/") {
+                    redirect("/admin/", &["csrftoken=Rotated0Rotated0Rotated0Rotated0; Path=/", "sessionid=s3ss10n; HttpOnly; Path=/"])
+                } else {
+                    page(200, &["csrftoken=Q7v2xS9kLm3Np8Rt4Wy6Za1Bc5De7Fg0; Path=/"], "Please enter the correct username and password")
+                }
+            }
+            ("POST", "/api/token-auth/") => page(200, &[], r#"{"token":"9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b"}"#),
+            _ => page(404, &[], ""),
+        });
+        let superuser = Known { username: None, password: Secret::Run, by_email: false, operator: "django-superuser".into(), provision: Some(Provision { dir: String::new(), required: Vec::new() }) };
+        let plan = Plan {
+            login: Step {
+                method: "POST".into(),
+                path: "/admin/login/".into(),
+                fields: vec![Field { name: "username".into(), ty: "String".into(), optional: false }, Field { name: "password".into(), ty: "String".into(), optional: false }],
+                fixed: vec![("next".into(), "/admin/".into())],
+                ..Step::default()
+            },
+            accounts: vec![superuser],
+            token: Some(TokenStep { path: "/api/token-auth/".into(), key: "token".into(), scheme: "Token".into() }),
+            ..Plan::default()
+        };
+        let signed = sign_in(&mut sandbox, &plan).expect("a session");
+        assert_eq!((signed.operator.as_str(), signed.privileges), ("django-superuser", Privilege::High));
+        assert_eq!(header(&signed.headers, "Authorization"), Some("Token 9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b"));
+        assert_eq!(header(&signed.headers, "X-CSRFToken"), Some("Rotated0Rotated0Rotated0Rotated0"));
+        assert!(header(&signed.headers, "Cookie").unwrap().contains("sessionid=s3ss10n"));
+        // The superuser was created first, its password given on standard input only.
+        assert_eq!(sandbox.ran.len(), 1);
+        assert!(!sandbox.ran[0].0.contains(&password));
+        assert_eq!(sandbox.ran[0].1.as_deref(), Some(format!("{password}\n").as_str()));
+        assert!(sandbox.ran[0].0.contains(&format!("DJANGO_SUPERUSER_USERNAME={username}")));
+    }
+
+    #[test]
+    fn spring_boots_user_signs_in_with_the_password_it_logged_and_the_csrf_token_of_its_session() {
+        let logs = "Using generated security password: 3f1c2a9e-7b6d-4c1e-9a8f-0d2e4b6c8a1f\n\nThis generated password is for development use only.";
+        let form = |token: &str| format!(r#"<form method="post" action="/login"><input name="username"><input name="_csrf" type="hidden" value="{token}" /></form>"#);
+        let mut sandbox = Scripted::new(logs, move |spec| {
+            let cookie = header(&spec.headers, "Cookie").unwrap_or_default().to_string();
+            match (spec.method.as_str(), spec.path.as_str()) {
+                ("GET", "/login") if cookie.contains("JSESSIONID=authed") => page(200, &[], &form("tok-authed-0123456789")),
+                ("GET", "/login") => page(200, &["JSESSIONID=anon; Path=/; HttpOnly"], &form("tok-anon-0123456789")),
+                ("POST", "/login") => {
+                    let fields = form_fields(spec.body.as_deref().unwrap_or_default());
+                    let right = fields.contains(&("username".into(), "user".into()))
+                        && fields.contains(&("password".into(), "3f1c2a9e-7b6d-4c1e-9a8f-0d2e4b6c8a1f".into()))
+                        && fields.contains(&("_csrf".into(), "tok-anon-0123456789".into()))
+                        && cookie.contains("JSESSIONID=anon");
+                    if right { redirect("http://127.0.0.1:8080/?continue", &["JSESSIONID=authed; Path=/; HttpOnly"]) } else { redirect("/login?error", &[]) }
+                }
+                _ => page(404, &[], ""),
+            }
+        });
+        let (plan, _) = {
+            let root = crate::util::temp_dir("spector-spring-signin").unwrap();
+            std::fs::write(root.join("pom.xml"), "<artifactId>spring-boot-starter-security</artifactId>").unwrap();
+            let found = crate::framework_signin::plan(&root, crate::language::Language::Java, "", &[]).unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            found
+        };
+        let signed = sign_in(&mut sandbox, &plan).expect("a session");
+        assert_eq!(signed.operator, "spring-default-user");
+        assert_eq!(header(&signed.headers, "Cookie"), Some("JSESSIONID=authed"));
+        assert_eq!(header(&signed.headers, CSRF_HEADER), Some("tok-authed-0123456789"), "the token issued to the signed-in session");
+        // Without a form login, HTTP Basic: accepted for the user, refused for a wrong password.
+        let mut basic = Scripted::new(logs, |spec| {
+            let given = header(&spec.headers, "Authorization").unwrap_or_default().to_string();
+            let right = format!("Basic {}", util::base64_encode(b"user:3f1c2a9e-7b6d-4c1e-9a8f-0d2e4b6c8a1f"));
+            if spec.path == "/" && given == right {
+                page(404, &[], "")
+            } else {
+                page(401, &[], "")
+            }
+        });
+        let signed = sign_in(&mut basic, &plan).expect("HTTP Basic");
+        assert_eq!(header(&signed.headers, "Authorization"), Some(format!("Basic {}", util::base64_encode(b"user:3f1c2a9e-7b6d-4c1e-9a8f-0d2e4b6c8a1f")).as_str()));
+        // Nothing logged and nothing accepted: no session, and the reason names no password.
+        let mut closed = Scripted::new("Started App", |_| page(401, &[], ""));
+        let reason = sign_in(&mut closed, &plan).unwrap_err();
+        assert!(reason.contains("spring-default-user") && !reason.contains("3f1c2a9e"), "{reason}");
+    }
+
+    #[test]
+    fn an_identity_account_is_registered_confirmed_and_signed_in() {
+        let (_, password) = run_identity();
+        let mut confirmed = false;
+        let mut sandbox = Scripted::new("", move |spec| {
+            let cookie = header(&spec.headers, "Cookie").unwrap_or_default().to_string();
+            let fields = form_fields(spec.body.as_deref().unwrap_or_default());
+            let has = |name: &str, value: &str| fields.contains(&(name.to_string(), value.to_string()));
+            let token = |value: &str| format!(r#"<form method="post"><input name="__RequestVerificationToken" type="hidden" value="{value}" /><input name="Input.RememberMe" type="hidden" value="false" /></form>"#);
+            match (spec.method.as_str(), spec.path.split('?').next().unwrap_or_default()) {
+                ("GET", "/Identity/Account/Login") => page(200, &[".AspNetCore.Antiforgery.Q=cookieA00; path=/", "Identity.External=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/"], &token("requestA0000")),
+                ("GET", "/Identity/Account/Register") => page(200, &[".AspNetCore.Antiforgery.Q=cookieR00; path=/"], &token("requestR0000")),
+                ("POST", "/Identity/Account/Register") => {
+                    if cookie.contains("cookieR00") && has("__RequestVerificationToken", "requestR0000") && has("Input.Password", &password) && has("Input.ConfirmPassword", &password) {
+                        redirect("/Identity/Account/RegisterConfirmation?email=x%40example.com&returnUrl=%2F", &[])
+                    } else {
+                        page(400, &[], "")
+                    }
+                }
+                ("GET", "/Identity/Account/RegisterConfirmation") => page(200, &[], r#"<a id="confirm-link" href="/Identity/Account/ConfirmEmail?userId=u1&amp;code=c0de&amp;returnUrl=%2F">Click here</a>"#),
+                ("GET", "/Identity/Account/ConfirmEmail") => {
+                    confirmed = spec.path.contains("userId=u1&code=c0de");
+                    page(200, &[], "Thank you for confirming your email.")
+                }
+                ("POST", "/Identity/Account/Login") => {
+                    if confirmed && cookie.contains("cookieA00") && has("__RequestVerificationToken", "requestA0000") && has("Input.RememberMe", "false") && has("Input.Password", &password) {
+                        redirect("/", &[".AspNetCore.Identity.Application=CfDJ8Session; path=/; httponly"])
+                    } else {
+                        page(200, &[], "Invalid login attempt.")
+                    }
+                }
+                ("GET", "/Identity/Account/Manage") if cookie.contains("CfDJ8Session") => page(200, &[], &token("requestM0000")),
+                _ => page(404, &[], ""),
+            }
+        });
+        let field = |name: &str| Field { name: name.to_string(), ty: "String".to_string(), optional: false };
+        let plan = Plan {
+            register: Some(Step { method: "POST".into(), path: "/Identity/Account/Register".into(), fields: vec![field("Input.Email"), field("Input.Password"), field("Input.ConfirmPassword")], ..Step::default() }),
+            login: Step { method: "POST".into(), path: "/Identity/Account/Login".into(), fields: vec![field("Input.Email"), field("Input.Password")], ..Step::default() },
+            operator: "identity-register".into(),
+            token_page: Some("/Identity/Account/Manage".into()),
+            confirm: Some("ConfirmEmail".into()),
+            ..Plan::default()
+        };
+        let signed = sign_in(&mut sandbox, &plan).expect("a session");
+        assert_eq!((signed.operator.as_str(), signed.privileges), ("identity-register", Privilege::Low));
+        assert!(header(&signed.headers, "Cookie").unwrap().contains(".AspNetCore.Identity.Application=CfDJ8Session"));
+        assert_eq!(header(&signed.headers, "RequestVerificationToken"), Some("requestM0000"), "the antiforgery token of the signed-in user");
+        assert_eq!(header(&signed.headers, CSRF_HEADER), Some("requestM0000"));
+        // One login request: a login without a user-name field is not tried again by e-mail.
+        assert_eq!(sandbox.sent.iter().filter(|spec| spec.method == "POST" && spec.path == "/Identity/Account/Login").count(), 1);
+        assert_eq!(plan.operators(), vec!["identity-register".to_string()]);
+        assert!(session_how("identity-register", &plan).contains("ASP.NET Core Identity"));
     }
 }

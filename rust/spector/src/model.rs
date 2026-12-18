@@ -341,7 +341,9 @@ pub struct Exploitation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub privileges: Option<String>,
     /// What changed the outcome, beyond the built-in request: the remedies the verifier applied
-    /// (`sign-in`, `seeded-token`, `written-token`, `re-encode`, `repair-fields`,
+    /// (`sign-in`, the web frameworks' own sign-ins `spring-default-user`,
+    /// `spring-configured-user`, `django-superuser`, `identity-register`, `identity-api`,
+    /// `seeded-token`, `written-token`, `re-encode`, `repair-fields`,
     /// `configuration-switch`) and the kind of change a model suggested (`model-hint`, with
     /// `hint:route`, `hint:method`, `hint:location`, `hint:name`, `hint:siblings`, `hint:setup`).
     /// Structure only: what the engine learns its exploit recipes from.

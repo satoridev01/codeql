@@ -609,6 +609,21 @@ fn run_group_steps(
         }
     }
     let language = options.language.unwrap_or_else(|| crate::language::Language::detect(root));
+    // The sign-in a web framework gives the program (Spring Security's user, a Django
+    // superuser, ASP.NET Core Identity), decided from its source; a password setting its
+    // configuration names without a default is given the run's own password.
+    let program_dir = launch.plan.as_ref().map(|plan| plan.relative_workdir()).unwrap_or_else(|| launch.package_dir.clone());
+    let framework_signin = crate::framework_signin::plan(root, language, &program_dir, &example_env);
+    if let Some((_, settings)) = framework_signin.as_ref().filter(|(_, settings)| !settings.is_empty()) {
+        for (name, value) in settings {
+            example_env.retain(|(known, _)| known != name);
+            example_env.push((name.clone(), value.clone()));
+        }
+        notes.push(format!(
+            "the account settings the program's security configuration names were given this run's values: {}",
+            settings.iter().map(|(name, _)| format!("`{name}`")).collect::<Vec<_>>().join(", ")
+        ));
+    }
     let target = Target {
         language,
         source: work.clone(),
@@ -715,11 +730,15 @@ fn run_group_steps(
     let switches = crate::switches::find(root, &launch.workspace_dir);
     // The exploit recipes learned from earlier verifications, read once per program.
     let learned_book = crate::learned::book();
-    let signin_plan = crate::signin::plan(&crate::routes::Project::load(root)).or_else(|| crate::signin::devise_plan(root)).map(|mut plan| {
-        plan.seeded = !accounts.is_empty();
-        plan.defaults = crate::signin::source_credentials(&crate::util::rust_sources(root, 3000));
-        plan
-    });
+    let signin_plan = framework_signin
+        .map(|(plan, _)| plan)
+        .or_else(|| crate::signin::plan(&crate::routes::Project::load(root)))
+        .or_else(|| crate::signin::devise_plan(root))
+        .map(|mut plan| {
+            plan.seeded = !accounts.is_empty();
+            plan.defaults.extend(crate::signin::source_credentials(&crate::util::rust_sources(root, 3000)));
+            plan
+        });
     if let Some(plan) = &signin_plan {
         progress.debug(format!("sign-in for routes behind authentication: {}", plan.describe()));
     }
@@ -1067,13 +1086,15 @@ fn run_group_steps(
         // A handler that authenticates its caller refuses the attack without a session: the
         // program's own registration and login open one first; so does one of a structure that
         // needed a session elsewhere.
-        if !keyless && (candidate.auth.starts_with("extractor:") || (lessons.wants("sign-in") && signin_plan.is_some())) {
+        let learned_signin = signin_plan.as_ref().is_some_and(|plan| plan.operators().iter().any(|operator| lessons.wants(operator)));
+        if !keyless && (candidate.auth.starts_with("extractor:") || learned_signin) {
             if let Some(plan) = &signin_plan {
                 match session.sign_in(plan) {
                     Ok(()) => {
-                        progress.debug(format!("signed in through {}", plan.describe()));
-                        enabled_by.push("sign-in".to_string());
-                        tried_by.push("sign-in".to_string());
+                        let operator = session.signed_by.clone().unwrap_or_else(|| "sign-in".to_string());
+                        progress.debug(format!("signed in through {} ({operator})", plan.describe()));
+                        enabled_by.push(operator.clone());
+                        tried_by.push(operator);
                     }
                     Err(error) => progress.debug(error),
                 }
@@ -1085,11 +1106,12 @@ fn run_group_steps(
         // the route does not accept.
         if exploitation.outcome == "not-reproduced" && !keyless && session.auth.is_empty() && session.answered_with(&[401, 403]) {
             let mut signed = false;
-            let mut via = "sign-in";
+            let mut via = "sign-in".to_string();
             if let Some(plan) = &signin_plan {
                 match session.sign_in(plan) {
                     Ok(()) => {
-                        progress.debug(format!("answered 401/403: signed in through {} and trying again", plan.describe()));
+                        via = session.signed_by.clone().unwrap_or(via);
+                        progress.debug(format!("answered 401/403: signed in through {} ({via}) and trying again", plan.describe()));
                         signed = true;
                     }
                     Err(error) => progress.debug(error),
@@ -1102,7 +1124,7 @@ fn run_group_steps(
                 session.auth = crate::signin::token_headers();
                 session.privileges = Some(crate::signin::Privilege::High);
                 signed = true;
-                via = "seeded-token";
+                via = "seeded-token".to_string();
             }
             if !signed {
                 // A token the program generated at its first start and wrote for its own
@@ -1113,14 +1135,14 @@ fn run_group_steps(
                     session.privileges = Some(crate::signin::Privilege::High);
                     session.written_token = true;
                     signed = true;
-                    via = "written-token";
+                    via = "written-token".to_string();
                 }
             }
             if signed {
                 let (retried, retried_hit) = exploit::verify(&mut session);
-                tried_by.push(via.to_string());
+                tried_by.push(via.clone());
                 if retried.is_verified() {
-                    enabled_by.push(via.to_string());
+                    enabled_by.push(via.clone());
                 }
                 exploitation = retried;
                 hit = retried_hit;
@@ -1341,9 +1363,8 @@ fn run_group_steps(
         }
         if exploitation.is_verified() && !session.auth.is_empty() {
             if let Some(plan) = &signin_plan {
-                exploitation.how = exploitation.how.take().map(|how| {
-                    format!("{how}; the requests carried the session of an account the verifier registered and signed in with ({})", plan.describe())
-                });
+                let operator = session.signed_by.clone().unwrap_or_else(|| "sign-in".to_string());
+                exploitation.how = exploitation.how.take().map(|how| format!("{how}; the requests carried {}", crate::signin::session_how(&operator, plan)));
             }
         }
         // A route a configuration switch turns on refuses the attack until it is set: once

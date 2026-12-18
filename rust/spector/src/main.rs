@@ -13,6 +13,7 @@ mod codeql;
 mod conventions;
 mod driver;
 mod exploit;
+mod framework_signin;
 mod fix;
 mod go_facts;
 mod hint;

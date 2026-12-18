@@ -318,7 +318,9 @@ with fresh-program reproduction, forged log line, headless-browser script, avail
 loss, forged token, default credentials), the fix proof (patch, replay, benign controls,
 restore, reapply) and the authentication engines (sign-in plans, seeded and written
 tokens, own and fixed headers, forged JWTs, database promotion, default credentials from
-the source, unseeded retries).
+the source, unseeded retries, and the web frameworks' own sign-ins in
+`src/framework_signin.rs`: Spring Security's configured or generated user, a Django
+superuser created with `manage.py`, ASP.NET Core Identity registration).
 
 What each language adds (a profile, per spector's adapter contract):
  1. CodeQL: database creation (`--language`, build mode), the query suite, and the facts

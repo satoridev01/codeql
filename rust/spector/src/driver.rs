@@ -83,7 +83,7 @@ pub fn curl_args(spec: &RequestSpec, base: &str) -> Vec<String> {
     args.push("Expect:".to_string());
     for (key, value) in &spec.headers {
         args.push("-H".to_string());
-        args.push(format!("{key}: {value}"));
+        args.push(format!("{key}: {}", absolute_referer(key, value, base)));
     }
     if let Some(origin) = same_origin(spec, base) {
         args.push("-H".to_string());
@@ -130,11 +130,21 @@ fn same_origin(spec: &RequestSpec, base: &str) -> Option<String> {
     (changes && !set).then(|| base.trim_end_matches('/').to_string())
 }
 
+/// A `Referer` given as a path, made a URL of the program's own (`base`): a form posted from
+/// its own page, which Django's CSRF check over HTTPS requires. Every other header as it is.
+fn absolute_referer(key: &str, value: &str, base: &str) -> String {
+    if key.eq_ignore_ascii_case("referer") && value.starts_with('/') {
+        format!("{}{value}", base.trim_end_matches('/'))
+    } else {
+        value.to_string()
+    }
+}
+
 /// The reproduction a person can paste, with the host left as `TARGET_HOST`.
 pub fn poc_command(spec: &RequestSpec) -> String {
     let mut command = format!("curl -sS -i --path-as-is --globoff -X {}", spec.method);
     for (key, value) in &spec.headers {
-        command.push_str(&format!(" -H {}", util::shell_quote(&format!("{key}: {value}"))));
+        command.push_str(&format!(" -H {}", util::shell_quote(&format!("{key}: {}", absolute_referer(key, value, "http://TARGET_HOST")))));
     }
     if let Some(origin) = same_origin(spec, "http://TARGET_HOST") {
         command.push_str(&format!(" -H {}", util::shell_quote(&format!("Origin: {origin}"))));
@@ -229,6 +239,11 @@ mod tests {
         let args = curl_args(&post, "http://127.0.0.1:8080");
         assert!(args.windows(2).any(|pair| pair[0] == "-H" && pair[1] == "Origin: http://127.0.0.1:8080"), "{args:?}");
         assert!(!curl_args(&RequestSpec::get("/x"), "http://127.0.0.1:8080").iter().any(|arg| arg.starts_with("Origin:")));
+        // A form's own page as its Referer, given as a path.
+        let mut referred = RequestSpec::get("/admin/login/");
+        referred.headers.push(("Referer".to_string(), "/admin/login/".to_string()));
+        assert!(curl_args(&referred, "https://127.0.0.1:8443").contains(&"Referer: https://127.0.0.1:8443/admin/login/".to_string()));
+        assert!(poc_command(&referred).contains("'Referer: http://TARGET_HOST/admin/login/'"), "{}", poc_command(&referred));
         post.headers.push(("Origin".to_string(), "http://elsewhere".to_string()));
         assert_eq!(curl_args(&post, "http://127.0.0.1:8080").iter().filter(|arg| arg.starts_with("Origin:")).count(), 1);
         assert!(over_tls(&poc_command(&{ let mut spec = RequestSpec::get("/a"); spec.method = "POST".into(); spec })).contains("Origin: https://TARGET_HOST"));
