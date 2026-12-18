@@ -10,6 +10,7 @@ pub mod docker;
 pub mod fake;
 pub mod host;
 pub mod local;
+pub mod proxy;
 pub mod scan;
 pub mod services;
 pub mod slots;

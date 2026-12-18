@@ -14,6 +14,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::codeql::EXTRACTOR_TOOLCHAIN;
+use crate::sandbox::proxy;
 use crate::sandbox::slots::{Held, Pool, Slots};
 use crate::sandbox::docker::{cache_volume, docker, docker_owned, ensure_language_image, CARGO_VOLUME, GOMOD_VOLUME, LABEL, PREFIX, QUICK, USER};
 use crate::util;
@@ -96,13 +97,39 @@ impl Scan {
     /// be removed: killing the `docker run` client leaves its container running.
     fn container(&self, step: &Step) -> util::Output {
         let name = self.name(&format!("-{}", step.name));
-        let mut command = vec!["run".to_string(), "--rm".to_string(), "--name".to_string(), name.clone()];
+        // A step with the network downloads: it holds one of the host's download slots while it
+        // runs, and its time limit starts once it has one. Its downloads go through the host's
+        // proxy, looked up when it runs.
+        let download = step.network.then(|| {
+            let held = Slots::host().acquire(Pool::Downloads, 1);
+            self.waited.set(self.waited.get() + held.waited());
+            held
+        });
+        let proxy = if step.network { proxy::for_containers() } else { None };
+        let command = self.command(step, proxy.as_ref());
+        let output = docker_owned(&command, None, step.timeout);
+        if output.timed_out {
+            let _ = docker(&["rm", "-f", "-v", &name], None, QUICK);
+        }
+        drop(download);
+        output
+    }
+
+    /// The `docker run` of a step; one with the network downloads through `proxy`.
+    fn command(&self, step: &Step, proxy: Option<&proxy::Endpoint>) -> Vec<String> {
+        let name = self.name(&format!("-{}", step.name));
+        let mut command = vec!["run".to_string(), "--rm".to_string(), "--name".to_string(), name];
         command.extend(self.labels());
         if let Some(shares) = self.cpu_shares {
             command.extend(["--cpu-shares".to_string(), shares.to_string()]);
         }
+        let mut script = step.script.to_string();
         if step.network {
             command.extend(self.fetch_env.iter().cloned());
+            command.extend(proxy::docker_env(proxy, ""));
+            if let Some(proxy) = proxy {
+                script = format!("{}{script}", proxy.shell_prelude());
+            }
         } else {
             command.extend(["--network".to_string(), "none".to_string()]);
         }
@@ -121,21 +148,9 @@ impl Scan {
             command.push("-v".to_string());
             command.push(mount.clone());
         }
-        command.extend([self.image.clone(), "sh".to_string(), "-c".to_string(), step.script.to_string(), "sh".to_string()]);
+        command.extend([self.image.clone(), "sh".to_string(), "-c".to_string(), script, "sh".to_string()]);
         command.extend(step.args.iter().cloned());
-        // A step with the network downloads: it holds one of the host's download slots while it
-        // runs, and its time limit starts once it has one.
-        let download = step.network.then(|| {
-            let held = Slots::host().acquire(Pool::Downloads, 1);
-            self.waited.set(self.waited.get() + held.waited());
-            held
-        });
-        let output = docker_owned(&command, None, step.timeout);
-        if output.timed_out {
-            let _ = docker(&["rm", "-f", "-v", &name], None, QUICK);
-        }
-        drop(download);
-        output
+        command
     }
 
     fn remove(&self) {
@@ -473,6 +488,47 @@ mod tests {
         assert_eq!(scan.name("-src"), "codeql-scan-src-abc123");
         assert!(scan.labels().contains(&"ci.satori.spector.verify-run=pass_1".to_string()));
         // Nothing was created: dropping it only issues removals that find nothing.
+        std::mem::forget(scan);
+    }
+
+    #[test]
+    fn the_steps_with_the_network_download_through_the_proxy_and_the_others_have_no_network() {
+        let scan = Scan {
+            id: "abc123".to_string(),
+            image: "codeql-poly:0".to_string(),
+            run_label: None,
+            cpu_shares: None,
+            fetch_env: vec!["-e".to_string(), "CARGO_HTTP_TIMEOUT=60".to_string()],
+            ram_work: None,
+            slot: None,
+            waited: Cell::new(Duration::ZERO),
+        };
+        let proxy = proxy::Endpoint { host: "172.17.0.1".to_string(), port: 30_501 };
+        let step = |name, network| Step {
+            name,
+            network,
+            memory: "4g",
+            cpus: 2,
+            mounts: &[],
+            script: "exec codeql database create /work/db",
+            args: &[],
+            timeout: Duration::from_secs(60),
+        };
+        for name in ["fetch", "extract"] {
+            let command = scan.command(&step(name, true), Some(&proxy));
+            for expected in ["HTTPS_PROXY=http://172.17.0.1:30501", "https_proxy=http://172.17.0.1:30501", "CARGO_HTTP_TIMEOUT=60", "bridge"] {
+                assert!(command.iter().any(|arg| arg == expected), "{expected} missing from {command:?}");
+            }
+            assert!(command.iter().any(|arg| arg.starts_with("JAVA_TOOL_OPTIONS=-Dhttp.proxyHost=172.17.0.1")), "{command:?}");
+            let script = &command[command.len() - 2];
+            assert!(script.contains("codeql-spector-maven.xml") && script.ends_with("exec codeql database create /work/db"), "{script}");
+        }
+        let offline = scan.command(&step("analyze", false), Some(&proxy));
+        assert!(offline.windows(2).any(|pair| pair == ["--network", "none"]));
+        assert!(!offline.iter().any(|arg| arg.contains("PROXY") || arg.contains("proxyHost")), "{offline:?}");
+        // No proxy to be had: the step downloads directly, as before.
+        let direct = scan.command(&step("fetch", true), None);
+        assert!(!direct.iter().any(|arg| arg.contains("PROXY") || arg == "none"), "{direct:?}");
         std::mem::forget(scan);
     }
 }

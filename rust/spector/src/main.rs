@@ -87,12 +87,31 @@ enum Commands {
     BaseImage,
     /// Show what this host can and cannot do
     Doctor,
+    /// Run the host's download proxy, through which every download of the containers and clones
+    /// goes within one bandwidth budget (`SPECTOR_DOWNLOAD_KBPS`, 300 KB/s); the first download
+    /// starts it in the background
+    DownloadProxy(DownloadProxyArgs),
     /// Remove what earlier runs left in Docker
     Clean {
         /// Also remove the dependency caches and the base image
         #[arg(long)]
         caches: bool,
     },
+}
+
+#[derive(Args)]
+struct DownloadProxyArgs {
+    /// Make sure the host's proxy runs (starting it in the background) and print where it
+    /// listens, as JSON
+    #[arg(long, conflicts_with_all = ["set_kbps", "stop"])]
+    ensure: bool,
+    /// Change the host's budget, in KB/s for all connections and both directions together (0:
+    /// unlimited); the running proxy takes it within seconds, and it stays until changed again
+    #[arg(long, value_name = "KBPS", conflicts_with = "stop")]
+    set_kbps: Option<u64>,
+    /// Stop the host's proxy (the next download starts another)
+    #[arg(long)]
+    stop: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -332,6 +351,7 @@ fn run() -> ExitCode {
             })
             .map_err(|error| anyhow!(error.message().to_string())),
         Commands::Doctor => Ok(doctor()),
+        Commands::DownloadProxy(args) => download_proxy(&args),
         Commands::Clean { caches } => {
             for removed in sandbox::docker::clean(caches) {
                 println!("removed {removed}");
@@ -672,6 +692,29 @@ fn routes_command(path: &Path) -> Result<u8> {
     Ok(0)
 }
 
+fn download_proxy(args: &DownloadProxyArgs) -> Result<u8> {
+    use sandbox::proxy;
+    if args.ensure {
+        return match proxy::ensure() {
+            Some(state) => {
+                println!("{}", serde_json::to_string(&state)?);
+                Ok(0)
+            }
+            None => Err(anyhow!("the host's download proxy is off or could not be started")),
+        };
+    }
+    if let Some(kbps) = args.set_kbps {
+        proxy::set_kbps(kbps).context("writing the host's budget")?;
+        println!("the host's download budget is {kbps} KB/s{}", if kbps == 0 { " (unlimited)" } else { "" });
+        return Ok(0);
+    }
+    if args.stop {
+        println!("{}", if proxy::stop() { "the host's download proxy was asked to stop" } else { "no download proxy runs on this host" });
+        return Ok(0);
+    }
+    proxy::serve_host()
+}
+
 fn doctor() -> u8 {
     let check = |name: &str, state: Result<String, String>| -> bool {
         match state {
@@ -711,6 +754,7 @@ fn doctor() -> u8 {
         .map(|pool| format!("{} {}/{}", pool.name(), slots.in_use(pool), slots.size(pool)))
         .collect();
     println!("note     slots in use on this host: {}", pools.join(", "));
+    println!("note     download proxy: {}", sandbox::proxy::describe());
     let local = check(
         "local runtime",
         if sandbox::local::disposable() {

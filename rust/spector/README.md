@@ -225,6 +225,9 @@ Environment, as the adapter contract names it:
 | `SPECTOR_CPU_SHARES` | CPU weight of every container (Docker's default is 1024), for a host shared with other work |
 | `SPECTOR_CONTAINERS`, `SPECTOR_AI_CONTAINERS` | The most containers of the adapter running at once on the host, across every process (12), and how many of them are for AI work (2); see "Slots" |
 | `SPECTOR_DOWNLOADS` | The most containers (and online clones) downloading at once on the host (1) |
+| `SPECTOR_DOWNLOAD_KBPS` | The host's bandwidth budget for every download, KB/s for all connections and both directions together (300; `0`: unlimited); see "Download proxy" |
+| `SPECTOR_DOWNLOAD_PROXY=0` | No download proxy: downloads go out directly, outside the budget |
+| `SPECTOR_PROXY_PORT` | The port the download proxy prefers (30000 + uid % 2000) |
 | `SPECTOR_IMAGE_CACHE=1` | Keep the compiled dependencies for the next run of the same dependency set |
 | `SPECTOR_DISPOSABLE=1` | This host may run repository code directly (also implied by `/.dockerenv` and `SATORI_CONTAINER=True`) |
 | `SPECTOR_FIX_RECIPES` | Read-only store of recorded fixes |
@@ -253,6 +256,35 @@ holds a `downloads` slot while it runs, and so does each clone of the online con
 are printed (`waiting for a container slot (deterministic 10/10 in use)`), sent as `waiting` and
 `waited` progress events, and counted by no stage's time limit; `codeql-spector doctor` shows the
 slots in use.
+
+**Download proxy.** One download at full speed fills a slow shared link, so every download also
+goes through one HTTP proxy per host and user, `codeql-spector download-proxy`, within one budget:
+a token bucket of `SPECTOR_DOWNLOAD_KBPS` (300) KB/s that all connections share, both directions
+counted. The first process that needs it starts it in the background (`setsid`; a flock'd
+`~/.cache/codeql-spector/proxy/proxy.lock` held while it serves, where it listens in `state.json`,
+its output in `proxy.log`); the others use it, and a dead one is replaced. It listens on
+`127.0.0.1` and on the default Docker bridge's gateway (`172.17.0.1`), the network every container
+that downloads runs on, never on every address. It takes `CONNECT` tunnels and plain HTTP requests
+with an absolute URI to ports 80 and 443 only; the name is resolved once and refused when any of
+its addresses is loopback, private, link-local, carrier-grade NAT, unique-local, unspecified,
+multicast, reserved or in the sandboxes' own `11.0.0.0/8`, and the connection goes to an address it
+checked. A refusal is logged with the destination and why; a line a minute says what went through
+(`stats.json` keeps the last minute, which `doctor` and the online controller's `resources` events
+show).
+
+The containers that download (a scan's fetch and networked extraction, `cargo fetch`, `go mod
+download`, a plan's fetch, an image build's `RUN` steps through `--build-arg`) are given
+`HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy`, `NO_PROXY`, `npm_config_proxy`,
+`npm_config_https_proxy`, `YARN_HTTP(S)_PROXY`, `CARGO_HTTP_PROXY`, the JVM's
+`-Dhttp(s).proxyHost/Port` in `JAVA_TOOL_OPTIONS` (Gradle, a Maven wrapper) and, since Maven's
+resolver ignores those, `MAVEN_ARGS=-gs <settings with the proxy>` (Maven 3.9 and later); the
+online controller's clones run `git -c http.proxy=…`, and `install-codeql` downloads through it.
+These are settings a tool reads, not a wall: a build script that opens its own connections still
+goes out directly, and images the daemon pulls (`FROM`, `docker pull`) do not pass through it.
+When the proxy cannot be started or a container cannot reach it (checked once per proxy, from a
+container), downloads go out directly with a warning. `download-proxy --set-kbps N` changes the
+budget of the running proxy and the ones after it; `--stop` ends it; `--ensure` starts it and
+prints where it listens.
 
 `codeql-spector clean` removes what a crashed run left in Docker, under either name; `clean
 --caches` also removes the dependency caches and the base image. Do not run it while another

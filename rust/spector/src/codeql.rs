@@ -459,14 +459,13 @@ pub fn install_bundle() -> Result<PathBuf> {
         "https://github.com/github/codeql-action/releases/download/codeql-bundle-v{CODEQL_VERSION}/codeql-bundle-{platform}.{format}"
     );
     eprintln!("codeql-spector: downloading CodeQL {CODEQL_VERSION} ({platform}) from github.com");
-    let downloaded = util::run(
-        Command::new("curl")
-            .args(["--proto", "=https", "--tlsv1.2", "-fsSL", "--retry", "3", "-o"])
-            .arg(&archive)
-            .arg(&url),
-        None,
-        Duration::from_secs(3600),
-    );
+    let mut curl = Command::new("curl");
+    curl.args(["--proto", "=https", "--tlsv1.2", "-fsSL", "--retry", "3", "-o"]).arg(&archive).arg(&url);
+    // Within the host's download budget, as every other download.
+    if let Some(proxy) = crate::sandbox::proxy::ensure() {
+        curl.env("https_proxy", &proxy.host_url).env("HTTPS_PROXY", &proxy.host_url);
+    }
+    let downloaded = util::run(&mut curl, None, Duration::from_secs(3600));
     if !downloaded.ok() {
         bail!("downloading {url} failed:\n{}", downloaded.combined());
     }

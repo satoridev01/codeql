@@ -14,6 +14,7 @@ use crate::driver::{self, RequestSpec, Response};
 use crate::instrument::SINK_LOG_ENV;
 use crate::marker;
 use crate::sandbox::services::{self, Service};
+use crate::sandbox::proxy;
 use crate::sandbox::slots::{Held, Pool, Slots};
 use crate::sandbox::{base_env, listening_ports, Options, Sandbox, StageError, Target};
 use crate::util::{self, Output};
@@ -621,8 +622,14 @@ impl DockerSandbox {
 
     /// Runs a plan's commands at the repository's root in a build container of its stack.
     fn planned(&mut self, stack: &str, script: &str, network: bool, timeout: Duration) -> Output {
-        let name = self.name("build");
-        let mut args = vec!["run".to_string(), "--rm".to_string(), "--name".to_string(), name.clone()];
+        let proxy = download_proxy(network);
+        let args = self.planned_args(stack, script, network, proxy.as_ref());
+        self.run_build(&args, &self.name("build"), network, timeout)
+    }
+
+    /// The `docker run` of `planned`; one that downloads goes through `proxy`.
+    fn planned_args(&self, stack: &str, script: &str, network: bool, proxy: Option<&proxy::Endpoint>) -> Vec<String> {
+        let mut args = vec!["run".to_string(), "--rm".to_string(), "--name".to_string(), self.name("build")];
         args.extend(self.labels());
         args.extend(self.weight());
         if network {
@@ -635,17 +642,20 @@ impl DockerSandbox {
         for (key, value) in self.target.launch.plan.iter().flat_map(|plan| plan.env.iter()) {
             args.extend(["-e".to_string(), format!("{key}={value}")]);
         }
-        let script = format!("mkdir -p \"$HOME\" 2>/dev/null; {script}");
+        // The build runs as a user without a passwd entry: a JVM takes `/root` for its home
+        // (Maven's repository, Gradle's caches) unless told otherwise; a download's JVM is also
+        // told the proxy, in the same variable (Docker keeps the last of two).
+        args.extend(proxy::docker_env(proxy, "-Duser.home=/deps/home"));
+        let prelude = proxy.map(proxy::Endpoint::shell_prelude).unwrap_or_default();
+        let script = format!("{prelude}mkdir -p \"$HOME\" 2>/dev/null; {script}");
         args.extend(
             [
                 "--user", USER, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "4096",
                 "--memory", &self.options.build_memory, "--cpus", &self.options.build_jobs.to_string(),
                 "--tmpfs", "/tmp:rw,exec,nosuid,size=2g,mode=1777",
                 "-e", "HOME=/deps/home", "-e", "CI=1",
-                // The build runs as a user without a passwd entry: a JVM takes `/root` for its
-                // home (Maven's repository, Gradle's caches) unless told otherwise.
                 // The Maven image also names `/root/.m2` in MAVEN_CONFIG, which its launcher creates.
-                "-e", "JAVA_TOOL_OPTIONS=-Duser.home=/deps/home", "-e", "MAVEN_CONFIG=/deps/home/.m2", "-e", "GRADLE_USER_HOME=/deps/home/.gradle",
+                "-e", "MAVEN_CONFIG=/deps/home/.m2", "-e", "GRADLE_USER_HOME=/deps/home/.gradle",
                 "-e", "DOTNET_CLI_HOME=/deps/home", "-e", "NUGET_PACKAGES=/deps/home/.nuget/packages",
                 "-v", &format!("{}:/src", self.name("src")),
                 "-v", &deps,
@@ -656,7 +666,7 @@ impl DockerSandbox {
             .iter()
             .map(|arg| (*arg).to_string()),
         );
-        self.run_build(&args, &name, network, timeout)
+        args
     }
 
     /// Runs a build container (`args`, a whole `docker run --rm --name <name> …`); one that
@@ -700,15 +710,24 @@ impl DockerSandbox {
     /// image: the shared module cache, the build cache in the sandbox's target volume, offline
     /// unless `network`.
     fn go(&mut self, script: &str, network: bool, timeout: Duration) -> Output {
-        let name = self.name("build");
-        let mut args = vec!["run".to_string(), "--rm".to_string(), "--name".to_string(), name.clone()];
+        let proxy = download_proxy(network);
+        let args = self.go_args(script, proxy.as_ref(), network);
+        self.run_build(&args, &self.name("build"), network, timeout)
+    }
+
+    /// The `docker run` of `go`; one that downloads goes through `proxy`.
+    fn go_args(&self, script: &str, proxy: Option<&proxy::Endpoint>, network: bool) -> Vec<String> {
+        let mut args = vec!["run".to_string(), "--rm".to_string(), "--name".to_string(), self.name("build")];
         args.extend(self.labels());
         args.extend(self.weight());
-        if network {
+        let script = if network {
             args.extend(self.options.fetch_env());
+            args.extend(proxy::docker_env(proxy, ""));
+            format!("{}{script}", proxy.map(proxy::Endpoint::shell_prelude).unwrap_or_default())
         } else {
             args.extend(["--network".to_string(), "none".to_string(), "-e".to_string(), "GOPROXY=off".to_string()]);
-        }
+            script.to_string()
+        };
         args.extend(
             [
                 "--user", USER, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "4096",
@@ -721,26 +740,35 @@ impl DockerSandbox {
                 "-v", &format!("{}:/target", self.target_volume()),
                 "-v", &format!("{}:/spector-bin", self.name("bin")),
                 "-w", &self.package_dir("/src"),
-                &self.image, "sh", "-c", script,
+                &self.image, "sh", "-c", &script,
             ]
             .iter()
             .map(|arg| (*arg).to_string()),
         );
-        self.run_build(&args, &name, network, timeout)
+        args
     }
 
     fn cargo(&mut self, script: &str, network: bool, cargo_home_writable: bool, timeout: Duration) -> Output {
+        let proxy = download_proxy(network);
+        let args = self.cargo_args(script, proxy.as_ref(), network, cargo_home_writable);
+        self.run_build(&args, &self.name("build"), network, timeout)
+    }
+
+    /// The `docker run` of `cargo`; one that downloads goes through `proxy`.
+    fn cargo_args(&self, script: &str, proxy: Option<&proxy::Endpoint>, network: bool, cargo_home_writable: bool) -> Vec<String> {
         // Named, so a build that outlives its time limit can be removed: killing the
         // `docker run` client leaves its container compiling.
-        let name = self.name("build");
-        let mut args = vec!["run".to_string(), "--rm".to_string(), "--name".to_string(), name.clone()];
+        let mut args = vec!["run".to_string(), "--rm".to_string(), "--name".to_string(), self.name("build")];
         args.extend(self.labels());
         args.extend(self.weight());
-        if network {
+        let prelude = if network {
             args.extend(self.options.fetch_env());
+            args.extend(proxy::docker_env(proxy, ""));
+            proxy.map(proxy::Endpoint::shell_prelude).unwrap_or_default()
         } else {
             args.extend(["--network".to_string(), "none".to_string()]);
-        }
+            String::new()
+        };
         let cargo_volume = cached(CARGO_VOLUME);
         let cargo_mount = if cargo_home_writable { format!("{cargo_volume}:/cargo-home") } else { format!("{cargo_volume}:/cargo-home:ro") };
         args.extend(
@@ -765,14 +793,14 @@ impl DockerSandbox {
                 // for its extensions (half-precision arithmetic, in machine-learning crates)
                 // do not assemble for the baseline target, and the program only runs here.
                 &format!(
-                    "export RUSTUP_TOOLCHAIN=\"$RUST_VERSION\"; \
+                    "{prelude}export RUSTUP_TOOLCHAIN=\"$RUST_VERSION\"; \
                      case \"$(uname -m)\" in aarch64|arm64) export RUSTFLAGS=\"-C target-cpu=native\";; esac; {script}"
                 ),
             ]
             .iter()
             .map(|arg| (*arg).to_string()),
         );
-        self.run_build(&args, &name, network, timeout)
+        args
     }
 
     fn exec(&self, args: &[&str], stdin: Option<&[u8]>, timeout: Duration) -> Output {
@@ -869,6 +897,17 @@ impl DockerSandbox {
             // The daemon may still be removing it: the teardown asks again.
             self.stale_apps.push(name);
         }
+    }
+}
+
+/// The host's download proxy for a container that downloads (`network`): looked up (and started)
+/// when one runs, so a proxy started again since is found; none when it cannot be used, and the
+/// container downloads directly.
+fn download_proxy(network: bool) -> Option<proxy::Endpoint> {
+    if network {
+        proxy::for_containers()
+    } else {
+        None
     }
 }
 
@@ -1071,8 +1110,13 @@ pub fn ensure_language_image(language: crate::language::Language) -> Result<Stri
 }
 
 pub fn ensure_base_image() -> Result<String, StageError> {
+    ensure_image(&base_image_tag(), "base", &[("Dockerfile", DOCKERFILE), ("marker.rs", MARKER_SOURCE)])
+}
+
+/// The base image's tag, built or not.
+pub fn base_image_tag() -> String {
     let digest = util::sha256_hex(format!("{DOCKERFILE}\0{MARKER_SOURCE}").as_bytes());
-    ensure_image(&format!("{PREFIX}base:{}", &digest[..12]), "base", &[("Dockerfile", DOCKERFILE), ("marker.rs", MARKER_SOURCE)])
+    format!("{PREFIX}base:{}", &digest[..12])
 }
 
 /// Builds the browser image once per content of its Dockerfile.
@@ -1104,14 +1148,27 @@ fn ensure_image(tag: &str, kind: &str, files: &[(&str, &str)]) -> Result<String,
     }
     eprintln!("rustspector: building the sandbox {kind} image {tag} (once)");
     let dockerfile = context.join("Dockerfile");
-    let built = util::run(
-        Command::new("docker")
-            .args(["build", "-t", tag, "--label", &format!("{LABEL}.{kind}=1"), "-f"])
-            .arg(&dockerfile)
-            .arg(&context),
-        None,
-        Duration::from_secs(3600),
-    );
+    let build = |proxy: Option<&proxy::Endpoint>| {
+        util::run(
+            Command::new("docker")
+                .args(["build", "-t", tag, "--label", &format!("{LABEL}.{kind}=1")])
+                .args(proxy.map(proxy::build_args).unwrap_or_default())
+                .arg("-f")
+                .arg(&dockerfile)
+                .arg(&context),
+            None,
+            Duration::from_secs(3600),
+        )
+    };
+    // Its `RUN` steps download through the host's proxy (the images it starts from are pulled by
+    // the daemon, which does not). A build that fails through it is tried once without it: the
+    // proxy is never the reason an image is missing.
+    let proxy = proxy::for_containers();
+    let mut built = build(proxy.as_ref());
+    if !built.ok() && proxy.is_some() {
+        eprintln!("rustspector: the {kind} image did not build through the download proxy; building it once more without");
+        built = build(None);
+    }
     drop(download);
     let _ = std::fs::remove_dir_all(&context);
     if !built.ok() {
@@ -1897,6 +1954,101 @@ mod tests {
         assert!(!was_started(Some("created")));
         assert!(!was_started(Some("")));
         assert!(!was_started(None));
+    }
+
+    /// A sandbox that created nothing in Docker (its drop removes nothing).
+    fn sandbox(plan: Option<crate::build_agent::BuildPlan>) -> DockerSandbox {
+        let launch = crate::project::Launch {
+            package: "app".to_string(),
+            bin: "app".to_string(),
+            package_dir: String::new(),
+            workspace_dir: String::new(),
+            dependency_digest: "0123456789abcdef0123".to_string(),
+            has_lockfile: true,
+            plan,
+        };
+        let target = Target {
+            language: crate::language::Language::Rust,
+            source: std::path::PathBuf::from("/nonexistent"),
+            launch,
+            env: Vec::new(),
+            args: Vec::new(),
+            services: Vec::new(),
+            workdir: None,
+            renders_html: false,
+        };
+        DockerSandbox {
+            id: "0123456789ab".to_string(),
+            image: "codeql-stack-maven:0".to_string(),
+            target,
+            options: Options::default(),
+            port: None,
+            ram_target: None,
+            tls: false,
+            networks_ready: false,
+            source_loaded: false,
+            fetched: false,
+            has_public_network: false,
+            services: Vec::new(),
+            writable: Vec::new(),
+            browser_started: false,
+            files_started: false,
+            app_generation: 0,
+            stale_apps: Vec::new(),
+            marker_name: "codeql-marker-0123456789ab".to_string(),
+            callback_host: None,
+            notes: Vec::new(),
+            slots: None,
+            model_fix: false,
+            slot_wait: Duration::ZERO,
+        }
+    }
+
+    /// The value of the last `-e NAME=…` of a `docker run` (the one Docker keeps).
+    fn env_of<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+        let prefix = format!("{name}=");
+        args.windows(2).filter(|pair| pair[0] == "-e").filter_map(|pair| pair[1].strip_prefix(prefix.as_str())).last()
+    }
+
+    #[test]
+    fn the_downloads_of_a_build_go_through_the_proxy_and_its_compilation_has_no_network() {
+        let plan = crate::build_agent::BuildPlan {
+            stack: "maven".to_string(),
+            fetch: vec!["mvn -B -q dependency:go-offline".to_string()],
+            build: Vec::new(),
+            start: "java -jar target/app.jar".to_string(),
+            env: Default::default(),
+            workdir: ".".to_string(),
+            by_convention: false,
+            learned: false,
+        };
+        let planned = sandbox(Some(plan));
+        let proxy = proxy::Endpoint { host: "172.17.0.1".to_string(), port: 30_501 };
+        let fetch = planned.planned_args("maven", "mvn -B -q dependency:go-offline", true, Some(&proxy));
+        assert_eq!(env_of(&fetch, "HTTPS_PROXY"), Some("http://172.17.0.1:30501"));
+        assert_eq!(env_of(&fetch, "MAVEN_ARGS"), Some("-gs /tmp/codeql-spector-maven.xml"));
+        // The JVM keeps its home and learns the proxy, in the one variable Docker keeps.
+        let java = env_of(&fetch, "JAVA_TOOL_OPTIONS").unwrap();
+        assert!(java.starts_with("-Duser.home=/deps/home ") && java.contains("-Dhttps.proxyHost=172.17.0.1 -Dhttps.proxyPort=30501"), "{java}");
+        let script = fetch.last().unwrap();
+        assert!(script.starts_with("printf ") && script.contains("> /tmp/codeql-spector-maven.xml") && script.ends_with("mvn -B -q dependency:go-offline"), "{script}");
+        let build = planned.planned_args("maven", "mvn -B -o -q package", false, None);
+        assert!(build.windows(2).any(|pair| pair == ["--network", "none"]));
+        assert_eq!(env_of(&build, "JAVA_TOOL_OPTIONS"), Some("-Duser.home=/deps/home"));
+        assert_eq!(env_of(&build, "HTTPS_PROXY"), None);
+
+        let rust = sandbox(None);
+        let fetch = rust.cargo_args("cargo fetch --locked", Some(&proxy), true, true);
+        assert_eq!(env_of(&fetch, "CARGO_HTTP_PROXY"), Some("http://172.17.0.1:30501"));
+        assert_eq!(env_of(&fetch, "https_proxy"), Some("http://172.17.0.1:30501"));
+        assert!(fetch.last().unwrap().ends_with("cargo fetch --locked"));
+        let build = rust.cargo_args("cargo build --offline", Some(&proxy), false, false);
+        assert!(!build.iter().any(|arg| arg.contains("PROXY")), "a build that does not download is not given it: {build:?}");
+        let go = rust.go_args("go mod download", Some(&proxy), true);
+        assert_eq!(env_of(&go, "HTTPS_PROXY"), Some("http://172.17.0.1:30501"));
+        // Without a proxy, a fetch downloads directly, as it did.
+        let direct = rust.go_args("go mod download", None, true);
+        assert!(!direct.iter().any(|arg| arg.contains("PROXY") || arg == "none"), "{direct:?}");
     }
 
     #[test]
