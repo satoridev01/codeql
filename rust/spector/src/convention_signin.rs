@@ -607,6 +607,43 @@ pub fn plan(root: &Path, language: Language) -> Option<Plan> {
             }
         }
     }
+    if language == Language::Ruby {
+        // Rails declares an account's routes without their paths: `resources :sessions` and
+        // `resources :users` route `POST /sessions` and `POST /users` to the controllers' `create`.
+        for (file, text) in &sources {
+            if !(file.starts_with("app/controllers/") && file.ends_with("_controller.rb")) {
+                continue;
+            }
+            let lines: Vec<&str> = text.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                if line.trim_start() != "def create" && !line.trim_start().starts_with("def create ") && !line.trim_start().starts_with("def create(") {
+                    continue;
+                }
+                let Some((method, path)) = crate::conventions::route(root, file, index + 1) else { continue };
+                let Some(kind) = kind_of(path.trim_start_matches('/')) else { continue };
+                if !(method == "POST" || method == "ANY") || path.contains(['{', '<', '*']) || path.split('/').any(|segment| segment.starts_with(':')) || seen.contains(&path) {
+                    continue;
+                }
+                // The action and the methods it calls in its controller (`user_params`, where
+                // strong parameters name the fields).
+                let mut handler = handler_window(&lines, index);
+                for (at, other) in lines.iter().enumerate() {
+                    let name = other.trim_start().strip_prefix("def ").map(|rest| rest.split(['(', ' ']).next().unwrap_or_default()).unwrap_or_default();
+                    if !name.is_empty() && name != "create" && handler.contains(name) {
+                        handler.push('\n');
+                        handler.push_str(&handler_window(&lines, at));
+                    }
+                }
+                let (fields, json) = handler_fields(&handler, &sources, language);
+                if !fields.iter().any(|field| crate::signin::credential(&field.name) == Some("password")) {
+                    continue;
+                }
+                seen.push(path.clone());
+                let step = Step { method: "POST".to_string(), path: path.clone(), json: json.unwrap_or(false), fields, untyped: false, ..Step::default() };
+                found.push((kind, rank(kind, &path), step));
+            }
+        }
+    }
     let best = |wanted: Kind| found.iter().filter(|(kind, _, _)| *kind == wanted).min_by_key(|(_, rank, _)| *rank).map(|(_, _, step)| step.clone());
     let login = best(Kind::Login)?;
     let register = best(Kind::Register).filter(|step| step.path != login.path);
@@ -625,6 +662,24 @@ mod tests {
 
     fn names(step: &Step) -> Vec<&str> {
         step.fields.iter().map(|field| field.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_rails_program_registers_and_signs_in_through_its_resources() {
+        // railsgoat: `resources :sessions` and `resources :users`; the fields come from the
+        // actions and the strong parameters they call.
+        let root = crate::util::temp_dir("spector-convention-rails").unwrap();
+        write(&root, "Gemfile", "gem 'rails'\n");
+        write(&root, "config/routes.rb", "Rails.application.routes.draw do\n  get \"login\" => \"sessions#new\"\n  resources :sessions\n  resources :users\nend\n");
+        write(&root, "app/controllers/sessions_controller.rb", "class SessionsController < ApplicationController\n  def create\n    user = User.authenticate(params[:email], params[:password])\n    session[:user_id] = user.id\n  end\nend\n");
+        write(&root, "app/controllers/users_controller.rb", "class UsersController < ApplicationController\n  def create\n    user = User.new(user_params)\n    user.save\n  end\n\n  private\n\n  def user_params\n    params.require(:user).permit(:email, :first_name, :password, :password_confirmation)\n  end\nend\n");
+        let plan = plan(&root, Language::Ruby).expect("a register-then-login plan");
+        assert_eq!(plan.login.path, "/sessions");
+        assert_eq!(names(&plan.login), vec!["email", "password"]);
+        let register = plan.register.as_ref().expect("the registration");
+        assert_eq!(register.path, "/users");
+        assert!(names(register).contains(&"user[password]") && names(register).contains(&"user[email]"), "{:?}", names(register));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
