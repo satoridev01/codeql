@@ -270,6 +270,9 @@ class ScreenTests(unittest.TestCase):
         root = self.tree({"README.md": "# Shop\nThis app is intentionally vulnerable, for workshops.\n"})
         self.assertIn("README.md", screen.intentionally_vulnerable(root, "o/shop") or "")
         self.assertIsNotNone(screen.intentionally_vulnerable(self.tree({}), "o/sql-injection-demo"))
+        # An account that publishes vulnerable targets: its projects are its labs.
+        self.assertIn("owner", screen.intentionally_vulnerable(self.tree({}), "Afrika-Vuln-Lab/go-web-shopvault") or "")
+        self.assertIsNone(screen.intentionally_vulnerable(self.tree({}), "vulncheck/scanner"))
         self.assertIsNone(screen.intentionally_vulnerable(self.tree({"README.md": "# Shop\nA shop.\n"}), "o/shop", "An API"))
 
 

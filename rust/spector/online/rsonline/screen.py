@@ -414,9 +414,12 @@ def skip_reason(found: Screen) -> Optional[str]:
 def intentionally_vulnerable(root: Path, repository: str = "", description: str = "") -> Optional[str]:
     """Why the project is vulnerable on purpose: its name, its description, or what its
     root README or security policy says. `None` otherwise."""
-    name = repository.rsplit("/", 1)[-1]
+    owner, _, name = repository.rpartition("/")
     if name and _DELIBERATE_NAME.search(name):
         return "its name %r presents it as a vulnerable target" % name
+    # An account that publishes vulnerable targets (`…-Vuln-Lab`, `dvwa`): its projects are its labs.
+    if owner and _DELIBERATE_NAME.search(owner):
+        return "its owner %r presents its projects as vulnerable targets" % owner
     said = _DELIBERATE.search(description or "")
     if said:
         return "its description says %r" % said.group(0)
