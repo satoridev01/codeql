@@ -733,6 +733,12 @@ pub struct Promotion {
 }
 
 impl Promotion {
+    /// Whether it changed a service's database, which outlives the program's restarts (a SQLite
+    /// file is the program's own, fresh at each start).
+    pub fn in_service(&self) -> bool {
+        self.steps.iter().any(|step| matches!(step.database, Database::Service(_)))
+    }
+
     /// What it made of the account, for a finding's `how`: "promoted in the program's
     /// PostgreSQL database to role `Chef`".
     pub fn describe(&self) -> String {
@@ -862,6 +868,15 @@ pub fn apply(sandbox: &mut dyn Sandbox, promotion: &Promotion) -> Result<Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_promotion_in_a_service_outlives_the_program() {
+        let step = |database: Database| Step { database, statement: String::new(), what: String::new() };
+        let file = Promotion { role: None, steps: vec![step(Database::Sqlite("/app/db.sqlite3".into()))] };
+        assert!(!file.in_service(), "a SQLite file is fresh at each start");
+        let service = Promotion { role: Some("Chef".into()), steps: vec![step(Database::Service(crate::sandbox::services::Service::Postgres))] };
+        assert!(service.in_service());
+    }
 
     fn statements(tables: &[Table]) -> Vec<(String, String)> {
         attempts(tables, Dialect::Sqlite).into_iter().next().map(|planned| planned.statements).unwrap_or_default()

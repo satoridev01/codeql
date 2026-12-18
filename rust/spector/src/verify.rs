@@ -1040,6 +1040,9 @@ fn run_group_steps(
     let mut signin_asked = false;
     // The reserve's candidates attacked, and whether one verified (the reserve then stops).
     let mut reserve_attacked = 0;
+    // Whether a candidate promoted the accounts in a service's database (it outlives restarts):
+    // every later session of theirs carries an administrator's privileges, and says so.
+    let mut service_promoted = false;
     let mut reserve_verified = false;
     // What the program's own pages link to, read once per program (and once more with a session).
     let mut crawls: Crawls = BTreeMap::new();
@@ -1480,6 +1483,7 @@ fn run_group_steps(
         let mut session = Session::new(sandbox.as_mut(), candidate, progress, "original");
         session.root = Some(root.to_path_buf());
         session.plan = signin_plan.clone();
+        session.promoted_before = service_promoted;
         // A hard-coded signing key is attacked without credentials: no remedy signs in for it.
         let keyless = exploit::family_of(candidate) == Ok(crate::classes::Family::Credential);
         // An MCP tool is called within a session the server hands out.
@@ -1778,6 +1782,7 @@ fn run_group_steps(
                 }
                 Err(reason) => progress.debug(format!("answered 403 to a signed-in account; no promotion: {reason}")),
             }
+            service_promoted |= session.promoted.as_ref().is_some_and(crate::promote::Promotion::in_service);
         }
         // The program's own password and token settings were seeded so its first account could
         // sign in; for a program that runs without them by default, they also switch on an
