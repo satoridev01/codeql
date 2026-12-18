@@ -48,6 +48,16 @@ impl Sources<'_> {
         let text = self.text(&location.file)?;
         sarif::snippet(text, location).map(|snippet| snippet.split_whitespace().collect::<Vec<_>>().join(" "))
     }
+
+    /// The rest of the line after `location`: what reads a key of a collection the source is.
+    fn after(&mut self, location: &Location) -> Option<String> {
+        if !location.in_source_root {
+            return None;
+        }
+        let text = self.text(&location.file)?;
+        let line = text.split('\n').nth(location.end_line.max(location.line).checked_sub(1)?)?;
+        Some(line[sarif::utf16_offset(line, location.end_col).min(line.len())..].to_string())
+    }
 }
 
 /// What the fact queries said about one position.
@@ -360,7 +370,35 @@ fn candidate(
                 Some((step, text, location)) => (step, text, location),
                 None => (first, first_text.clone(), request_accessor(&first_text).unwrap_or(InputLocation::Query)),
             };
-            let guess = request_input_name(&expr);
+            let mut guess = request_input_name(&expr);
+            // `req.query[name]`: a collection indexed by a variable, which the source holds itself.
+            let indexed = expr.rsplit_once('[').and_then(|(collection, rest)| {
+                let collection = request_input_name(collection);
+                COLLECTIONS.contains(&collection.as_str()).then(|| key_after(&format!("[{rest}")))?
+            });
+            let read = if COLLECTIONS.contains(&guess.as_str()) {
+                // The source is the collection (Ruby's `params`, `req.query`): the key is read
+                // right after it on the line (`params[:name]`, `req.query.name`).
+                sources.after(&step.location).as_deref().and_then(key_after)
+            } else {
+                indexed
+            };
+            {
+                match read {
+                    Some((key, true)) => guess = key,
+                    Some((variable, false)) => {
+                        // A helper reading the key it was given (`req.query[name]` in
+                        // `param(req, name)`): the literal is at the call, a later step.
+                        let called = steps
+                            .iter()
+                            .skip_while(|later| !std::ptr::eq(*later, step))
+                            .skip(1)
+                            .find_map(|later| call_literal(&sources.snippet(&later.location)?));
+                        guess = called.unwrap_or(variable);
+                    }
+                    None => {}
+                }
+            }
             entry = Entry { kind: "request".to_string(), ..Entry::default() };
             input = Some(InputPlan { location, names: vec![guess.clone()], position: None, siblings: Vec::new(), encoding: None, prefix: None });
             Source {
@@ -700,6 +738,64 @@ fn request_accessor(text: &str) -> Option<InputLocation> {
     } else {
         None
     }
+}
+
+/// Names of a request's whole collections of inputs: a source that is one of them names no input.
+const COLLECTIONS: &[&str] = &[
+    "params", "args", "form", "query", "body", "json", "values", "data", "GET", "POST", "Query", "Form", "request", "req", "q",
+];
+
+/// The key read from a collection by the text that follows it: `[:name]`, `["name"]`,
+/// `.fetch(:name)`, `.get("name")`, `("name")`, or a property (`.name`); with whether it is
+/// written out (a string, a symbol, a property) rather than held by a variable.
+fn key_after(rest: &str) -> Option<(String, bool)> {
+    let rest = rest.trim_start();
+    let clean = |text: &str| -> Option<(String, bool)> {
+        let text = text.trim();
+        let literal = text.starts_with([':', '"', '\'', '`']);
+        let key = text.trim_start_matches(':').trim_matches(['"', '\'', '`']);
+        (!key.is_empty() && key.len() <= 60 && key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .then(|| (key.to_string(), literal))
+    };
+    let first_argument = |text: &str, close: char| -> Option<(String, bool)> { clean(text.split([close, ',']).next()?) };
+    if let Some(inner) = rest.strip_prefix('[') {
+        return first_argument(inner, ']');
+    }
+    if let Some(inner) = rest.strip_prefix('(') {
+        return first_argument(inner, ')');
+    }
+    let property = rest.strip_prefix('.').or_else(|| rest.strip_prefix("?."))?;
+    let word: String = property.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    let after = property[word.len()..].trim_start();
+    match word.as_str() {
+        "get" | "fetch" | "getlist" | "dig" | "require" | "permit" | "getParameter" | "get_argument" | "param" => {
+            first_argument(after.strip_prefix('(').or_else(|| after.strip_prefix(' '))?, ')')
+        }
+        "" | "to_s" | "to_i" | "to_h" | "to_unsafe_h" | "keys" | "items" | "each" | "length" | "size" | "toString" => None,
+        _ => Some((word, true)),
+    }
+}
+
+/// The first non-empty string written as an argument of `text` when `text` is a call
+/// (`param(req, "host")`): the key a helper is given.
+fn call_literal(text: &str) -> Option<String> {
+    let text = text.trim();
+    let (callee, arguments) = text.split_once('(')?;
+    if callee.is_empty() || !callee.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$')) {
+        return None;
+    }
+    let mut rest = arguments;
+    while let Some(start) = rest.find(['"', '\'', '`']) {
+        let mark = rest[start..].chars().next()?;
+        let body = &rest[start + 1..];
+        let end = body.find(mark)?;
+        let literal = &body[..end];
+        if !literal.is_empty() && literal.len() <= 60 && literal.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+            return Some(literal.to_string());
+        }
+        rest = &body[end + 1..];
+    }
+    None
 }
 
 fn request_input_name(expr: &str) -> String {
@@ -1311,6 +1407,25 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         fingerprints.dedup();
         assert_eq!(fingerprints.len(), 11, "every finding has its own fingerprint");
         assert!(candidates.iter().all(|candidate| !candidate.trace.is_empty() && candidate.title.contains(" reaches ")));
+    }
+
+    #[test]
+    fn the_key_read_from_a_whole_collection_follows_it_on_the_line() {
+        let key = |rest: &str| key_after(rest).map(|(key, literal)| format!("{key}{}", if literal { "" } else { " (variable)" }));
+        assert_eq!(key("[:name].to_s))").as_deref(), Some("name"));
+        assert_eq!(key("[\"file\"]").as_deref(), Some("file"));
+        assert_eq!(key(".fetch(:path, nil)").as_deref(), Some("path"));
+        assert_eq!(key(".get('url')").as_deref(), Some("url"));
+        assert_eq!(key(".name);").as_deref(), Some("name"));
+        assert_eq!(key("?.host)").as_deref(), Some("host"));
+        assert_eq!(key("[name];").as_deref(), Some("name (variable)"));
+        assert_eq!(call_literal("param(req, \"host\")").as_deref(), Some("host"));
+        assert_eq!(call_literal("value === undefined ? \"\" : String(value)"), None);
+        assert_eq!(call_literal("getParam(req, '', 'file')").as_deref(), Some("file"));
+        assert_eq!(call_literal("value"), None);
+        assert_eq!(key_after(".to_s"), None);
+        assert_eq!(key_after(")"), None);
+        assert!(COLLECTIONS.contains(&request_input_name("params").as_str()));
     }
 
     #[test]
