@@ -88,6 +88,9 @@ def parser() -> argparse.ArgumentParser:
     stages.add_argument("--packs", default=os.environ.get("RUSTSPECTOR_PACKS"), help="query packs built with scripts/build-packs.sh (RUSTSPECTOR_PACKS)")
     stages.add_argument("--min-severity", default="medium", choices=SEVERITIES, help="leave out findings below this (default %(default)s)")
     stages.add_argument("--max-candidates", type=int, default=6, help="findings driven per repository (default %(default)s)")
+    stages.add_argument("--no-reserve", action="store_true",
+                        help="do not attack a program that verified none of the findings driven with more of them, over the budget "
+                             "and without a model, in the first half of the verify time")
     stages.add_argument("--codeql-query-test", action="store_true",
                         help="state that this run tests CodeQL's OSI-licensed queries against applications that are vulnerable on purpose, "
                              "which the CodeQL terms allow on a codebase without an OSI-approved license; the reports record the statement")
@@ -150,7 +153,7 @@ def options_from(args: argparse.Namespace) -> Options:
         clone_workers=max(1, args.parallel_clone), pool=args.pool,
         clone_timeout=args.clone_timeout, static_timeout=args.static_timeout, verify_timeout=args.verify_timeout,
         build_timeout=args.build_timeout, start_timeout=args.verify_startup_timeout, probe_budget=args.probe_budget,
-        max_candidates=args.max_candidates, fix=not args.no_fix, fix_attempts=args.fix_attempts,
+        max_candidates=args.max_candidates, reserve=not args.no_reserve, fix=not args.no_fix, fix_attempts=args.fix_attempts,
         fix_timeout=args.fix_timeout, fix_model=args.fix_model, peer_review=not args.no_peer_review,
         recipe_book=args.recipe_book,
         review_model=args.peer_review_model, review_effort=args.peer_review_reasoning,

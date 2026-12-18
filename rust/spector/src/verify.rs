@@ -50,6 +50,10 @@ pub struct VerifyOptions {
     pub until_first: bool,
     pub fix: Option<FixOptions>,
     pub sandbox: SandboxOptions,
+    /// The instant after which no candidate of the reserve starts (`--reserve-until`): the
+    /// candidates over the budget that a program which verified none of the budget's is attacked
+    /// with, without a model. `None`: no reserve.
+    pub reserve_until: Option<Instant>,
 }
 
 /// The runtime could not be provided and `strict` was requested.
@@ -69,7 +73,27 @@ struct Verdict {
     fix: Option<Fix>,
 }
 
+/// Makes the sandbox a group's program runs in, in the runtime chosen for the host.
+type Sandboxes<'a> = &'a dyn Fn(Runtime, Target) -> Result<Box<dyn Sandbox>, StageError>;
+
 pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progress: &Progress) -> Result<Report> {
+    let sandboxes = |runtime: Runtime, target: Target| match runtime {
+        Runtime::Local => LocalSandbox::new(target, options.sandbox.clone()).map(|sandbox| Box::new(sandbox) as Box<dyn Sandbox>),
+        _ => DockerSandbox::new(target, options.sandbox.clone()).map(|sandbox| Box::new(sandbox) as Box<dyn Sandbox>),
+    };
+    verify_with(root, file, options, progress, &|| choose_runtime(options), &sandboxes)
+}
+
+/// `verify`, with the runtime `runtime` chooses (asked once a candidate can be driven) and the
+/// sandboxes `sandboxes` makes in it.
+fn verify_with(
+    root: &Path,
+    file: &CandidateFile,
+    options: &VerifyOptions,
+    progress: &Progress,
+    runtime: &dyn Fn() -> Result<Runtime, String>,
+    sandboxes: Sandboxes,
+) -> Result<Report> {
     let mut verdicts: BTreeMap<usize, Verdict> = BTreeMap::new();
     let mut notes = file.notes.clone();
 
@@ -154,6 +178,14 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
             over.push(index);
         }
     }
+    // The candidates over the budget wait in a reserve, in their rank (the groups' firsts before
+    // their other candidates): a program that verified none of the budget's is attacked with them,
+    // without a model, while the engine's time allows (`run_group_steps`). Those it does not reach
+    // stay as they were, not attempted for the budget.
+    let reserve: Vec<usize> = match options.reserve_until {
+        Some(_) => over.iter().take(MAX_RESERVE).copied().collect(),
+        None => Vec::new(),
+    };
     for index in over {
         verdicts.insert(
             index,
@@ -172,42 +204,66 @@ pub fn verify(root: &Path, file: &CandidateFile, options: &VerifyOptions, progre
     let mut started_build = None;
     let mut worked = crate::learned::Worked::default();
     if !drivable.is_empty() {
-        match choose_runtime(options) {
+        match runtime() {
             Ok(runtime) => {
                 let workspace = Workspace::load(root);
                 // Candidates are grouped by the program that runs their code, so each
                 // program is built once.
-                let mut groups: Vec<(Launch, Vec<usize>)> = Vec::new();
+                let mut groups: Vec<(Launch, Vec<usize>, Vec<usize>)> = Vec::new();
                 // The files a build agent's plan must serve, for a language without recipes.
                 let mut sink_files: Vec<String> = drivable.iter().map(|index| file.candidates[*index].sink.file.clone()).collect();
                 sink_files.sort();
                 sink_files.dedup();
+                let language = options.language.unwrap_or_else(|| crate::language::Language::detect(root));
+                let launch_of = |candidate: &Candidate| match language {
+                    crate::language::Language::Go => crate::project::go_launch_for(root, &candidate.sink.file),
+                    crate::language::Language::Rust => workspace.launch_for(root, &candidate.sink.file),
+                    other => planned_launch(root, other, &sink_files, repository_of(file), options),
+                };
                 for index in drivable {
-                    let candidate = &file.candidates[index];
-                    let found = match options.language.unwrap_or_else(|| crate::language::Language::detect(root)) {
-                        crate::language::Language::Go => crate::project::go_launch_for(root, &candidate.sink.file),
-                        crate::language::Language::Rust => workspace.launch_for(root, &candidate.sink.file),
-                        other => planned_launch(root, other, &sink_files, repository_of(file), options),
-                    };
-                    match found {
-                        Ok(launch) => match groups.iter_mut().find(|(known, _)| *known == launch) {
-                            Some((_, members)) => members.push(index),
-                            None => groups.push((launch, vec![index])),
+                    match launch_of(&file.candidates[index]) {
+                        Ok(launch) => match groups.iter_mut().find(|(known, _, _)| *known == launch) {
+                            Some((_, members, _)) => members.push(index),
+                            None => groups.push((launch, vec![index], Vec::new())),
                         },
                         Err(reason) => {
                             verdicts.insert(index, Verdict { exploitation: Exploitation::skipped(reason), fix: None });
                         }
                     }
                 }
+                // A reserve candidate waits with the program that runs its code when the budget's
+                // candidates build that program: none is built or started for the reserve alone (a
+                // planned program's launch is the one already planned, asked of no model again).
+                for index in reserve {
+                    if let Ok(launch) = launch_of(&file.candidates[index]) {
+                        if let Some((_, _, waiting)) = groups.iter_mut().find(|(known, _, _)| *known == launch) {
+                            waiting.push(index);
+                        }
+                    }
+                }
                 let mut stop = false;
-                for (launch, members) in groups {
+                for (launch, members, waiting) in groups {
                     if stop {
                         for index in members {
                             verdicts.insert(index, Verdict { exploitation: not_attempted_after_first(), fix: None });
                         }
                         continue;
                     }
-                    let group = run_group(root, file, &launch, &members, &same_vulnerability, runtime, options, progress, &mut notes, &mut started_build, &mut worked);
+                    let group = run_group(
+                        root,
+                        file,
+                        &launch,
+                        &members,
+                        &waiting,
+                        &same_vulnerability,
+                        runtime,
+                        sandboxes,
+                        options,
+                        progress,
+                        &mut notes,
+                        &mut started_build,
+                        &mut worked,
+                    );
                     stop = options.until_first && group.values().any(|verdict| verdict.exploitation.is_verified());
                     verdicts.extend(group);
                 }
@@ -419,14 +475,18 @@ fn choose_runtime(options: &VerifyOptions) -> Result<Runtime, String> {
 /// group's run worked out goes to `worked`, for the books: the remedies its program listened
 /// with, the request shapes that verified findings and the sign-in flows that opened sessions
 /// (whose own ledger steps, `learned-request` and `learned-signin`, each attack enters).
+/// `reserve` are candidates over the budget that wait for this program (`run_group_steps`): only
+/// those it reaches have a verdict here, and each it attacks says `reserve` in its ledger.
 #[allow(clippy::too_many_arguments)]
 fn run_group(
     root: &Path,
     file: &CandidateFile,
     launch: &Launch,
     members: &[usize],
+    reserve: &[usize],
     groups: &BTreeMap<usize, usize>,
     runtime: Runtime,
+    sandboxes: Sandboxes,
     options: &VerifyOptions,
     progress: &Progress,
     notes: &mut Vec<String>,
@@ -435,12 +495,13 @@ fn run_group(
 ) -> BTreeMap<usize, Verdict> {
     let mut steps: BTreeMap<usize, Vec<&'static str>> = BTreeMap::new();
     if launch.plan.is_some() {
-        for index in members {
+        for index in members.iter().chain(reserve) {
             steps.entry(*index).or_default().push("build-agent");
         }
     }
     let mut listened: Option<crate::build_agent::BuildPlan> = None;
-    let mut verdicts = run_group_steps(root, file, launch, members, groups, runtime, options, progress, notes, &mut steps, &mut listened, worked);
+    let mut verdicts =
+        run_group_steps(root, file, launch, members, reserve, groups, runtime, sandboxes, options, progress, notes, &mut steps, &mut listened, worked);
     if started_build.is_none() && listened.is_some() {
         let language = options.language.unwrap_or_else(|| crate::language::Language::detect(root));
         *started_build = crate::learned::started_build(launch.plan.as_ref(), listened.as_ref(), language.codeql(), crate::learned::manifests(root));
@@ -459,14 +520,23 @@ fn run_group(
     verdicts
 }
 
+/// The reserve (`reserve`, in rank order) opens when the budget's candidates (`members`) are done
+/// on a program that listened and none of them verified, before anything else of the group, and
+/// it attacks one candidate after the other while the engine's time is before
+/// `options.reserve_until`, until one verifies (whose fix runs as any verified finding's). A
+/// reserve candidate asks no model: no request, request shape, start suggestion, plan or marker
+/// of a model, and no new build; the conventions, the request book, the routes the source
+/// declares and the built-in remedies are its own. Its marker is in the build with the others'.
 #[allow(clippy::too_many_arguments)]
 fn run_group_steps(
     root: &Path,
     file: &CandidateFile,
     launch: &Launch,
     members: &[usize],
+    reserve: &[usize],
     groups: &BTreeMap<usize, usize>,
     runtime: Runtime,
+    sandboxes: Sandboxes,
     options: &VerifyOptions,
     progress: &Progress,
     notes: &mut Vec<String>,
@@ -505,18 +575,26 @@ fn run_group_steps(
         }
     }
 
-    // Sink markers, one per candidate, grouped by file.
+    // Sink markers, one per candidate, grouped by file; the reserve's too, placed by rules only.
     let mut by_file: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for index in members {
+    for index in members.iter().chain(reserve) {
         by_file.entry(file.candidates[*index].sink.file.clone()).or_default().push(*index);
     }
+    let reserved = |id: &str| reserve.iter().any(|index| file.candidates[*index].fingerprint == id);
     // file -> (pristine text, instrumented text)
     let mut texts: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut active: Vec<usize> = Vec::new();
+    // Why a reserve candidate's marker could not be placed: its verdict once the reserve reaches it.
+    let mut unplaced: BTreeMap<usize, String> = BTreeMap::new();
     for (path, indexes) in &by_file {
         let Ok(pristine) = std::fs::read_to_string(work.join(path)) else {
             for index in indexes {
-                verdicts.insert(*index, Verdict { exploitation: Exploitation::skipped(format!("`{path}` could not be read")), fix: None });
+                let reason = format!("`{path}` could not be read");
+                if reserve.contains(index) {
+                    unplaced.insert(*index, reason);
+                } else {
+                    verdicts.insert(*index, Verdict { exploitation: Exploitation::skipped(reason), fix: None });
+                }
             }
             continue;
         };
@@ -532,9 +610,11 @@ fn run_group_steps(
         } else if path.ends_with(".rs") {
             instrument::instrument(&pristine, &sites)
         } else if let Some(lang) = crate::instrument_lines::Lang::of_path(path) {
-            // Rules place what they can find for sure; a model, the rest, on the marked text.
+            // Rules place what they can find for sure; a model, the rest, on the marked text (not
+            // a reserve candidate's).
             let mut marked = crate::instrument_lines::instrument(&pristine, &sites, lang);
-            let refused: Vec<SinkSite> = sites.iter().filter(|site| marked.failed.iter().any(|(id, _)| id == &site.id)).cloned().collect();
+            let refused: Vec<SinkSite> =
+                sites.iter().filter(|site| marked.failed.iter().any(|(id, _)| id == &site.id) && !reserved(&site.id)).cloned().collect();
             if let (false, Some(model)) = (refused.is_empty(), options.fix.as_ref().filter(|fix| fix.llm)) {
                 for index in indexes.iter().filter(|index| refused.iter().any(|site| site.id == file.candidates[**index].fingerprint)) {
                     steps.entry(*index).or_default().push("model-marker");
@@ -548,20 +628,25 @@ fn run_group_steps(
             }
             marked
         } else {
-            // A language without rules of its own: a model inserts the markers.
-            match options.fix.as_ref().filter(|fix| fix.llm) {
+            // A language without rules of its own: a model inserts the markers, of the budget's
+            // candidates only.
+            let (for_model, waiting): (Vec<SinkSite>, Vec<SinkSite>) = sites.iter().cloned().partition(|site| !reserved(&site.id));
+            let without_model = |sites: &[SinkSite], reason: &str| sites.iter().map(|site| (site.id.clone(), reason.to_string())).collect::<Vec<_>>();
+            let mut marked = match options.fix.as_ref().filter(|fix| fix.llm).filter(|_| !for_model.is_empty()) {
                 Some(model) => {
-                    for index in indexes {
+                    for index in indexes.iter().filter(|index| !reserve.contains(index)) {
                         steps.entry(*index).or_default().push("model-marker");
                     }
-                    instrument::instrument_with_model(&pristine, &sites, path, model)
+                    instrument::instrument_with_model(&pristine, &for_model, path, model)
                 }
                 None => instrument::Instrumented {
                     text: pristine.clone(),
-                    failed: sites.iter().map(|site| (site.id.clone(), "no instrumenter for this language and no model to place a marker".to_string())).collect(),
+                    failed: without_model(&for_model, "no instrumenter for this language and no model to place a marker"),
                     ..Default::default()
                 },
-            }
+            };
+            marked.failed.extend(without_model(&waiting, "no instrumenter for this language, and a reserve candidate asks no model to place a marker"));
+            marked
         };
         for index in indexes {
             let fingerprint = &file.candidates[*index].fingerprint;
@@ -581,14 +666,14 @@ fn run_group_steps(
             );
             match instrumented.failed.iter().find(|(id, _)| id == fingerprint).filter(|_| !keyed) {
                 Some((_, reason)) => {
-                    verdicts.insert(
-                        *index,
-                        Verdict {
-                            exploitation: Exploitation::skipped(format!("the planned sink could not be instrumented: {reason}")),
-                            fix: None,
-                        },
-                    );
+                    let reason = format!("the planned sink could not be instrumented: {reason}");
+                    if reserve.contains(index) {
+                        unplaced.insert(*index, reason);
+                    } else {
+                        verdicts.insert(*index, Verdict { exploitation: Exploitation::skipped(reason), fix: None });
+                    }
                 }
+                None if reserve.contains(index) => {}
                 None => active.push(*index),
             }
         }
@@ -663,6 +748,9 @@ fn run_group_steps(
             settings.iter().map(|(name, _)| format!("`{name}`")).collect::<Vec<_>>().join(", ")
         ));
     }
+    // A cross-site scripting oracle renders the response in a browser container.
+    let xss = |index: &usize| matches!(exploit::family_of(&file.candidates[*index]), Ok(crate::classes::Family::Xss));
+    let renders_html = active.iter().any(xss);
     let target = Target {
         language,
         source: work.clone(),
@@ -671,14 +759,16 @@ fn run_group_steps(
         args: Vec::new(),
         services: wanted,
         workdir: None,
-        // A cross-site scripting oracle renders the response in a browser container.
-        renders_html: active.iter().any(|index| matches!(exploit::family_of(&file.candidates[*index]), Ok(crate::classes::Family::Xss))),
+        renders_html,
     };
-    let created: Result<Box<dyn Sandbox>, StageError> = match runtime {
-        Runtime::Local => LocalSandbox::new(target, options.sandbox.clone()).map(|sandbox| Box::new(sandbox) as Box<dyn Sandbox>),
-        _ => DockerSandbox::new(target, options.sandbox.clone()).map(|sandbox| Box::new(sandbox) as Box<dyn Sandbox>),
-    };
-    let mut sandbox = match created {
+    // The candidates of the budget, in their rank, then the reserve's, in theirs: a cross-site
+    // scripting one only when the budget's hold the browser's place among the host's containers.
+    let turns: Vec<(usize, bool)> = active
+        .iter()
+        .map(|index| (*index, false))
+        .chain(reserve.iter().filter(|index| renders_html || !xss(index)).map(|index| (*index, true)))
+        .collect();
+    let mut sandbox = match sandboxes(runtime, target) {
         Ok(sandbox) => sandbox,
         Err(error) => {
             skip_all(format!("the sandbox could not be prepared: {}", error.message()), &mut verdicts);
@@ -855,8 +945,28 @@ fn run_group_steps(
     // The program's routes asked a candidate for credentials (a 401, a redirect to its login), and
     // a sign-in then opened a session: later candidates sign in first when their route asks too.
     let mut signin_asked = false;
-    for index in &active {
+    // The reserve's candidates attacked, and whether one verified (the reserve then stops).
+    let mut reserve_attacked = 0;
+    let mut reserve_verified = false;
+    for (index, from_reserve) in turns.iter().map(|(index, from_reserve)| (index, *from_reserve)) {
         let candidate = &file.candidates[*index];
+        if from_reserve {
+            // The reserve opens once the budget's candidates are done on a program that listened
+            // and none of them verified, and a candidate of it starts only before the engine's
+            // limit (it then runs to the end of its own probe budget), until one verifies. The
+            // candidates it does not reach stay not attempted for the budget.
+            let verified = members.iter().any(|member| verdicts.get(member).is_some_and(|verdict: &Verdict| verdict.exploitation.is_verified()));
+            let in_time = options.reserve_until.is_some_and(|until| Instant::now() < until);
+            if verified || reserve_verified || !start_reported || start_failure.is_some() || stopped_after_first || !in_time {
+                break;
+            }
+            if let Some(reason) = unplaced.remove(index) {
+                verdicts.insert(*index, Verdict { exploitation: Exploitation::skipped(reason), fix: None });
+                continue;
+            }
+        }
+        // A model, for a candidate of the budget: the reserve's ask none.
+        let turn_model = options.fix.as_ref().filter(|fix| fix.llm && !from_reserve);
         if let Some(first) = groups.get(index).and_then(|group| verified_groups.get(group)) {
             let reason = format!(
                 "the same input of the same route reaches the same kind of sink as {}, which stands for both",
@@ -928,12 +1038,12 @@ fn run_group_steps(
             shape_by = Some("convention-route");
             recovered = Some(shaped);
             recovered.as_ref().unwrap_or(candidate)
+        } else if unrouted && from_reserve {
+            verdicts.insert(*index, Verdict { exploitation: Exploitation::skipped(RESERVE_WITHOUT_ROUTE), fix: None });
+            continue;
         } else if unrouted {
             steps.entry(*index).or_default().push("model-request");
-            let suggested = options
-                .fix
-                .as_ref()
-                .filter(|fix| fix.llm)
+            let suggested = turn_model
                 .and_then(|model| crate::hint::ask(root, candidate, &crate::driver::Response::default(), None, model))
                 .and_then(|hint| crate::hint::apply(candidate, &hint));
             match suggested {
@@ -969,6 +1079,11 @@ fn run_group_steps(
                 .and_then(|hint| crate::hint::apply(candidate, hint).map(|shaped| (shaped, hint.setup.clone(), "learned-request"))),
             None => None,
         };
+        if from_reserve {
+            progress.debug(format!("from the reserve over the budget, without a model: {}", candidate.fingerprint));
+            steps.entry(*index).or_default().push("reserve");
+            reserve_attacked += 1;
+        }
         let candidate_started = Instant::now();
         progress.event("candidate_started", Some(&candidate.fingerprint), None, None);
         // Each candidate gets a fresh program, so one exploit's side effects never reach
@@ -1073,8 +1188,9 @@ fn run_group_steps(
                     // code and README and suggests arguments and settings. It only suggests; the
                     // program serving, and every oracle after it, decide as for any start.
                     // A learned plan that does not start falls through to the plan the program would
-                    // have had without the book.
-                    if let (Some(plan), true) = (current_plan.clone().filter(|plan| plan.learned || model.is_some()), replans < max_replans) {
+                    // have had without the book. Never for the reserve: it builds nothing.
+                    let replannable = |plan: &crate::build_agent::BuildPlan| !from_reserve && (plan.learned || model.is_some());
+                    if let (Some(plan), true) = (current_plan.clone().filter(replannable), replans < max_replans) {
                         replans += 1;
                         match next_plan(root, language, &plan, message, &plan_files, &examples, model) {
                             Some(next) => {
@@ -1107,7 +1223,7 @@ fn run_group_steps(
                         // The start model reads a Rust program's entry point and settings code.
                         break;
                     }
-                    let Some(model) = options.fix.as_ref().filter(|fix| fix.llm && start_hints < MAX_START_HINTS) else { break };
+                    let Some(model) = turn_model.filter(|_| start_hints < MAX_START_HINTS) else { break };
                     start_hints += 1;
                     let Some(hint) = crate::hint::start(root, &launch.package_dir, &launch.bin, &program_args, message, start_hint.as_ref(), model)
                     else {
@@ -1746,7 +1862,7 @@ fn run_group_steps(
             && hints < MAX_HINTS
             && !progress.exhausted()
         {
-            if let Some(model) = options.fix.as_ref().filter(|fix| fix.llm) {
+            if let Some(model) = turn_model {
                 let answered = exploit::answer_to_harmless(&mut session).unwrap_or_default();
                 // The first suggestion, then, when it was answered without reaching the sink,
                 // a different one with that answer in hand.
@@ -1843,10 +1959,18 @@ fn run_group_steps(
             if let Some(group) = groups.get(index) {
                 verified_groups.insert(*group, *index);
             }
+            reserve_verified |= from_reserve;
         }
         verdicts.insert(*index, Verdict { exploitation, fix: fixed });
     }
     sandbox.teardown();
+    if reserve_attacked > 0 {
+        notes.push(format!(
+            "`{}` verified none of the candidates the budget allowed: {reserve_attacked} more over it were attacked from the reserve, without a model{}",
+            launch.bin,
+            if reserve_verified { ", until one verified" } else { "" }
+        ));
+    }
     verdicts
 }
 
@@ -2205,6 +2329,11 @@ fn required_options(message: &str, provided: &[services::Service]) -> Vec<String
 const MAX_HINTS: usize = 10;
 /// The most other candidates of one vulnerability tried after its first did not verify.
 const MAX_GROUP_ALTERNATES: usize = 2;
+/// The most candidates over the budget that wait in a repository's reserve (`--reserve-until`).
+const MAX_RESERVE: usize = 32;
+/// Why a reserve candidate the reserve reached was not attacked: its request is one only a model
+/// would have suggested.
+const RESERVE_WITHOUT_ROUTE: &str = "not attempted: reserve candidates use no model, and no route was found for it without one";
 const HINT_ROUNDS: usize = 2;
 
 /// The most directories a program is given to write into.
@@ -3072,6 +3201,156 @@ mod tests {
         let flow = token_flow("seeded-token", "rust-routes", &[("Authorization".into(), "Bearer spectorseedtoken".into()), ("X-API-Key".into(), "spectorseedtoken".into())]);
         assert_eq!((flow.account.as_str(), flow.session.clone()), ("token", vec!["header:Authorization".to_string(), "header:X-API-Key".to_string()]));
         assert!(!serde_json::to_string(&flow).unwrap().contains("spectorseedtoken"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A Rust program of `handlers` routes, `/h0` … (`rss1-h0` …), each reading the file its JSON
+    /// input `path` names: its candidates, in their rank, and where it is.
+    fn reserve_repository(handlers: usize) -> (PathBuf, CandidateFile) {
+        let root = util::temp_dir("rustspector-reserve").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        let mut source = String::from("fn main() {}\n");
+        let mut candidates = Vec::new();
+        for handler in 0..handlers {
+            source.push_str(&format!("fn h{handler}(p: String) {{\n    let _ = std::fs::read_to_string(p);\n}}\n"));
+            let mut candidate = crate::learned::tests_candidate();
+            candidate.fingerprint = format!("rss1-h{handler}");
+            candidate.entry.route = Some(format!("/h{handler}"));
+            candidate.sink.api = "std::fs::read_to_string".into();
+            (candidate.sink.line, candidate.sink.col) = (3 + 3 * handler, 13);
+            candidates.push(candidate);
+        }
+        std::fs::write(root.join("src/main.rs"), source).unwrap();
+        (root, CandidateFile { tool: Tool::current(), git: None, complete: true, notes: Vec::new(), candidates })
+    }
+
+    /// Verifies `file` on fake programs whose route `vulnerable` reads the file its input names
+    /// (the canary's too) and whose other routes answer 404 without running a sink.
+    fn verify_on_fake(root: &Path, file: &CandidateFile, options: &VerifyOptions, vulnerable: &'static str) -> Report {
+        use crate::sandbox::fake::Fake;
+        let fingerprint = format!("rss1-{}", vulnerable.trim_start_matches('/'));
+        let sandboxes = |_: Runtime, _: Target| -> Result<Box<dyn Sandbox>, StageError> {
+            let program: crate::sandbox::fake::Handler = Box::new(move |spec, app| {
+                if spec.path.split('?').next() != Some(vulnerable) {
+                    return (Fake::answer(404, ""), false);
+                }
+                let body: serde_json::Value = serde_json::from_str(spec.body.as_deref().unwrap_or("{}")).unwrap_or_default();
+                match std::fs::read_to_string(app.join(body["path"].as_str().unwrap_or_default())) {
+                    Ok(content) => (Fake::answer(200, content), true),
+                    Err(_) => (Fake::answer(404, "no such file"), true),
+                }
+            });
+            Ok(Box::new(Fake::new(&fingerprint, program)))
+        };
+        let progress = Progress::new(false, false, None);
+        verify_with(root, file, options, &progress, &|| Ok(Runtime::Docker), &sandboxes).unwrap()
+    }
+
+    fn reserve_options(max_candidates: usize, reserve_until: Option<Instant>) -> VerifyOptions {
+        VerifyOptions {
+            language: Some(crate::language::Language::Rust),
+            runtime: Runtime::Docker,
+            strict: true,
+            max_candidates,
+            only: Vec::new(),
+            until_first: false,
+            fix: None,
+            sandbox: SandboxOptions::default(),
+            reserve_until,
+        }
+    }
+
+    fn later() -> Option<Instant> {
+        Some(Instant::now() + std::time::Duration::from_secs(3600))
+    }
+
+    fn reserved(finding: &Finding) -> bool {
+        finding.exploitation.tried_by.iter().any(|step| step == "reserve")
+    }
+
+    const OVER_BUDGET: &str = "not attempted: the per-repository budget of 1 candidates was spent on higher-ranked findings";
+
+    #[test]
+    fn a_program_that_verified_none_of_the_budget_is_attacked_with_the_reserve_until_one_verifies() {
+        let (root, file) = reserve_repository(4);
+        let report = verify_on_fake(&root, &file, &reserve_options(1, later()), "/h2");
+        let [budget, missed, verified, after] = &report.findings[..] else { panic!("{:?}", report.findings.len()) };
+        assert_eq!(budget.exploitation.outcome, "not-reproduced");
+        assert!(!reserved(budget), "the budget's candidate is no reserve's");
+        assert_eq!(missed.exploitation.outcome, "not-reproduced");
+        assert!(reserved(missed), "{:?}", missed.exploitation.tried_by);
+        assert_eq!(verified.exploitation.outcome, "verified", "{:?}", verified.exploitation);
+        assert!(reserved(verified) && verified.exploitation.enabled_by.iter().any(|step| step == "reserve"), "{:?}", verified.exploitation);
+        // The reserve stops at the first that verifies.
+        assert_eq!(after.exploitation.reason.as_deref(), Some(OVER_BUDGET));
+        assert!(after.exploitation.tried_by.is_empty());
+        assert!(report.notes.iter().any(|note| note.contains("2 more over it were attacked from the reserve, without a model, until one verified")), "{:?}", report.notes);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_program_that_verified_a_candidate_of_the_budget_leaves_the_reserve_alone() {
+        let (root, file) = reserve_repository(3);
+        let report = verify_on_fake(&root, &file, &reserve_options(1, later()), "/h0");
+        assert_eq!(report.findings[0].exploitation.outcome, "verified");
+        assert!(!reserved(&report.findings[0]));
+        for over in &report.findings[1..] {
+            assert_eq!(over.exploitation.reason.as_deref(), Some(OVER_BUDGET));
+            assert!(over.exploitation.tried_by.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn no_reserve_without_a_limit_or_after_it() {
+        let (root, file) = reserve_repository(2);
+        // No limit (`--reserve-until 0`), and one already passed: the candidate that would verify stays over the budget.
+        for until in [None, Some(Instant::now())] {
+            let report = verify_on_fake(&root, &file, &reserve_options(1, until), "/h1");
+            assert_eq!(report.findings[0].exploitation.outcome, "not-reproduced");
+            assert_eq!(report.findings[1].exploitation.reason.as_deref(), Some(OVER_BUDGET), "{until:?}");
+            assert!(report.findings.iter().all(|finding| !reserved(finding)));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_reserve_candidate_whose_request_only_a_model_would_suggest_is_not_attempted() {
+        let (root, mut file) = reserve_repository(3);
+        // A handler whose route the source does not declare: a candidate of the budget asks a model.
+        file.candidates[1].entry = crate::model::Entry { kind: "request".into(), ..Default::default() };
+        let mut options = reserve_options(1, later());
+        options.fix = Some(FixOptions {
+            llm: true,
+            attempts: 1,
+            model: None,
+            timeout: std::time::Duration::from_secs(1),
+            call_timeout: std::time::Duration::from_secs(1),
+            recipes: None,
+            stage: None,
+            feedback: None,
+        });
+        let report = verify_on_fake(&root, &file, &options, "/none");
+        let unrouted = &report.findings[1].exploitation;
+        assert_eq!(unrouted.reason.as_deref(), Some(RESERVE_WITHOUT_ROUTE));
+        assert!(unrouted.tried_by.is_empty(), "no model was asked: {:?}", unrouted.tried_by);
+        // The next one has a route of its own and is attacked.
+        assert_eq!(report.findings[2].exploitation.outcome, "not-reproduced");
+        assert!(reserved(&report.findings[2]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_reserve_holds_at_most_its_number_of_candidates() {
+        let (root, file) = reserve_repository(MAX_RESERVE + 3);
+        let report = verify_on_fake(&root, &file, &reserve_options(1, later()), "/none");
+        let attacked: Vec<&str> = report.findings.iter().filter(|finding| reserved(finding)).map(|finding| finding.candidate.fingerprint.as_str()).collect();
+        assert_eq!(attacked.len(), MAX_RESERVE);
+        assert_eq!((attacked[0], attacked[MAX_RESERVE - 1]), ("rss1-h1", format!("rss1-h{MAX_RESERVE}").as_str()), "in their rank");
+        for over in &report.findings[MAX_RESERVE + 1..] {
+            assert_eq!(over.exploitation.reason.as_deref(), Some(OVER_BUDGET));
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

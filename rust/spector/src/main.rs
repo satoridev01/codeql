@@ -44,7 +44,7 @@ mod verify;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -209,6 +209,11 @@ struct VerifyArgs {
     /// Seconds the program may take to listen
     #[arg(long, default_value_t = 90)]
     start_timeout: u64,
+    /// Until this many seconds after the engine started, a program that verified none of the
+    /// candidates the budget allowed is attacked with more of them, over the budget (at most 32),
+    /// without a model; 0: none
+    #[arg(long, default_value_t = 0)]
+    reserve_until: u64,
 }
 
 #[derive(Args)]
@@ -331,7 +336,14 @@ fn main() -> ExitCode {
     }
 }
 
+/// When the engine started: `--reserve-until` counts from it.
+fn engine_started() -> Instant {
+    static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(Instant::now)
+}
+
 fn run() -> ExitCode {
+    engine_started();
     let cli = Cli::parse();
     let outcome = match cli.command {
         Commands::Scan(args) => scan(args),
@@ -445,6 +457,7 @@ fn verify_options(args: &VerifyArgs, strict: bool) -> VerifyOptions {
         until_first: args.verify_until_first,
         fix,
         sandbox: sandbox_options,
+        reserve_until: (args.reserve_until > 0).then(|| engine_started() + Duration::from_secs(args.reserve_until)),
     }
 }
 
@@ -633,6 +646,7 @@ fn replay(args: ReplayArgs) -> Result<u8> {
             feedback: None,
         }),
         sandbox: sandbox::Options::default(),
+        reserve_until: None,
     };
     let replayed = verify::verify(&root, &file, &options, &Progress::from_env());
     if let Some(store) = store {

@@ -51,7 +51,7 @@ starts at the last `run_started`.
 
 | type | fields |
 |---|---|
-| `run_started` | `version`, `build`, `pid`, `options` (object: `since`, `language`, `terms`, `licenses`, `sweep`, `slots` {`static`,`verify`}, `max_slots`, `peer_review`, `satori_sync`, `satori_profile`, `fix`, `models` {`fix`,`review`}, `run_minutes`, `min_severity`, `packs`) |
+| `run_started` | `version`, `build`, `pid`, `options` (object: `since`, `language`, `terms`, `licenses`, `sweep`, `slots` {`static`,`verify`}, `max_slots`, `peer_review`, `satori_sync`, `satori_profile`, `fix`, `models` {`fix`,`review`}, `run_minutes`, `min_severity`, `packs`, `reserve`) |
 | `preflight` | `ok`, `checks` (list of {`name`, `ok`, `detail`, `required`}) |
 | `discovery_window` | `since`, `until`, `total` (GitHub's count), `kept`, `terms`?, `license`? |
 | `repo_skipped` | `repository`, `stage` (`discovery`, `precheck`, `clone`, `contact`), `reason`, `detail`? |

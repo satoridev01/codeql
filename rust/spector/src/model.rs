@@ -351,7 +351,9 @@ pub struct Exploitation {
     /// `hint:route`, `hint:method`, `hint:location`, `hint:name`, `hint:siblings`, `hint:setup`),
     /// and what the books of earlier runs of the repository gave (`learned-start`: the remedies
     /// its program listened with; `learned-request`: a request shape that verified a finding of
-    /// the same handler; `learned-signin`: the sign-in flow that opened its sessions).
+    /// the same handler; `learned-signin`: the sign-in flow that opened its sessions), and
+    /// `reserve` for a candidate over the budget attacked because its program verified none of
+    /// the budget's (`--reserve-until`).
     /// Structure only: what the engine learns its exploit recipes from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enabled_by: Vec<String>,

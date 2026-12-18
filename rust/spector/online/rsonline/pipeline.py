@@ -53,6 +53,11 @@ REVIEW_POLL_S = 120.0
 #: and `waited` bracket a wait for one of the host's slots, which no stage's time limit counts.
 SHOWN_PROGRESS = frozenset({"runtime_started", "runtime_finished", "candidate_started", "candidate_finished",
                             "app_ready", "positive_evidence", "fix_started", "fix_finished", "waiting", "waited"})
+#: The share of the verify time, counted from the engine's start, in which the engine's reserve
+#: (`--reserve-until`) may start a candidate over the budget: in a day of the online pass, the
+#: programs that started had 3,928 drivable candidates left over the budget against ~1,700
+#: attacked, and most of them verified nothing.
+RESERVE_SHARE = 0.5
 
 
 #: Median seconds of a scan (CodeQL's database and queries) by language in the online pass,
@@ -120,6 +125,10 @@ class Options:
     fix: bool = True
     fix_attempts: int = 3
     fix_timeout: int = 1800
+    #: A program that verified none of the candidates the budget allowed is attacked with more of
+    #: them, over the budget and without a model, during the first part of the verify time
+    #: (`RESERVE_SHARE`); `--no-reserve`: not.
+    reserve: bool = True
     #: The book of fix recipes the engine learns (shared by the passes on a host); by
     #: default `learned-recipes.json` in the state directory.
     recipe_book: Optional[str] = None
@@ -155,7 +164,7 @@ class Options:
             "slots": {"static": self.static_slots, "verify": self.verify_slots},
             "peer_review": self.peer_review, "satori_sync": self.satori_sync, "satori_profile": self.satori_profile,
             "fix": self.fix, "models": {"fix": self.fix_model, "review": self.review_model},
-            "run_minutes": self.run_minutes, "min_severity": self.min_severity, "packs": bool(self.packs),
+            "run_minutes": self.run_minutes, "min_severity": self.min_severity, "packs": bool(self.packs), "reserve": self.reserve,
             "named": len(self.repos) or (bool(self.repos_file) or None), "codeql_query_test": self.codeql_query_test or None,
         }
 
@@ -803,6 +812,12 @@ class Pipeline:
             argv += ["--fix", "--fix-attempts", str(options.fix_attempts), "--fix-timeout", str(options.fix_timeout),
                      "--fix-model", options.fix_model,
                      "--stage-fixes", str(self.store.run_path("staged-fixes", job.slug, ".keep").parent)]
+        if options.reserve:
+            # The engine's reserve starts no candidate after this share of the verify time: the
+            # rest is left for the fix of one that verifies (the fix budget below counts one for
+            # every candidate of the budget, and the reserve runs only when none verified) and for
+            # the teardown.
+            argv += ["--reserve-until", str(int(options.verify_timeout * RESERVE_SHARE))]
         for fingerprint in only:
             argv += ["--verify-fingerprint", fingerprint]
         return argv
