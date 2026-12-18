@@ -372,6 +372,9 @@ fn next_plan(
     examples: &[crate::learned::BuildExample],
     model: Option<&FixOptions>,
 ) -> Option<crate::build_agent::BuildPlan> {
+    if let Some(next) = with_missing_server(plan, printed) {
+        return Some(next);
+    }
     let next = if plan.learned {
         crate::conventions::plan(root, language, files)
             .filter(|convention| !convention.same_commands(plan))
@@ -381,6 +384,40 @@ fn next_plan(
         crate::build_agent::plan(root, earlier, files, examples, model?)
     };
     next.filter(|next| !next.same_commands(plan))
+}
+
+/// Python servers a start runs by name (`python -m uvicorn`, `gunicorn app:app`).
+const PYTHON_SERVERS: &[&str] = &["uvicorn", "gunicorn", "hypercorn", "daphne", "waitress", "granian", "flask"];
+
+/// The plan again with the server its start runs installed, when the start failed because the
+/// environment lacks it (`No module named uvicorn`: a requirements file or a `uv sync` without
+/// it): installed with the start's own interpreter, where the start runs. `None` otherwise.
+fn with_missing_server(plan: &crate::build_agent::BuildPlan, printed: &str) -> Option<crate::build_agent::BuildPlan> {
+    let missing = printed.split("No module named ").skip(1).find_map(|rest| {
+        let name: String = rest.trim_start_matches(['\'', '"']).chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        PYTHON_SERVERS.contains(&name.as_str()).then_some(name)
+    })?;
+    let words: Vec<&str> = plan.start.split_whitespace().collect();
+    let runs_it = words.iter().enumerate().any(|(at, word)| {
+        *word == missing || word.ends_with(&format!("/{missing}")) || (at > 0 && words[at - 1] == "-m" && *word == missing)
+    });
+    if !runs_it {
+        return None;
+    }
+    let interpreter = words.iter().find(|word| {
+        let name = word.rsplit('/').next().unwrap_or_default();
+        name == "python" || name == "python3" || (name.starts_with("python3.") && name[8..].chars().all(|c| c.is_ascii_digit()))
+    })?;
+    let into = if plan.workdir.is_empty() || plan.workdir == "." { String::new() } else { format!("cd {} && ", util::shell_quote(&plan.workdir)) };
+    let install = format!("{into}{interpreter} -m pip install -q {missing}");
+    if plan.fetch.contains(&install) {
+        return None;
+    }
+    let mut next = plan.clone();
+    next.fetch.push(install);
+    next.learned = false;
+    next.by_convention = false;
+    Some(next)
 }
 
 /// The group of each drivable candidate: the first candidate (in `drivable`'s order) of the same
@@ -1203,7 +1240,9 @@ fn run_group_steps(
                     // program serving, and every oracle after it, decide as for any start.
                     // A learned plan that does not start falls through to the plan the program would
                     // have had without the book. Never for the reserve: it builds nothing.
-                    let replannable = |plan: &crate::build_agent::BuildPlan| !from_reserve && (plan.learned || model.is_some());
+                    let replannable = |plan: &crate::build_agent::BuildPlan| {
+                        !from_reserve && (plan.learned || model.is_some() || with_missing_server(plan, message).is_some())
+                    };
                     if let (Some(plan), true) = (current_plan.clone().filter(replannable), replans < max_replans) {
                         replans += 1;
                         match next_plan(root, language, &plan, message, &plan_files, &examples, model) {
@@ -3236,6 +3275,26 @@ mod tests {
 
     /// A Rust program of `handlers` routes, `/h0` … (`rss1-h0` …), each reading the file its JSON
     /// input `path` names: its candidates, in their rank, and where it is.
+    #[test]
+    fn a_start_without_its_server_installs_it_with_its_interpreter() {
+        let plan = crate::build_agent::BuildPlan {
+            stack: "python".into(),
+            fetch: vec!["cd platform/api && uv sync".into()],
+            build: Vec::new(),
+            start: ".venv/bin/python -m uvicorn --factory app.main:create_app --host 0.0.0.0 --port 8080".into(),
+            env: BTreeMap::new(),
+            workdir: "platform/api".into(),
+            by_convention: false,
+            learned: false,
+        };
+        let next = with_missing_server(&plan, "/app/.venv/bin/python: No module named uvicorn").unwrap();
+        assert_eq!(next.fetch.last().unwrap(), "cd platform/api && .venv/bin/python -m pip install -q uvicorn");
+        assert!(with_missing_server(&next, "/app/.venv/bin/python: No module named uvicorn").is_none(), "tried once");
+        assert!(with_missing_server(&plan, "ModuleNotFoundError: No module named 'sqlalchemy'").is_none(), "not a server: the model replans");
+        let gunicorn = crate::build_agent::BuildPlan { start: "gunicorn app:app".into(), ..plan.clone() };
+        assert!(with_missing_server(&gunicorn, "No module named gunicorn").is_none(), "no interpreter to install it with");
+    }
+
     #[test]
     fn the_reserve_is_blamed_only_when_the_error_names_its_file() {
         let (root, mut file) = reserve_repository(3);
