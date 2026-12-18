@@ -702,7 +702,16 @@ pub fn plan(root: &Path, language: Language) -> Option<Plan> {
                     continue;
                 }
                 seen.push(path.clone());
-                let step = Step { method: "POST".to_string(), path: path.clone(), json: json.unwrap_or(false), fields, untyped: false, ..Step::default() };
+                // The form, and so its `authenticity_token`, is the controller's `new` action's page
+                // (`sessions#new` at `/login`), not `GET /sessions`.
+                let page = lines.iter().position(|line| {
+                    let trimmed = line.trim_start();
+                    trimmed == "def new" || trimmed.starts_with("def new ") || trimmed.starts_with("def new(")
+                })
+                .and_then(|at| crate::conventions::route(root, file, at + 1))
+                .filter(|(method, page)| (method == "GET" || method == "ANY") && !page.split('/').any(|segment| segment.starts_with(':')))
+                .map(|(_, page)| page);
+                let step = Step { method: "POST".to_string(), path: path.clone(), json: json.unwrap_or(false), fields, untyped: false, page, ..Step::default() };
                 found.push((kind, rank(kind, &path), step));
             }
         }
@@ -749,10 +758,11 @@ mod tests {
         let root = crate::util::temp_dir("spector-convention-rails").unwrap();
         write(&root, "Gemfile", "gem 'rails'\n");
         write(&root, "config/routes.rb", "Rails.application.routes.draw do\n  get \"login\" => \"sessions#new\"\n  resources :sessions\n  resources :users\nend\n");
-        write(&root, "app/controllers/sessions_controller.rb", "class SessionsController < ApplicationController\n  def create\n    user = User.authenticate(params[:email], params[:password])\n    session[:user_id] = user.id\n  end\nend\n");
+        write(&root, "app/controllers/sessions_controller.rb", "class SessionsController < ApplicationController\n  def new\n  end\n\n  def create\n    user = User.authenticate(params[:email], params[:password])\n    session[:user_id] = user.id\n  end\nend\n");
         write(&root, "app/controllers/users_controller.rb", "class UsersController < ApplicationController\n  def create\n    user = User.new(user_params)\n    user.save\n  end\n\n  private\n\n  def user_params\n    params.require(:user).permit(:email, :first_name, :password, :password_confirmation)\n  end\nend\n");
         let plan = plan(&root, Language::Ruby).expect("a register-then-login plan");
         assert_eq!(plan.login.path, "/sessions");
+        assert!(plan.login.page.as_deref().is_some_and(|page| page == "/sessions/new" || page == "/login"), "{:?}", plan.login.page);
         assert_eq!(names(&plan.login), vec!["email", "password"]);
         let register = plan.register.as_ref().expect("the registration");
         assert_eq!(register.path, "/users");
