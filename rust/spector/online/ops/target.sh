@@ -15,6 +15,9 @@ T=$D/targets/$name
 mkdir -p "$T"
 export PATH=$D/bin:$HOME/.nvm/versions/node/v22.22.3/bin:$HOME/.cargo/bin:$HOME/.local/bin:$PATH
 export PYTHONUNBUFFERED=1 RUSTSPECTOR_CODEQL=$HOME/rustspector/codeql/codeql
+# The host's downloads share the download proxy's budget (SPECTOR_DOWNLOAD_KBPS, 300 KB/s): three
+# at once share it, so a short clone or fetch does not wait behind a long dependency download.
+export SPECTOR_DOWNLOADS=${SPECTOR_DOWNLOADS:-3}
 unset GITHUB_TOKEN GH_TOKEN GITHUB_TOKENS
 cd "$D"
 # RUSTSPECTOR_BIN selects the binary: the canary targets run bin-canary/rustspector.
