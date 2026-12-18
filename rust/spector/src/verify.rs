@@ -1233,7 +1233,8 @@ fn run_group_steps(
                         continue;
                     }
                 }
-                let Some((key, value)) = start_remedy(message, remedies, &provided) else {
+                let already: Vec<&str> = in_effect.env.keys().map(String::as_str).collect();
+                let Some((key, value)) = start_remedy_except(message, remedies, &provided, &already) else {
                     // What the built-in remedies do not recognize (a command line of its own, a
                     // setting named in prose): a model reads the program's entry point, settings
                     // code and README and suggests arguments and settings. It only suggests; the
@@ -2231,6 +2232,13 @@ fn apply_start_remedies(
 /// A value for a setting the program said it lacks, read from its startup output. Only a
 /// missing environment variable is remedied; anything else is reported as it is.
 pub(crate) fn start_remedy(message: &str, used: usize, provided: &[services::Service]) -> Option<(String, String)> {
+    start_remedy_except(message, used, provided, &[])
+}
+
+/// `start_remedy`, for a variable other than those already set (`set`): a program that still
+/// names one after it was set is not asking for it (a banner, a logger's own token), and setting
+/// it again changes nothing.
+pub(crate) fn start_remedy_except(message: &str, used: usize, provided: &[services::Service], set: &[&str]) -> Option<(String, String)> {
     if used >= MAX_START_REMEDIES {
         return None;
     }
@@ -2244,7 +2252,7 @@ pub(crate) fn start_remedy(message: &str, used: usize, provided: &[services::Ser
     if !complains {
         return None;
     }
-    let (name, context) = named_variable(message)?;
+    let (name, context) = named_variable(message, set)?;
     let value = if let Some(value) = services::value_for(provided, &name) {
         value
     } else if let Some(value) = shaped_value(&context) {
@@ -2290,13 +2298,16 @@ pub(crate) fn listen_value(name: &str) -> Option<String> {
 /// after it: an error chain prints the cause under the operation). A name on a line that
 /// reports an error comes before one on a warning: a program warns about optional settings
 /// before it fails on a required one.
-fn named_variable(message: &str) -> Option<(String, String)> {
+fn named_variable(message: &str, set: &[&str]) -> Option<(String, String)> {
     let lines: Vec<&str> = message.lines().collect();
     let is_name = |word: &&str| {
         word.len() >= 4
             && word.contains('_')
+            // A row of underscores is a banner's, not a name.
+            && word.bytes().any(|byte| byte.is_ascii_uppercase())
             && word.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
             && !["RUST_BACKTRACE", "SPECTOR_SINK_LOG", "RUST_LOG"].contains(word)
+            && !set.contains(word)
     };
     let failing = |line: &str| {
         let lower = line.to_ascii_lowercase();
@@ -3318,6 +3329,16 @@ mod tests {
         assert!(with_missing_server(&plan, "ModuleNotFoundError: No module named 'sqlalchemy'").is_none(), "not a server: the model replans");
         let gunicorn = crate::build_agent::BuildPlan { start: "gunicorn app:app".into(), ..plan.clone() };
         assert!(with_missing_server(&gunicorn, "No module named gunicorn").is_none(), "no interpreter to install it with");
+    }
+
+    #[test]
+    fn a_banner_or_a_variable_already_set_is_not_asked_for_again() {
+        let banner = "No .env file found, falling back to system env vars\n  ________  ________  _________\n error: exiting";
+        assert!(start_remedy(banner, 0, &[]).is_none(), "underscores are a banner");
+        let dotenv = "[MISSING_ENV_FILE] missing .env file, error: API_TOKEN must be set";
+        assert_eq!(start_remedy(dotenv, 0, &[]).map(|(name, _)| name).as_deref(), Some("MISSING_ENV_FILE"));
+        assert_eq!(start_remedy_except(dotenv, 1, &[], &["MISSING_ENV_FILE"]).map(|(name, _)| name).as_deref(), Some("API_TOKEN"));
+        assert!(start_remedy_except(dotenv, 2, &[], &["MISSING_ENV_FILE", "API_TOKEN"]).is_none(), "nothing new to set");
     }
 
     #[test]
