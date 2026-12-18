@@ -1642,9 +1642,11 @@ fn run_group_steps(
             }
         }
         // A route a configuration switch turns on refuses the attack until it is set: once
-        // more with the switches the source compares to literals, and only then.
+        // more with the switches the source compares to literals, and only then. An attack
+        // that ran the sink was not refused before it: a switch does not change what the sink
+        // did (2083 such retries in the online passes enabled nothing outside a lab).
         let mut switched = false;
-        if exploitation.outcome == "not-reproduced" && !switches.is_empty() && !progress.exhausted() {
+        if exploitation.outcome == "not-reproduced" && !switches.is_empty() && !session.reached && !progress.exhausted() {
             progress.debug(format!(
                 "trying again with the configuration switches {}",
                 switches.iter().map(|switch| format!("{}={}", switch.name, switch.value())).collect::<Vec<_>>().join(", ")
