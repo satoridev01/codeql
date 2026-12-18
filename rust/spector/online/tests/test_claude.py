@@ -48,6 +48,10 @@ class Runner:
 
 class GateCase(unittest.TestCase):
     def setUp(self):
+        # The pause every pass on a host shares lives in the cache directory: a test's own.
+        patcher = mock.patch.dict(os.environ, {"RUSTSPECTOR_CACHE": tempfile.mkdtemp()})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         reset_gate()
         self.addCleanup(reset_gate)
 
@@ -206,8 +210,16 @@ class GateTest(GateCase):
             ClaudeCLI(runner=other, env={}).ask_json("p")             # another client of the same process
         self.assertIn("usage limit", str(raised.exception))
         self.assertEqual((len(runner.calls), len(other.calls)), (1, 0))
+        # Recorded for every pass on the host (the engine reads the same file).
+        self.assertGreater(claude.shared_pause(), time.time())
         GATE.paused_until = time.time() - 1                           # the reset time has passed
+        os.remove(claude.pause_file())
         self.assertEqual(cli.ask_json("p").value, {})
+
+    def test_the_accounts_five_hour_limit_message_is_a_usage_limit_in_utc(self):
+        now = datetime(2026, 12, 18, 10, 39, tzinfo=timezone.utc)
+        reset = claude.usage_limit_reset("You've hit your 5-hour limit \u00b7 resets 10:40am (UTC)", now)
+        self.assertEqual(datetime.fromtimestamp(reset, timezone.utc), datetime(2026, 12, 18, 10, 41, tzinfo=timezone.utc))
 
     def test_a_usage_limit_printed_without_an_envelope_also_pauses(self):
         runner = Runner((1, "", "Claude usage limit reached. Your limit resets at 9:30am"))

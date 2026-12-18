@@ -41,7 +41,7 @@ _LOCKDOWN = ["--output-format", "json", "--tools", "", "--allowedTools", "", "--
              "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",
              "--no-session-persistence"]
 _STRIPPED_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL")
-_USAGE_LIMIT_RE = re.compile(r"(usage limit|rate limit|limit reached|hit your limit|out of extra usage)", re.I)
+_USAGE_LIMIT_RE = re.compile(r"(usage limit|rate limit|limit reached|hit your (?:[\w-]+ )?limit|out of extra usage)", re.I)
 _RESET_RE = re.compile(r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", re.I)
 _BUDGET_RE = re.compile(r"(API Error: 402|\"budget_exhausted\"|api_error_status\"?:\s*402)")
 #: The variables of the child that hold a credential; their values are cut out of messages.
@@ -87,6 +87,9 @@ class _Gate:
         with self.lock:
             if self.budget_exhausted:
                 raise LLMUnavailable("the AI budget is exhausted")
+            # The pause another process on this host recorded (the engine's fixes and plans
+            # share the account).
+            self.paused_until = max(self.paused_until, shared_pause())
             if time.time() < self.paused_until:
                 raise LLMUnavailable("the model usage limit is reached until %s"
                                      % datetime.fromtimestamp(self.paused_until, timezone.utc).isoformat())
@@ -94,6 +97,7 @@ class _Gate:
     def pause(self, until: float) -> None:
         with self.lock:
             self.paused_until = max(self.paused_until, until)
+            record_shared_pause(self.paused_until)
 
     def exhaust(self) -> None:
         with self.lock:
@@ -103,11 +107,46 @@ class _Gate:
 GATE = _Gate()
 
 
+def pause_file() -> str:
+    """The file in which every pass on this host records until when the model account is at its
+    usage limit (the engine reads and writes the same one, `util::model_pause_file`)."""
+    base = os.environ.get("RUSTSPECTOR_CACHE")
+    if not base:
+        xdg = os.environ.get("XDG_CACHE_HOME")
+        base = os.path.join(xdg, "rustspector") if xdg else os.path.join(os.path.expanduser("~"), ".cache", "rustspector")
+    return os.path.join(base, "model-paused-until")
+
+
+def shared_pause() -> float:
+    try:
+        with open(pause_file(), "r", encoding="utf-8") as handle:
+            return float(handle.read().strip() or 0)
+    except (OSError, ValueError):
+        return 0.0
+
+
+def record_shared_pause(until: float) -> None:
+    if until <= shared_pause():
+        return
+    try:
+        os.makedirs(os.path.dirname(pause_file()), exist_ok=True)
+        temporary = pause_file() + ".%d" % os.getpid()
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write("%.0f\n" % until)
+        os.replace(temporary, pause_file())
+    except OSError:
+        pass
+
+
 def reset_gate() -> None:
     """Re-enable model calls. For tests: a real limit ends when its reset time passes."""
     with GATE.lock:
         GATE.paused_until = 0.0
         GATE.budget_exhausted = False
+    try:
+        os.remove(pause_file())
+    except OSError:
+        pass
 
 
 def usage_limit_reset(text: str, now: Optional[datetime] = None) -> Optional[float]:
@@ -116,7 +155,9 @@ def usage_limit_reset(text: str, now: Optional[datetime] = None) -> Optional[flo
     without a usable time means five hours from `now`."""
     if not _USAGE_LIMIT_RE.search(text or ""):
         return None
-    now = now or datetime.now(timezone.utc).astimezone()
+    # A time the message gives in UTC (`resets 10:40am (UTC)`) is read in UTC.
+    if now is None:
+        now = datetime.now(timezone.utc) if re.search(r"\(UTC\)|\bUTC\b", text) else datetime.now(timezone.utc).astimezone()
     match = _RESET_RE.search(text)
     if not match:
         return (now + timedelta(hours=5)).timestamp()

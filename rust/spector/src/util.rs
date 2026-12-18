@@ -449,6 +449,73 @@ pub fn program_exists(program: &str) -> bool {
 }
 
 /// The directory the adapter keeps its downloads and caches in.
+/// Until when the model account is at its usage limit, as every pass on this host records it
+/// (the controller's reviews read and write the same file, `claude.pause_file`): epoch seconds.
+pub fn model_pause_file() -> PathBuf {
+    cache_dir().join("model-paused-until")
+}
+
+/// The pause recorded in `model_pause_file`, when it has not passed.
+pub fn model_paused_until() -> Option<u64> {
+    let until = std::fs::read_to_string(model_pause_file()).ok()?.trim().parse::<f64>().ok()? as u64;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    (until > now).then_some(until)
+}
+
+/// Records that the model account is at its usage limit until `until` (epoch seconds).
+pub fn record_model_pause(until: u64) {
+    if model_paused_until().is_some_and(|known| known >= until) {
+        return;
+    }
+    let path = model_pause_file();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let temporary = path.with_extension(format!("{}", std::process::id()));
+    if std::fs::write(&temporary, format!("{until}\n")).is_ok() {
+        let _ = std::fs::rename(&temporary, &path);
+    }
+}
+
+/// Epoch seconds at which a usage-limit message (`You've hit your 5-hour limit · resets
+/// 10:40am (UTC)`) says the limit ends, plus a minute; five hours from now without a time.
+/// `None` when `text` is not such a message.
+pub fn usage_limit_reset(text: &str, now: u64) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    let limited = lower.contains("usage limit")
+        || lower.contains("limit reached")
+        || lower.contains("out of extra usage")
+        || lower.find("hit your").is_some_and(|at| lower[at..].split_whitespace().take(4).any(|word| word.starts_with("limit")));
+    if !limited {
+        return None;
+    }
+    let Some(after) = lower.find("resets").map(|at| &lower[at + "resets".len()..]) else {
+        return Some(now + 5 * 3600);
+    };
+    let digits: String = after.trim_start().trim_start_matches("at ").chars().take_while(|c| c.is_ascii_digit() || *c == ':').collect();
+    let (hour, minute) = match digits.split_once(':') {
+        Some((hour, minute)) => (hour.parse::<u64>().ok(), minute.parse::<u64>().ok()),
+        None => (digits.parse::<u64>().ok(), Some(0)),
+    };
+    let rest = after.trim_start().trim_start_matches("at ").trim_start_matches(|c: char| c.is_ascii_digit() || c == ':').trim_start();
+    let (Some(mut hour), Some(minute)) = (hour, minute) else {
+        return Some(now + 5 * 3600);
+    };
+    if rest.starts_with("pm") && hour < 12 {
+        hour += 12;
+    } else if rest.starts_with("am") && hour == 12 {
+        hour = 0;
+    }
+    if hour > 23 || minute > 59 {
+        return Some(now + 5 * 3600);
+    }
+    // The CLI names the time in UTC.
+    let target = hour * 3600 + minute * 60;
+    let today = now % 86_400;
+    let wait = (target + 86_400 - today) % 86_400;
+    Some(now + wait + 60)
+}
+
 pub fn cache_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("RUSTSPECTOR_CACHE") {
         return PathBuf::from(dir);
@@ -464,6 +531,17 @@ pub fn cache_dir() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_usage_limit_message_says_until_when() {
+        // 2026-12-18T10:39:00Z
+        let now = 1_797_590_340;
+        let until = super::usage_limit_reset("You've hit your 5-hour limit \u{b7} resets 10:40am (UTC)", now).unwrap();
+        assert_eq!(until, now + 60 + 60, "10:40 UTC, plus a minute");
+        assert_eq!(super::usage_limit_reset("You've hit your limit · resets 1pm (UTC)", now), Some(now + (13 * 3600 - (10 * 3600 + 39 * 60)) + 60));
+        assert_eq!(super::usage_limit_reset("Claude AI usage limit reached", now), Some(now + 5 * 3600));
+        assert_eq!(super::usage_limit_reset("the request timed out", now), None);
+    }
+
     use super::*;
 
     #[test]

@@ -553,6 +553,10 @@ pub fn ask(system: &str, prompt: &str, options: &FixOptions) -> Option<String> {
 }
 
 fn ask_with(system: &str, prompt: &str, options: &FixOptions) -> Result<String, ModelError> {
+    // The account's usage limit, as any pass on this host met it: no request until it resets.
+    if let Some(until) = util::model_paused_until() {
+        return Err(ModelError::Stop(format!("the model account is at its usage limit until epoch {until}")));
+    }
     let directory = util::temp_dir("rustspector-llm").map_err(|error| ModelError::Stop(format!("no working directory for the model: {error}")))?;
     let mut command = Command::new("claude");
     command
@@ -575,6 +579,11 @@ fn ask_with(system: &str, prompt: &str, options: &FixOptions) -> Result<String, 
     let combined = output.combined();
     if combined.contains("API Error: 402") || combined.contains("budget_exhausted") {
         return Err(ModelError::Stop("the model endpoint refused the request: the account's budget is exhausted".to_string()));
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or(0);
+    if let Some(until) = util::usage_limit_reset(&combined, now) {
+        util::record_model_pause(until);
+        return Err(ModelError::Stop(format!("the model account reached its usage limit, until epoch {until}")));
     }
     if output.timed_out {
         return Err(ModelError::Retry(format!("the model did not answer within {} s", options.call_timeout.as_secs())));
