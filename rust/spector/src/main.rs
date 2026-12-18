@@ -32,6 +32,7 @@ mod project;
 mod learned;
 mod repair;
 mod report;
+mod route_files;
 mod routes;
 mod sandbox;
 mod sarif;

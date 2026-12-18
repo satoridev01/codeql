@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::build_agent::BuildPlan;
 use crate::language::Language;
+use crate::route_files::{self, Mounted};
 
 /// Directories never searched for a program's files.
 const SKIPPED: &[&str] = &["node_modules", ".venv", "venv", "vendor", "target", "build", "dist", "bin", "obj", "test", "tests", ".git"];
@@ -328,7 +329,7 @@ fn dotnet(base: &Path) -> Option<BuildPlan> {
 }
 
 /// The first string literal of `text` (single, double or back quotes).
-fn first_literal(text: &str) -> Option<String> {
+pub(crate) fn first_literal(text: &str) -> Option<String> {
     let start = text.find(['"', '\'', '`'])?;
     let quote = text[start..].chars().next()?;
     let rest = &text[start + 1..];
@@ -336,7 +337,7 @@ fn first_literal(text: &str) -> Option<String> {
 }
 
 /// The HTTP method a registration's word names (`get`, `PostMapping`, `MapPut`, `HttpDelete`).
-fn method_of(word: &str) -> Option<&'static str> {
+pub(crate) fn method_of(word: &str) -> Option<&'static str> {
     let lower = word.to_ascii_lowercase();
     ["get", "post", "put", "patch", "delete"].into_iter().find(|method| lower == *method || lower.contains(method)).map(|method| match method {
         "get" => "GET",
@@ -347,35 +348,42 @@ fn method_of(word: &str) -> Option<&'static str> {
     })
 }
 
-fn join_route(prefix: &str, path: &str) -> String {
+pub(crate) fn join_route(prefix: &str, path: &str) -> String {
     let joined = format!("{}/{}", prefix.trim_end_matches('/'), path.trim_start_matches('/'));
     let joined = if joined.starts_with('/') { joined } else { format!("/{joined}") };
     if joined.len() > 1 { joined.trim_end_matches('/').to_string() } else { joined }
 }
 
-/// The route of the handler that holds `line` of `file`, by its framework's own declaration
-/// next to it: (method, route). `None` when the declaration is not where the convention puts it,
-/// for the model to recover.
+/// The route of the handler that holds `line` of `file`, by its framework's own declaration:
+/// (method, route). The declaration next to the handler, completed by what other files add
+/// (`route_files`: the prefix a router is included or mounted under, Django's url confs, Rails'
+/// routes file, a partial controller's `[Route]`). `None` when the declaration is not where the
+/// convention puts it, or the mapping is not certain, for the model to recover.
 pub fn route(root: &Path, file: &str, line: usize) -> Option<(String, String)> {
     let text = std::fs::read_to_string(root.join(file)).ok()?;
     let lines: Vec<&str> = text.lines().collect();
     let index = line.checked_sub(1).filter(|index| *index < lines.len())?;
     let extension = file.rsplit('.').next().unwrap_or_default();
     match extension {
-        "py" => python_route(&lines, index),
-        "js" | "mjs" | "cjs" | "ts" | "mts" => express_route(&lines, index),
+        "py" => python_route(root, file, &lines, index).or_else(|| route_files::django(root, file, &lines, index)),
+        "js" | "mjs" | "cjs" | "ts" | "mts" => express_route(root, file, &lines, index),
         "java" | "kt" => spring_route(root, &lines, index),
-        "rb" => sinatra_route(&lines, index),
-        "cs" => aspnet_route(&lines, index),
+        "rb" => sinatra_route(&lines, index).or_else(|| route_files::rails(root, file, &lines, index)),
+        "cs" => aspnet_route(root, file, &lines, index),
         _ => None,
     }
 }
 
-fn indentation(line: &str) -> usize {
+pub(crate) fn indentation(line: &str) -> usize {
     line.chars().take_while(|c| c.is_whitespace()).count()
 }
 
-fn python_route(lines: &[&str], index: usize) -> Option<(String, String)> {
+/// `path` under the most specific of the prefixes a router is served at.
+fn under(method: &str, path: &str, prefixes: &[String]) -> Option<(String, String)> {
+    route_files::most_specific(prefixes.iter().map(|prefix| (method.to_string(), join_route(prefix, path))).collect())
+}
+
+fn python_route(root: &Path, file: &str, lines: &[&str], index: usize) -> Option<(String, String)> {
     // The enclosing function: the nearest `def` above, less indented than the line.
     let own = indentation(lines[index]);
     let def = (0..=index).rev().find(|at| {
@@ -402,19 +410,28 @@ fn python_route(lines: &[&str], index: usize) -> Option<(String, String)> {
         } else {
             method_of(word)?
         };
-        // A prefix the same file gives its router or blueprint.
-        let prefix = lines
-            .iter()
-            .find_map(|line| ["prefix=", "url_prefix="].iter().find_map(|key| line.split(key).nth(1).and_then(first_literal)))
-            .unwrap_or_default();
-        return Some((method.to_string(), join_route(&prefix, &path)));
+        // The prefixes of the router or blueprint (`router = APIRouter(prefix=…)`) and of every
+        // include of it, here or in another module.
+        let receiver = target.rsplit_once('.').map_or("", |(receiver, _)| receiver);
+        return match route_files::python_prefixes(root, file, receiver) {
+            Mounted::At(prefixes) => under(method, &path, &prefixes),
+            Mounted::Unresolvable => None,
+            Mounted::Unknown => {
+                // A prefix the same file gives its router or blueprint.
+                let prefix = lines
+                    .iter()
+                    .find_map(|line| ["prefix=", "url_prefix="].iter().find_map(|key| line.split(key).nth(1).and_then(first_literal)))
+                    .unwrap_or_default();
+                Some((method.to_string(), join_route(&prefix, &path)))
+            }
+        };
     }
     None
 }
 
-fn express_route(lines: &[&str], index: usize) -> Option<(String, String)> {
+fn express_route(root: &Path, file: &str, lines: &[&str], index: usize) -> Option<(String, String)> {
     // The nearest registration above (or on) the line: `app.get('/x', …`, `router.post("/x", …`.
-    (0..=index).rev().take(200).find_map(|at| {
+    let (method, path, receiver) = (0..=index).rev().take(200).find_map(|at| {
         let line = lines[at];
         let (head, rest) = line.split_once('(')?;
         let word = head.trim().rsplit('.').next()?;
@@ -423,9 +440,18 @@ fn express_route(lines: &[&str], index: usize) -> Option<(String, String)> {
         if receiver.is_empty() || receiver.contains(' ') {
             return None;
         }
-        let path = first_literal(rest).filter(|path| path.starts_with('/'))?;
-        Some((method.to_string(), path))
-    })
+        // The path is the first argument, on the line or (`router.get(\n  '/x',`) the next.
+        let written = if rest.trim().is_empty() { lines.get(at + 1).map(|next| next.trim_start()).filter(|next| next.starts_with(['\'', '"', '`']))? } else { rest };
+        let path = first_literal(written).filter(|path| path.starts_with('/'))?;
+        Some((method, path, receiver.to_string()))
+    })?;
+    // The paths the router is mounted at (`app.use('/api', router)`), here or in the files that
+    // require or import it, nested routers followed to the application.
+    match route_files::script_prefixes(root, file, &receiver) {
+        Mounted::At(prefixes) if prefixes.iter().any(|prefix| !prefix.is_empty() && prefix != "/") => under(method, &path, &prefixes),
+        Mounted::Unresolvable => None,
+        _ => Some((method.to_string(), path)),
+    }
 }
 
 fn spring_route(root: &Path, lines: &[&str], index: usize) -> Option<(String, String)> {
@@ -469,7 +495,7 @@ fn sinatra_route(lines: &[&str], index: usize) -> Option<(String, String)> {
     })
 }
 
-fn aspnet_route(lines: &[&str], index: usize) -> Option<(String, String)> {
+fn aspnet_route(root: &Path, file: &str, lines: &[&str], index: usize) -> Option<(String, String)> {
     // A minimal API: `app.MapGet("/x", …` on or above the line.
     let minimal = (0..=index).rev().take(120).find_map(|at| {
         let line = lines[at];
@@ -489,13 +515,20 @@ fn aspnet_route(lines: &[&str], index: usize) -> Option<(String, String)> {
         Some((at, method_of(word)?, first_literal(rest).unwrap_or_default()))
     })?;
     let class = (0..at).rev().find(|line| lines[*line].contains(" class "))?;
-    let controller = lines[class].split(" class ").nth(1)?.split(|c: char| !c.is_alphanumeric() && c != '_').next()?.trim_end_matches("Controller").to_string();
-    let prefix = (0..class)
-        .rev()
-        .take(10)
-        .find_map(|line| lines[line].trim().strip_prefix("[Route(").and_then(first_literal))
-        .unwrap_or_default()
-        .replace("[controller]", &controller);
+    let name = lines[class].split(" class ").nth(1)?.split(|c: char| !c.is_alphanumeric() && c != '_').next()?;
+    let controller = name.trim_end_matches("Controller").to_string();
+    let declared = (0..class).rev().take(10).find_map(|line| lines[line].trim().strip_prefix("[Route(").and_then(first_literal));
+    let prefix = match declared {
+        Some(prefix) => prefix,
+        // Declared on another part of a partial class, or on a base class (inherited).
+        None => {
+            let partial = lines[class].split_whitespace().any(|word| word == "partial");
+            let base = route_files::cs_base_type(lines[class]);
+            let namespace = route_files::cs_namespace(lines, class);
+            route_files::aspnet_class_route(root, file, name, namespace.as_deref(), partial, base.as_deref()).ok()?.unwrap_or_default()
+        }
+    }
+    .replace("[controller]", &controller);
     let full = if path.starts_with('/') { path } else { join_route(&prefix, &path) };
     Some((method.to_string(), join_route("", &full)))
 }

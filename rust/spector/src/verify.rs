@@ -786,12 +786,10 @@ fn run_group_steps(
             shaped.entry.route = Some(route.clone());
             shaped.entry.file = Some(candidate.source.file.clone());
             if let Some(plan) = shaped.input.as_mut() {
-                // An input named in the route's template goes in the path.
+                // An input named by a placeholder of the route's template (a whole segment, as
+                // the attack fills it: `:article` is not `:article_slug`) goes in the path.
                 if let Some(name) = plan.names.first() {
-                    if [format!("{{{name}}}"), format!("<{name}>"), format!(":{name}"), format!(":{name}>")].iter().any(|form| route.contains(form.as_str()))
-                        || route.contains(&format!(":{name}>"))
-                        || route.split('/').any(|segment| segment.starts_with('<') && segment.ends_with(&format!(":{name}>")))
-                    {
+                    if route.split('/').any(|segment| crate::exploit::placeholder_name(segment) == Some(name.as_str())) {
                         plan.location = crate::model::InputLocation::Path;
                     }
                 }

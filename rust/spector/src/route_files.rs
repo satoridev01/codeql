@@ -1,0 +1,2282 @@
+//! Routes a program declares in another file than its handler's: Django's url confs (followed
+//! from the project's `ROOT_URLCONF` through every `include`), Rails' `config/routes.rb`
+//! (resources, namespaces, scopes, nested blocks), the prefixes a FastAPI or Flask program
+//! includes a router or blueprint under, the paths an Express or Koa program mounts a router at
+//! (nested routers too), and the `[Route]` of an ASP.NET controller declared on another part of
+//! a partial class or on its base class. `conventions::route` asks here when the declaration
+//! next to the handler is missing, or is only the end of the route.
+//!
+//! Every search is bounded (dependency, build, test, migration and example directories are
+//! skipped; files, depth and sizes are capped), because it runs for each candidate on real
+//! repositories; a mapping that is not certain gives `None` (the model recovers the request)
+//! rather than a guess.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::rc::Rc;
+
+use crate::conventions::{indentation, join_route, method_of};
+
+/// Directories never searched for route declarations.
+const SKIPPED: &[&str] = &[
+    "node_modules", "vendor", ".venv", "venv", "env", "site-packages", "__pycache__", "target", "build", "dist", "out", "bin", "obj", "coverage",
+    "public", "static", "assets", "test", "tests", "__tests__", "spec", "specs", "testdata", "fixtures", "migrations", "examples", "example",
+    "docs", "e2e", "cypress",
+];
+const MAX_FILES: usize = 4000;
+const MAX_DIRECTORIES: usize = 5000;
+const MAX_FILE_BYTES: u64 = 512 * 1024;
+const MAX_TOTAL_BYTES: usize = 64 << 20;
+const MAX_DEPTH: usize = 10;
+/// How many includes or mounts deep a route is followed.
+const MAX_NESTING: usize = 8;
+
+/// Where a router is served, as far as the other files say.
+#[derive(Debug, PartialEq)]
+pub enum Mounted {
+    /// Not a router the other files can mount (or nothing to add): the same-file route stands.
+    Unknown,
+    /// The prefixes it is served under (each a full prefix from the program's root).
+    At(Vec<String>),
+    /// It is mounted under a prefix that cannot be read (an expression): no route is certain.
+    Unresolvable,
+}
+
+/// The route that names the fewest placeholders to fill, then the most literal segments; the
+/// remaining ties (several equally specific routes, each of which reaches the handler) are
+/// broken by order, so the choice is stable.
+pub fn most_specific(routes: Vec<(String, String)>) -> Option<(String, String)> {
+    routes.into_iter().min_by_key(|(method, route)| {
+        let segments: Vec<&str> = route.split('/').filter(|segment| !segment.is_empty()).collect();
+        let holes = segments.iter().filter(|segment| crate::exploit::placeholder_name(segment).is_some()).count();
+        (holes, std::cmp::Reverse(segments.len() - holes), route.clone(), method.clone())
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Source scanning: comments, strings, balanced arguments.
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Syntax {
+    Python,
+    Script,
+    Ruby,
+    CSharp,
+}
+
+fn is_ident(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+}
+
+/// The end (exclusive) of the string literal (or JavaScript regular expression) that starts at
+/// `at`, when one does.
+fn literal_end(bytes: &[u8], at: usize, syntax: Syntax) -> Option<usize> {
+    let quote = bytes[at];
+    let quoted = match syntax {
+        Syntax::Python | Syntax::Ruby => quote == b'\'' || quote == b'"',
+        Syntax::Script => quote == b'\'' || quote == b'"' || quote == b'`',
+        Syntax::CSharp => quote == b'"' || quote == b'\'',
+    };
+    if quoted {
+        let triple = syntax == Syntax::Python && bytes.get(at + 1) == Some(&quote) && bytes.get(at + 2) == Some(&quote);
+        let verbatim = syntax == Syntax::CSharp && quote == b'"' && at > 0 && bytes[at - 1] == b'@';
+        let mut index = at + if triple { 3 } else { 1 };
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if byte == b'\\' && !verbatim {
+                index += 2;
+                continue;
+            }
+            if triple {
+                if byte == quote && bytes.get(index + 1) == Some(&quote) && bytes.get(index + 2) == Some(&quote) {
+                    return Some(index + 3);
+                }
+            } else if byte == quote {
+                if verbatim && bytes.get(index + 1) == Some(&quote) {
+                    index += 2;
+                    continue;
+                }
+                return Some(index + 1);
+            } else if byte == b'\n' && quote != b'`' && !verbatim {
+                return Some(index);
+            }
+            index += 1;
+        }
+        return Some(bytes.len());
+    }
+    if syntax == Syntax::Script && quote == b'/' && !matches!(bytes.get(at + 1), Some(b'/' | b'*')) {
+        // A regular expression where an operand is expected; a division otherwise.
+        let before = bytes[..at].iter().rev().find(|byte| !byte.is_ascii_whitespace());
+        if !before.is_none_or(|byte| b"(,=:[!&|?{};".contains(byte)) {
+            return None;
+        }
+        let mut index = at + 1;
+        let mut class = false;
+        while index < bytes.len() && bytes[index] != b'\n' {
+            match bytes[index] {
+                b'\\' => index += 1,
+                b'[' => class = true,
+                b']' => class = false,
+                b'/' if !class => return Some(index + 1),
+                _ => {}
+            }
+            index += 1;
+        }
+    }
+    None
+}
+
+/// `text` with its comments blanked (newlines kept, so lines still match the file's).
+fn blank_comments(text: &str, syntax: Syntax) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(end) = literal_end(bytes, index, syntax) {
+            out.extend_from_slice(&bytes[index..end]);
+            index = end;
+            continue;
+        }
+        let byte = bytes[index];
+        let line_comment = match syntax {
+            Syntax::Python | Syntax::Ruby => byte == b'#',
+            Syntax::Script | Syntax::CSharp => byte == b'/' && bytes.get(index + 1) == Some(&b'/'),
+        };
+        if line_comment {
+            while index < bytes.len() && bytes[index] != b'\n' {
+                out.push(b' ');
+                index += 1;
+            }
+            continue;
+        }
+        if matches!(syntax, Syntax::Script | Syntax::CSharp) && byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            while index < bytes.len() && !(bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/')) {
+                out.push(if bytes[index] == b'\n' { b'\n' } else { b' ' });
+                index += 1;
+            }
+            out.extend_from_slice(b"  ");
+            index += 2;
+            continue;
+        }
+        out.push(byte);
+        index += 1;
+    }
+    out.truncate(bytes.len());
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// The index of the bracket that closes the one at `open`, skipping strings.
+fn closing(text: &str, open: usize, syntax: Syntax) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut index = open;
+    while index < bytes.len() {
+        if let Some(end) = literal_end(bytes, index, syntax) {
+            index = end;
+            continue;
+        }
+        match bytes[index] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// `text` split at the top-level occurrences of `separator` (outside strings and brackets).
+fn split_top<'t>(text: &'t str, separator: &str, syntax: Syntax) -> Vec<&'t str> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(end) = literal_end(bytes, index, syntax) {
+            index = end;
+            continue;
+        }
+        match bytes[index] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ if depth == 0 && bytes[index..].starts_with(separator.as_bytes()) => {
+                parts.push(text[start..index].trim());
+                index += separator.len();
+                start = index;
+                continue;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    let last = text[start..].trim();
+    if !last.is_empty() {
+        parts.push(last);
+    }
+    parts
+}
+
+/// A call `<receiver>.<name>(…)` (or `<name>(…)`, receiver empty): its arguments' text.
+struct Call<'t> {
+    receiver: &'t str,
+    name: &'t str,
+    args: &'t str,
+    /// Where the call's name starts.
+    at: usize,
+}
+
+/// The calls of one of `names` in `text` (comments blanked), outside strings. The scan goes on
+/// after each call's arguments: a call inside another's arguments is the caller's to parse.
+fn calls<'t>(text: &'t str, names: &[&str], syntax: Syntax) -> Vec<Call<'t>> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(end) = literal_end(bytes, index, syntax) {
+            index = end;
+            continue;
+        }
+        if !is_ident(bytes[index]) || (index > 0 && is_ident(bytes[index - 1])) {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len() && is_ident(bytes[index]) {
+            index += 1;
+        }
+        let name = &text[start..index];
+        if !names.contains(&name) {
+            continue;
+        }
+        let open = index + bytes[index..].iter().take_while(|byte| **byte == b' ' || **byte == b'\t').count();
+        if bytes.get(open) != Some(&b'(') {
+            continue;
+        }
+        let definition = ["def ", "function ", "fn "].iter().any(|keyword| text[..start].ends_with(keyword));
+        let Some(close) = closing(text, open, syntax) else { break };
+        if !definition {
+            let receiver = if start > 0 && bytes[start - 1] == b'.' {
+                let end = start - 1;
+                let begin = end - bytes[..end].iter().rev().take_while(|byte| is_ident(**byte) || **byte == b'.').count();
+                &text[begin..end]
+            } else {
+                ""
+            };
+            found.push(Call { receiver, name, args: &text[open + 1..close], at: start });
+        }
+        index = close + 1;
+    }
+    found
+}
+
+/// The value of a plain string literal (`'x'`, `"x"`, Python's `r'x'`, a template without
+/// substitutions, C#'s `@"x"`), as written between its quotes.
+fn literal(expression: &str, syntax: Syntax) -> Option<String> {
+    let mut text = expression.trim();
+    match syntax {
+        Syntax::Python => text = text.trim_start_matches(['r', 'R', 'u', 'U', 'b', 'B']),
+        Syntax::CSharp => text = text.trim_start_matches('@'),
+        _ => {}
+    }
+    let quote = text.chars().next()?;
+    let allowed = match syntax {
+        Syntax::Script => "'\"`",
+        _ => "'\"",
+    };
+    if !allowed.contains(quote) || literal_end(text.as_bytes(), 0, syntax) != Some(text.len()) {
+        return None;
+    }
+    let width = if syntax == Syntax::Python && text.len() >= 6 && text.starts_with(&quote.to_string().repeat(3)) { 3 } else { 1 };
+    let inner = text.get(width..text.len().checked_sub(width)?)?;
+    if quote == '`' && inner.contains("${") || syntax == Syntax::Ruby && quote == '"' && inner.contains("#{") {
+        return None;
+    }
+    Some(inner.to_string())
+}
+
+/// The value of keyword argument `key` (`key=…` in Python, `key: …` in an object or Ruby).
+fn keyword<'t>(args: &[&'t str], key: &str, separator: char) -> Option<&'t str> {
+    args.iter().find_map(|arg| {
+        let rest = arg.strip_prefix(key)?.trim_start();
+        let value = rest.strip_prefix(separator)?;
+        (!value.starts_with(separator) && !value.starts_with('=')).then_some(value.trim())
+    })
+}
+
+/// The byte offset of `inner`, a slice of `outer`, in `outer`.
+fn offset_in(outer: &str, inner: &str) -> usize {
+    (inner.as_ptr() as usize).saturating_sub(outer.as_ptr() as usize).min(outer.len())
+}
+
+// ---------------------------------------------------------------------------------------------
+// The files of a program.
+
+struct Tree<'r> {
+    root: &'r Path,
+    syntax: Syntax,
+    /// Paths relative to the root, `/`-separated, nearest the base first.
+    files: Vec<String>,
+    texts: RefCell<HashMap<String, Option<Rc<str>>>>,
+    budget: Cell<usize>,
+}
+
+fn is_test_file(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    name.contains(".test.") || name.contains(".spec.") || stem.starts_with("test_") || stem.ends_with("_test") || stem.ends_with("_spec") || stem.ends_with("Tests")
+}
+
+impl<'r> Tree<'r> {
+    /// The files below `base` (relative to `root`) with one of `extensions`, breadth first.
+    fn walk(root: &'r Path, base: &str, extensions: &[&str], syntax: Syntax) -> Self {
+        let mut files = Vec::new();
+        let mut pending = VecDeque::from([(root.join(base), 0usize)]);
+        let mut listed = 0;
+        while let Some((directory, depth)) = pending.pop_front() {
+            listed += 1;
+            if files.len() >= MAX_FILES || listed > MAX_DIRECTORIES {
+                break;
+            }
+            let mut entries: Vec<_> = std::fs::read_dir(&directory).into_iter().flatten().flatten().collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Ok(kind) = entry.file_type() else { continue };
+                if kind.is_dir() {
+                    if depth < MAX_DEPTH && !name.starts_with('.') && !SKIPPED.contains(&name.as_str()) {
+                        pending.push_back((entry.path(), depth + 1));
+                    }
+                } else if kind.is_file()
+                    && files.len() < MAX_FILES
+                    && extensions.iter().any(|extension| name.rsplit_once('.').is_some_and(|(_, found)| found == *extension))
+                    && !name.ends_with(".min.js")
+                    && !name.ends_with(".d.ts")
+                    && !is_test_file(&name)
+                {
+                    if let Ok(relative) = entry.path().strip_prefix(root) {
+                        files.push(relative.to_string_lossy().replace('\\', "/"));
+                    }
+                }
+            }
+        }
+        Tree { root, syntax, files, texts: RefCell::new(HashMap::new()), budget: Cell::new(MAX_TOTAL_BYTES) }
+    }
+
+    /// A file's text with its comments blanked; `None` past the size limits.
+    fn text(&self, file: &str) -> Option<Rc<str>> {
+        if let Some(known) = self.texts.borrow().get(file) {
+            return known.clone();
+        }
+        let path = self.root.join(file);
+        let read = std::fs::metadata(&path)
+            .ok()
+            .filter(|metadata| metadata.is_file() && metadata.len() <= MAX_FILE_BYTES && (metadata.len() as usize) <= self.budget.get())
+            .and_then(|_| std::fs::read_to_string(&path).ok());
+        if let Some(text) = &read {
+            self.budget.set(self.budget.get().saturating_sub(text.len()));
+        }
+        let text: Option<Rc<str>> = read.map(|text| Rc::from(blank_comments(&text, self.syntax)));
+        self.texts.borrow_mut().insert(file.to_string(), text.clone());
+        text
+    }
+
+    /// The files whose text contains `needle`, `first` (when given) before the others.
+    fn containing(&self, needle: &str, first: Option<&str>) -> Vec<(String, Rc<str>)> {
+        let ordered = first.map(str::to_string).into_iter().chain(self.files.iter().filter(|file| Some(file.as_str()) != first).cloned());
+        ordered.filter_map(|file| self.text(&file).filter(|text| text.contains(needle)).map(|text| (file, text))).collect()
+    }
+}
+
+/// The directory (relative to `root`) nearest above `file` for which `holds` is true.
+fn nearest(root: &Path, file: &str, holds: impl Fn(&Path) -> bool) -> Option<String> {
+    let mut directory = Path::new(file).parent().map(Path::to_path_buf).unwrap_or_default();
+    loop {
+        if holds(&root.join(&directory)) {
+            return Some(directory.to_string_lossy().replace('\\', "/"));
+        }
+        if !directory.pop() {
+            return None;
+        }
+    }
+}
+
+fn holds_any(names: &'static [&'static str]) -> impl Fn(&Path) -> bool {
+    move |directory: &Path| names.iter().any(|name| directory.join(name).is_file())
+}
+
+fn holds_extension(extension: &'static str) -> impl Fn(&Path) -> bool {
+    move |directory: &Path| {
+        std::fs::read_dir(directory).into_iter().flatten().flatten().any(|entry| entry.path().extension().is_some_and(|found| found == extension))
+    }
+}
+
+const PYTHON_MANIFESTS: &[&str] = &["manage.py", "pyproject.toml", "requirements.txt", "setup.py", "setup.cfg", "Pipfile"];
+
+fn common_directories(left: &str, right: &str) -> usize {
+    left.split('/').zip(right.split('/')).take_while(|(a, b)| a == b).count()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Python modules and imports.
+
+/// A module an import names: dotted parts, `anchored` when a relative import placed them from
+/// the repository root (else they end some file's path).
+#[derive(Clone, Debug, PartialEq)]
+struct Module {
+    parts: Vec<String>,
+    anchored: bool,
+}
+
+/// One name an import binds: `local` (`*` for a star import) to `module`, or to its `member`.
+#[derive(Clone, Debug)]
+struct Import {
+    local: String,
+    module: Module,
+    member: Option<String>,
+}
+
+/// The module path of a Python file (`pkg/views.py` → pkg.views, `pkg/__init__.py` → pkg).
+fn py_components(file: &str) -> Vec<String> {
+    let mut parts: Vec<String> = file.trim_end_matches(".py").split('/').filter(|part| !part.is_empty()).map(str::to_string).collect();
+    if parts.last().is_some_and(|last| last == "__init__") {
+        parts.pop();
+    }
+    parts
+}
+
+fn py_module(importer: &str, written: &str) -> Option<Module> {
+    let dots = written.chars().take_while(|c| *c == '.').count();
+    let rest: Vec<String> = written[dots..].split('.').map(str::trim).filter(|part| !part.is_empty()).map(str::to_string).collect();
+    if dots == 0 {
+        return (!rest.is_empty()).then_some(Module { parts: rest, anchored: false });
+    }
+    let mut package: Vec<String> = importer.split('/').map(str::to_string).collect();
+    package.pop();
+    for _ in 1..dots {
+        package.pop()?;
+    }
+    package.extend(rest);
+    (!package.is_empty()).then_some(Module { parts: package, anchored: true })
+}
+
+fn py_imports(file: &str, text: &str) -> Vec<Import> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut imports = Vec::new();
+    let mut at = 0;
+    while at < lines.len() {
+        let mut statement = lines[at].trim().to_string();
+        at += 1;
+        if !statement.starts_with("import ") && !statement.starts_with("from ") {
+            continue;
+        }
+        // `from x import (\n a,\n b,\n)` and backslash continuations, a few lines at most.
+        let mut joined = 0;
+        while (statement.ends_with('\\') || statement.matches('(').count() > statement.matches(')').count()) && at < lines.len() && joined < 200 {
+            statement = format!("{} {}", statement.trim_end_matches('\\'), lines[at].trim());
+            at += 1;
+            joined += 1;
+        }
+        let split_as = |item: &str| -> (String, Option<String>) {
+            match item.split_once(" as ") {
+                Some((name, alias)) => (name.trim().to_string(), Some(alias.trim().to_string())),
+                None => (item.trim().to_string(), None),
+            }
+        };
+        if let Some(rest) = statement.strip_prefix("import ") {
+            for item in rest.split(',') {
+                let (name, alias) = split_as(item);
+                let Some(module) = py_module(file, &name) else { continue };
+                match alias {
+                    Some(alias) => imports.push(Import { local: alias, module, member: None }),
+                    None => {
+                        // `import a.b` binds `a` (and `a.b` resolves through it).
+                        let first = Module { parts: vec![module.parts[0].clone()], anchored: false };
+                        imports.push(Import { local: name.clone(), module, member: None });
+                        imports.push(Import { local: first.parts[0].clone(), module: first, member: None });
+                    }
+                }
+            }
+        } else if let Some(rest) = statement.strip_prefix("from ") {
+            let Some((written, names)) = rest.split_once(" import ") else { continue };
+            let Some(module) = py_module(file, written.trim()) else { continue };
+            for item in names.trim().trim_start_matches('(').trim_end_matches(')').split(',') {
+                let (name, alias) = split_as(item);
+                if name.is_empty() {
+                    continue;
+                }
+                if name == "*" {
+                    imports.push(Import { local: "*".to_string(), module: module.clone(), member: None });
+                } else {
+                    imports.push(Import { local: alias.unwrap_or_else(|| name.clone()), module: module.clone(), member: Some(name) });
+                }
+            }
+        }
+    }
+    imports
+}
+
+/// The module a dotted expression denotes through the file's imports.
+fn py_module_of(dotted: &str, imports: &[Import]) -> Option<Module> {
+    let parts: Vec<&str> = dotted.split('.').map(str::trim).collect();
+    (1..=parts.len()).rev().find_map(|end| {
+        let key = parts[..end].join(".");
+        imports.iter().find(|import| import.local == key).map(|import| {
+            let mut module = import.module.clone();
+            module.parts.extend(import.member.iter().cloned());
+            module.parts.extend(parts[end..].iter().map(|part| part.to_string()));
+            module
+        })
+    })
+}
+
+/// True when `module` is `file`'s module, or a package that holds it (and re-exports from it).
+fn names_file(module: &Module, file: &str) -> bool {
+    let components = py_components(file);
+    if module.parts.is_empty() {
+        return false;
+    }
+    if module.anchored {
+        components.starts_with(&module.parts)
+    } else {
+        (module.parts.len()..=components.len()).any(|end| components[..end].ends_with(&module.parts))
+    }
+}
+
+/// True when the dotted `reference`, written in `importer`, is `name` defined in `target`.
+fn py_refers(reference: &str, imports: &[Import], importer: &str, target: &str, name: &str) -> bool {
+    let reference = reference.trim();
+    match reference.rsplit_once('.') {
+        Some((qualifier, last)) => last == name && py_module_of(qualifier, imports).is_some_and(|module| names_file(&module, target)),
+        None => {
+            let bound: Vec<&Import> = imports.iter().filter(|import| import.local == reference).collect();
+            if bound.is_empty() {
+                // Defined in the importer itself, or brought by a star import.
+                reference == name && (importer == target || imports.iter().any(|import| import.local == "*" && names_file(&import.module, target)))
+            } else {
+                // `from app.views import name` (or `… import other as name`).
+                bound.iter().any(|import| import.member.as_deref() == Some(name) && names_file(&import.module, target))
+            }
+        }
+    }
+}
+
+/// The file of a module, the one nearest `near` when several paths end with its name.
+fn py_module_file(tree: &Tree, module: &Module, near: &str) -> Option<String> {
+    let path = module.parts.join("/");
+    if module.anchored {
+        return [format!("{path}.py"), format!("{path}/__init__.py")].into_iter().find(|file| tree.root.join(file).is_file());
+    }
+    let mut found: Vec<&String> = tree.files.iter().filter(|file| py_components(file).ends_with(&module.parts)).collect();
+    found.sort_by_key(|file| (std::cmp::Reverse(common_directories(file, near)), file.len()));
+    found.first().map(|file| file.to_string())
+}
+
+/// The value of a Python expression that names a prefix: a literal, or a constant (`PREFIX`,
+/// `settings.API_V1_STR`) assigned one literal in the program.
+fn py_value(tree: &Tree, expression: &str) -> Result<String, ()> {
+    if let Some(value) = literal(expression, Syntax::Python) {
+        return Ok(value);
+    }
+    let name = expression.trim().rsplit('.').next().unwrap_or_default();
+    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return Err(());
+    }
+    let mut values = BTreeSet::new();
+    for (_, text) in tree.containing(name, None) {
+        for line in text.lines() {
+            let Some(rest) = line.trim_start().strip_prefix(name) else { continue };
+            let rest = rest.trim_start();
+            let rest = match rest.strip_prefix(':') {
+                Some(annotated) => annotated.split_once('=').map(|(_, value)| value).unwrap_or(""),
+                None => rest.strip_prefix('=').filter(|value| !value.starts_with('=')).unwrap_or(""),
+            };
+            if let Some(value) = literal(rest, Syntax::Python) {
+                values.insert(value);
+            }
+        }
+    }
+    if values.len() == 1 {
+        Ok(values.into_iter().next().unwrap_or_default())
+    } else {
+        Err(())
+    }
+}
+
+/// `name = Constructor(…)` (or `name: T = Constructor(…)`) at the start of a line of `text`:
+/// the constructor's last name and the offset of its opening parenthesis.
+fn py_constructed(text: &str, name: &str) -> Option<(String, usize)> {
+    if name.is_empty() {
+        return None;
+    }
+    text.lines().find_map(|line| {
+        let rest = line.trim_start().strip_prefix(name)?.trim_start();
+        let value = match rest.strip_prefix(':') {
+            Some(typed) => typed.split_once('=')?.1,
+            None => rest.strip_prefix('=').filter(|value| !value.starts_with('='))?,
+        };
+        let value = value.trim_start();
+        let constructor: String = value.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.').collect();
+        value[constructor.len()..].starts_with('(').then_some(())?;
+        let last = constructor.rsplit('.').next().unwrap_or_default().to_string();
+        Some((last, offset_in(text, value) + constructor.len()))
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// FastAPI and Flask: routers and blueprints included elsewhere.
+
+/// The prefixes the router or blueprint `receiver` of `file` is served under: its own
+/// (`APIRouter(prefix=…)`, `Blueprint(…, url_prefix=…)`) after the ones every
+/// `include_router`/`register_blueprint` of it adds, in this file or another that imports it.
+pub fn python_prefixes(root: &Path, file: &str, receiver: &str) -> Mounted {
+    let base = nearest(root, file, holds_any(PYTHON_MANIFESTS)).unwrap_or_default();
+    let tree = Tree::walk(root, &base, &["py"], Syntax::Python);
+    let mut visited = HashSet::new();
+    match py_prefixes(&tree, file, receiver, 0, &mut visited) {
+        Ok(Some(prefixes)) => Mounted::At(prefixes),
+        Ok(None) => Mounted::Unknown,
+        Err(()) => Mounted::Unresolvable,
+    }
+}
+
+fn py_prefixes(tree: &Tree, file: &str, receiver: &str, depth: usize, visited: &mut HashSet<(String, String)>) -> Result<Option<Vec<String>>, ()> {
+    if depth > MAX_NESTING || !visited.insert((file.to_string(), receiver.to_string())) {
+        return Ok(None);
+    }
+    let Some(text) = tree.text(file) else { return Ok(None) };
+    let Some((constructor, open)) = py_constructed(&text, receiver) else { return Ok(None) };
+    let own_key = match constructor.as_str() {
+        "FastAPI" | "Flask" | "Quart" | "Starlette" | "Sanic" => return Ok(Some(vec![String::new()])),
+        "APIRouter" => "prefix",
+        "Blueprint" | "APIBlueprint" => "url_prefix",
+        _ => return Ok(None),
+    };
+    let blueprint = own_key == "url_prefix";
+    // The constructor's arguments may span lines.
+    let arguments = closing(&text, open, Syntax::Python).map(|end| &text[open + 1..end]).unwrap_or("");
+    let arguments = split_top(arguments, ",", Syntax::Python);
+    let own = match keyword(&arguments, own_key, '=') {
+        Some(expression) => py_value(tree, expression)?,
+        None => String::new(),
+    };
+    let mut prefixes = Vec::new();
+    for (other, other_text) in tree.containing(if blueprint { "register_blueprint" } else { "include_router" }, Some(file)) {
+        let imports = py_imports(&other, &other_text);
+        for call in calls(&other_text, &["include_router", "register_blueprint"], Syntax::Python) {
+            let args = split_top(call.args, ",", Syntax::Python);
+            let Some(first) = args.first() else { continue };
+            let first = ["router=", "blueprint="].iter().find_map(|key| first.strip_prefix(key)).unwrap_or(first);
+            if call.receiver.is_empty() || first.contains('=') || !py_refers(first, &imports, &other, file, receiver) {
+                continue;
+            }
+            let mount = match keyword(&args, if call.name == "include_router" { "prefix" } else { "url_prefix" }, '=') {
+                Some(expression) => Some(py_value(tree, expression)?),
+                None => None,
+            };
+            let parents = py_prefixes(tree, &other, call.receiver, depth + 1, visited)?.unwrap_or_else(|| vec![String::new()]);
+            for parent in parents {
+                // FastAPI prepends the include's prefix to the router's; Flask's registration
+                // prefix replaces the blueprint's own.
+                let tail = if blueprint { mount.clone().unwrap_or_else(|| own.clone()) } else { join_route(&mount.clone().unwrap_or_default(), &own) };
+                prefixes.push(join_route(&parent, &tail));
+            }
+        }
+    }
+    if prefixes.is_empty() {
+        prefixes.push(own);
+    }
+    Ok(Some(prefixes))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Django: urls.py from the project's ROOT_URLCONF.
+
+struct Signature {
+    names: Vec<String>,
+    required: Vec<String>,
+    rest: bool,
+}
+
+struct PyView {
+    name: String,
+    method: &'static str,
+    /// A function view's parameters after `request`: the patterns that can call it.
+    signature: Option<Signature>,
+    /// A class view's method that holds the line.
+    member: Option<String>,
+    /// The `@action` on that method (a REST framework view set): whether it acts on one
+    /// object, and its URL path.
+    action: Option<(bool, String)>,
+    /// The URL keyword a view set's router names an object by (`lookup_url_kwarg`,
+    /// `lookup_field`, else `pk`).
+    lookup: String,
+}
+
+fn def_name(line: &str) -> Option<String> {
+    let rest = line.trim_start().trim_start_matches("async ").strip_prefix("def ")?;
+    let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+    (!name.is_empty()).then_some(name)
+}
+
+fn class_name(line: &str) -> Option<String> {
+    let rest = line.trim_start().strip_prefix("class ")?;
+    let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The view that holds `index`: the module-level function, or the class and the method of it.
+fn py_view(lines: &[&str], index: usize) -> Option<PyView> {
+    // The headers that enclose the line, innermost first.
+    let mut chain = Vec::new();
+    let mut bound = indentation(lines[index]);
+    for at in (0..=index).rev() {
+        let line = lines[at];
+        let header = def_name(line).is_some() || class_name(line).is_some();
+        if header && (indentation(line) < bound || at == index) {
+            chain.push(at);
+            bound = indentation(line);
+        }
+        if bound == 0 {
+            break;
+        }
+    }
+    let outer = *chain.last()?;
+    if indentation(lines[outer]) != 0 {
+        return None;
+    }
+    if let Some(class) = class_name(lines[outer]) {
+        let def = *chain.get(chain.len().checked_sub(2)?)?;
+        let method = def_name(lines[def])?;
+        let body: Vec<&str> = lines[outer + 1..].iter().take_while(|line| line.trim().is_empty() || indentation(line) > 0).copied().collect();
+        let defines = |name: &str| body.iter().any(|line| def_name(line).as_deref() == Some(name));
+        // The decorators above the method, which may span lines.
+        let mut first = def;
+        while first > outer + 1 && {
+            let above = lines[first - 1].trim_start();
+            above.starts_with('@') || above.starts_with(')') || indentation(lines[first - 1]) > indentation(lines[def]) && !above.is_empty()
+        } {
+            first -= 1;
+        }
+        // (The lines may start in the previous method's body: the nearest `@action` is this one's.)
+        let decorators = lines[first..def].join("\n");
+        let action = decorators.rfind("@action(").and_then(|at| {
+            let open = at + "@action".len();
+            let args = split_top(&decorators[open + 1..closing(&decorators, open, Syntax::Python)?], ",", Syntax::Python);
+            let detail = keyword(&args, "detail", '=').is_some_and(|value| value == "True");
+            let path = keyword(&args, "url_path", '=').and_then(|value| literal(value, Syntax::Python)).unwrap_or_else(|| method.clone());
+            let verb = keyword(&args, "methods", '=').and_then(crate::conventions::first_literal).and_then(|verb| method_of(&verb)).unwrap_or("GET");
+            Some((detail, path, verb))
+        });
+        let verb = match method.as_str() {
+            _ if action.is_some() => action.as_ref().map_or("GET", |(_, _, verb)| verb),
+            "get" | "list" | "retrieve" | "head" => "GET",
+            "post" | "create" | "perform_create" | "form_valid" | "form_invalid" => "POST",
+            "put" | "update" | "perform_update" => "PUT",
+            "patch" | "partial_update" => "PATCH",
+            "delete" | "destroy" | "perform_destroy" => "DELETE",
+            name if name.starts_with("get_") => "GET",
+            _ if defines("post") && !defines("get") => "POST",
+            _ => "GET",
+        };
+        let attribute = |name: &str| {
+            body.iter().find_map(|line| line.trim_start().strip_prefix(name)?.trim_start().strip_prefix('=').and_then(|value| literal(value, Syntax::Python)))
+        };
+        let lookup = attribute("lookup_url_kwarg").or_else(|| attribute("lookup_field")).unwrap_or_else(|| "pk".to_string());
+        return Some(PyView {
+            name: class,
+            method: verb,
+            signature: None,
+            member: Some(method),
+            action: action.map(|(detail, path, _)| (detail, path)),
+            lookup,
+        });
+    }
+    let name = def_name(lines[outer])?;
+    let mut method = None;
+    let mut at = outer;
+    while at > 0 && lines[at - 1].trim_start().starts_with('@') {
+        at -= 1;
+        let decorator = lines[at].trim();
+        if decorator.contains("require_POST") {
+            method = Some("POST");
+        } else if decorator.contains("require_GET") || decorator.contains("require_safe") {
+            method = Some("GET");
+        } else if decorator.starts_with("@require_http_methods") || decorator.starts_with("@api_view") {
+            method = decorator.split_once('(').and_then(|(_, rest)| crate::conventions::first_literal(rest)).and_then(|verb| method_of(&verb)).or(method);
+        }
+    }
+    let body: Vec<&str> = lines[outer + 1..].iter().take_while(|line| line.trim().is_empty() || indentation(line) > 0).copied().collect();
+    let body = body.join("\n");
+    let posts = ["request.POST", "request.FILES", "request.data", "method == \"POST\"", "method == 'POST'"].iter().any(|read| body.contains(read));
+    let method = method.unwrap_or(if posts { "POST" } else { "GET" });
+    // The signature, up to its closing parenthesis.
+    let header = lines[outer..].iter().take(30).copied().collect::<Vec<_>>().join("\n");
+    let open = header.find('(')?;
+    let close = closing(&header, open, Syntax::Python)?;
+    let mut names = Vec::new();
+    let mut required = Vec::new();
+    let mut rest = false;
+    for (position, parameter) in split_top(&header[open + 1..close], ",", Syntax::Python).into_iter().enumerate() {
+        if parameter.starts_with("**") {
+            rest = true;
+            continue;
+        }
+        if position == 0 || parameter.starts_with('*') || parameter == "/" {
+            continue;
+        }
+        let name: String = parameter.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        if !split_top(parameter, "=", Syntax::Python).get(1).is_some_and(|default| !default.is_empty()) {
+            required.push(name.clone());
+        }
+        names.push(name);
+    }
+    Some(PyView { name, method, signature: Some(Signature { names, required, rest }), member: None, action: None, lookup: String::new() })
+}
+
+/// The route a REST framework router gives the view set method that holds the finding:
+/// `<prefix>/` for the collection (`list`, `create`), `<prefix>/<lookup>/` for one object
+/// (`retrieve`, `update`, `partial_update`, `destroy`), an `@action`'s URL path below either.
+fn view_set_route(base: &str, view: &PyView, slash: &str) -> Option<String> {
+    let collection = format!("{}{slash}", base.trim_end_matches('/'));
+    let object = format!("{}/<{}>{slash}", base.trim_end_matches('/'), view.lookup);
+    let member = view.member.as_deref()?;
+    Some(match &view.action {
+        Some((true, path)) => format!("{}/{path}{slash}", object.trim_end_matches('/')),
+        Some((false, path)) => format!("{}/{path}{slash}", collection.trim_end_matches('/')),
+        None => match member {
+            "retrieve" | "update" | "partial_update" | "destroy" | "perform_update" | "perform_destroy" | "get_object" => object,
+            "list" | "create" | "perform_create" => collection,
+            // A helper both use (`get_queryset`, `get_serializer_class`): the collection's.
+            name if name.starts_with("get_") || name.starts_with("filter_") => collection,
+            _ => return None,
+        },
+    })
+}
+
+/// Records the routes of the view set `view` (in `target`) that the REST framework router
+/// `router`, made in `file`, registers under `prefix`; true when `router` is such a router.
+fn router_routes(tree: &Tree, file: &str, router: &str, prefix: &str, view: &PyView, target: &str, found: &mut Vec<(String, bool)>) -> bool {
+    let Some(text) = tree.text(file) else { return false };
+    let Some((constructor, open)) = py_constructed(&text, router) else { return false };
+    if !constructor.ends_with("Router") {
+        return false;
+    }
+    let arguments = closing(&text, open, Syntax::Python).map(|end| &text[open + 1..end]).unwrap_or("");
+    let slash = if keyword(&split_top(arguments, ",", Syntax::Python), "trailing_slash", '=') == Some("False") { "" } else { "/" };
+    let imports = py_imports(file, &text);
+    for call in calls(&text, &["register"], Syntax::Python) {
+        if call.receiver != router {
+            continue;
+        }
+        let args = split_top(call.args, ",", Syntax::Python);
+        let Some(registered) = args.first().and_then(|first| literal(first, Syntax::Python)) else { continue };
+        let Some(view_set) = args.get(1).copied().or_else(|| keyword(&args, "viewset", '=')) else { continue };
+        if !py_refers(view_set, &imports, file, target, &view.name) {
+            continue;
+        }
+        let registered = registered.trim_start_matches('^').trim_end_matches('$').trim_matches('/');
+        if let Some(route) = view_set_route(&format!("{prefix}{registered}"), view, slash) {
+            found.push((format!("/{}", route.trim_start_matches('/')), false));
+        }
+    }
+    true
+}
+
+/// A `re_path`/`url` regular expression as a route: named groups become placeholders; `None`
+/// for one that matches more than one spelling (classes, repetitions, alternatives).
+fn regex_route(pattern: &str) -> Option<String> {
+    let mut text = pattern.strip_prefix('^').unwrap_or(pattern);
+    if let Some(stripped) = text.strip_suffix('$') {
+        if !stripped.ends_with('\\') {
+            text = stripped;
+        }
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => {
+                let next = *chars.get(index + 1)?;
+                if !"./-_~:@!,;=".contains(next) {
+                    return None;
+                }
+                out.push(next);
+                index += 2;
+            }
+            '(' => {
+                let rest: String = chars[index..].iter().collect();
+                let name = rest.strip_prefix("(?P<")?.split('>').next()?.to_string();
+                let mut depth = 0;
+                let mut class = false;
+                let mut end = index;
+                while end < chars.len() {
+                    match chars[end] {
+                        '\\' => end += 1,
+                        '[' => class = true,
+                        ']' => class = false,
+                        '(' if !class => depth += 1,
+                        ')' if !class => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    end += 1;
+                }
+                if end >= chars.len() || chars.get(end + 1) == Some(&'?') {
+                    return None;
+                }
+                out.push_str(&format!("<{name}>"));
+                index = end + 1;
+            }
+            '?' if out.ends_with('/') && index + 1 == chars.len() => index += 1,
+            '[' | ']' | ')' | '*' | '+' | '?' | '|' | '{' | '}' | '^' | '$' => return None,
+            other => {
+                out.push(other);
+                index += 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The route of the view that holds `index` of `file`, from the url confs the project's
+/// `ROOT_URLCONF` includes (method by the view: a class view's method, a function view's
+/// decorators or what its body reads).
+pub fn django(root: &Path, file: &str, lines: &[&str], index: usize) -> Option<(String, String)> {
+    let view = py_view(lines, index)?;
+    let base = nearest(root, file, holds_any(&["manage.py"])).or_else(|| nearest(root, file, holds_any(PYTHON_MANIFESTS))).unwrap_or_default();
+    let tree = Tree::walk(root, &base, &["py"], Syntax::Python);
+    let mut found = Vec::new();
+    let mut visited = HashSet::new();
+    let target = Target { file, view: &view };
+    for urlconf in root_urlconfs(&tree) {
+        let Some(text) = tree.text(&urlconf) else { continue };
+        let imports = py_imports(&urlconf, &text);
+        visited.insert((urlconf.clone(), String::new()));
+        django_patterns(&tree, &urlconf, &text, &imports, "", 0, &target, &mut found, &mut visited);
+    }
+    let callable: Vec<(String, String)> = found
+        .into_iter()
+        .filter(|(route, extra)| {
+            let Some(signature) = &view.signature else { return true };
+            let names: Vec<&str> = route.split('/').filter_map(crate::exploit::placeholder_name).collect();
+            names.iter().all(|name| signature.rest || signature.names.iter().any(|parameter| parameter == name))
+                && (*extra || signature.required.iter().all(|parameter| names.contains(&parameter.as_str())))
+        })
+        .map(|(route, _)| (view.method.to_string(), route))
+        .collect();
+    most_specific(callable)
+}
+
+/// The project's root url confs: the modules `ROOT_URLCONF` names, else the `urls.py` beside a
+/// settings or server module, else the only `urls.py`.
+fn root_urlconfs(tree: &Tree) -> Vec<String> {
+    let settings = |file: &&String| file.contains("settings");
+    let mut modules = BTreeSet::new();
+    for pass in 0..2 {
+        for file in tree.files.iter().filter(|file| (pass == 0) == settings(file)) {
+            let Some(text) = tree.text(file).filter(|text| text.contains("ROOT_URLCONF")) else { continue };
+            for line in text.lines() {
+                if let Some(value) = line.trim_start().strip_prefix("ROOT_URLCONF").and_then(|rest| rest.trim_start().strip_prefix('=')).and_then(|value| literal(value, Syntax::Python)) {
+                    modules.insert(value);
+                }
+            }
+        }
+        if !modules.is_empty() {
+            break;
+        }
+    }
+    let mut roots: Vec<String> = modules
+        .iter()
+        .filter_map(|module| py_module_file(tree, &Module { parts: module.split('.').map(str::to_string).collect(), anchored: false }, ""))
+        .collect();
+    if roots.is_empty() {
+        let urls: Vec<&String> = tree.files.iter().filter(|file| file.ends_with("urls.py") && (*file == "urls.py" || file.ends_with("/urls.py"))).collect();
+        roots = urls
+            .iter()
+            .filter(|file| {
+                let directory = Path::new(file.as_str()).parent().unwrap_or(Path::new(""));
+                ["settings.py", "wsgi.py", "asgi.py"].iter().any(|beside| tree.root.join(directory).join(beside).is_file())
+            })
+            .map(|file| file.to_string())
+            .collect();
+        if roots.is_empty() && urls.len() == 1 {
+            roots.push(urls[0].clone());
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+/// The view a route is looked for: the file that defines it, and what it is.
+struct Target<'v> {
+    file: &'v str,
+    view: &'v PyView,
+}
+
+/// The file whose module makes the REST framework router `router` named in `file`: `file`
+/// itself, or the module it imports the router from.
+fn router_file(tree: &Tree, file: &str, imports: &[Import], router: &str) -> Option<String> {
+    if !router.bytes().all(is_ident) {
+        return None;
+    }
+    if tree.text(file).is_some_and(|text| py_constructed(&text, router).is_some()) {
+        return Some(file.to_string());
+    }
+    let import = imports.iter().find(|import| import.local == router && import.member.is_some())?;
+    py_module_file(tree, &import.module, file)
+}
+
+/// Records, in `found`, the routes of `text`'s url patterns (under `prefix`) that reach the
+/// target view, following includes and REST framework routers; each with whether the pattern
+/// gives the view extra keyword arguments.
+#[allow(clippy::too_many_arguments)]
+fn django_patterns(
+    tree: &Tree,
+    file: &str,
+    text: &str,
+    imports: &[Import],
+    prefix: &str,
+    depth: usize,
+    target: &Target,
+    found: &mut Vec<(String, bool)>,
+    visited: &mut HashSet<(String, String)>,
+) {
+    if depth > MAX_NESTING {
+        return;
+    }
+    // `urlpatterns += router.urls` (outside any `include`): the router's routes at this prefix.
+    for (at, _) in text.match_indices(".urls") {
+        let router: String = text[..at].chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
+        let before = text[..at - router.len()].trim_end();
+        if router.is_empty() || before.ends_with('(') || before.ends_with('.') || !(before.ends_with('=') || before.ends_with('+')) {
+            continue;
+        }
+        if let Some(made_in) = router_file(tree, file, imports, &router) {
+            if visited.insert((format!("{made_in}#{router}"), prefix.to_string())) {
+                router_routes(tree, &made_in, &router, prefix, target.view, target.file, found);
+            }
+        }
+    }
+    for call in calls(text, &["path", "re_path", "url"], Syntax::Python) {
+        if !call.receiver.is_empty() {
+            continue;
+        }
+        let args = split_top(call.args, ",", Syntax::Python);
+        if args.len() < 2 {
+            continue;
+        }
+        let Some(written) = literal(args[0], Syntax::Python) else { continue };
+        let Some(segment) = (if call.name == "path" { Some(written) } else { regex_route(&written) }) else { continue };
+        let route = format!("{prefix}{segment}");
+        let view = args[1];
+        if let Some(inner) = view.strip_prefix("include").map(str::trim_start).filter(|inner| inner.starts_with('(')) {
+            let Some(close) = closing(inner, 0, Syntax::Python) else { continue };
+            let included = split_top(&inner[1..close], ",", Syntax::Python);
+            let Some(first) = included.first().copied() else { continue };
+            if first.starts_with('[') {
+                // An inline list of patterns.
+                django_patterns(tree, file, first, imports, &route, depth + 1, target, found, visited);
+                continue;
+            }
+            // `include('app.urls')`, `include(('app.urls', 'app'))`, `include(app_urls)`.
+            let first = match first.strip_prefix('(').and_then(|tuple| tuple.strip_suffix(')')) {
+                Some(tuple) => split_top(tuple, ",", Syntax::Python).first().copied().unwrap_or(""),
+                None => first,
+            };
+            // `include(router.urls)`: a REST framework router's view sets.
+            if let Some(made_in) = first.strip_suffix(".urls").and_then(|router| router_file(tree, file, imports, router)) {
+                let router = first.trim_end_matches(".urls");
+                if visited.insert((format!("{made_in}#{router}"), route.clone())) {
+                    router_routes(tree, &made_in, router, &route, target.view, target.file, found);
+                }
+                continue;
+            }
+            let module = match literal(first, Syntax::Python) {
+                Some(dotted) => Some(Module { parts: dotted.split('.').map(str::to_string).collect(), anchored: false }),
+                None => py_module_of(first, imports),
+            };
+            let Some(included_file) = module.and_then(|module| py_module_file(tree, &module, file)) else { continue };
+            if !visited.insert((included_file.clone(), route.clone())) {
+                continue;
+            }
+            let Some(included_text) = tree.text(&included_file) else { continue };
+            let included_imports = py_imports(&included_file, &included_text);
+            django_patterns(tree, &included_file, &included_text, &included_imports, &route, depth + 1, target, found, visited);
+            continue;
+        }
+        let extra = args.get(2).is_some_and(|third| third.starts_with('{'));
+        if let Some(dotted) = literal(view, Syntax::Python) {
+            // A view named by its dotted path (Django before 2.0).
+            if let Some((module, name)) = dotted.rsplit_once('.') {
+                let module = Module { parts: module.split('.').map(str::to_string).collect(), anchored: false };
+                if name == target.view.name && names_file(&module, target.file) {
+                    found.push((format!("/{}", route.trim_start_matches('/')), extra));
+                }
+            }
+            continue;
+        }
+        // `views.fn`, `ItemView.as_view()`, `login_required(views.fn)`: any name in it. A view
+        // set's `as_view({'get': 'list'})` maps methods itself: only to the one named.
+        if view.contains("as_view({") && target.view.member.as_ref().is_some_and(|member| !view.contains(&format!("'{member}'")) && !view.contains(&format!("\"{member}\""))) {
+            continue;
+        }
+        let cleaned = view.replace(".as_view", "");
+        let names = cleaned.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.')).filter(|name| !name.is_empty());
+        if names.into_iter().any(|name| py_refers(name, imports, file, target.file, &target.view.name)) {
+            found.push((format!("/{}", route.trim_start_matches('/')), extra));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Express and Koa: routers mounted with `use`.
+
+/// What a name in another file is bound to in the router's file: its default export (or the
+/// whole CommonJS module), one named export, or the module's namespace.
+#[derive(Clone, Debug, PartialEq)]
+enum Binding {
+    Default,
+    Named(String),
+    Namespace,
+}
+
+const SCRIPT_EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "ts", "mts", "cts", "jsx", "tsx"];
+
+fn normalize(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+/// The file a module specifier names, from `importer` (relative specifiers, and the `@/`/`~/`
+/// aliases for the program's `src`).
+fn script_resolve(root: &Path, base: &str, importer: &str, specifier: &str) -> Option<String> {
+    let joined = if specifier.starts_with("./") || specifier.starts_with("../") || specifier == "." || specifier == ".." {
+        let directory = importer.rsplit_once('/').map_or("", |(directory, _)| directory);
+        normalize(&format!("{directory}/{specifier}"))
+    } else {
+        let rest = specifier.strip_prefix("@/").or(specifier.strip_prefix("~/"))?;
+        normalize(&format!("{base}/src/{rest}"))
+    };
+    let stem = ["js", "mjs", "cjs", "jsx"].iter().find_map(|extension| joined.strip_suffix(&format!(".{extension}"))).unwrap_or(&joined);
+    let mut candidates = vec![joined.clone()];
+    candidates.extend(SCRIPT_EXTENSIONS.iter().map(|extension| format!("{stem}.{extension}")));
+    candidates.extend(SCRIPT_EXTENSIONS.iter().map(|extension| format!("{joined}/index.{extension}")));
+    candidates.into_iter().find(|candidate| root.join(candidate).is_file())
+}
+
+/// The names `text` (in `importer`) binds to `target`'s exports: `const x = require('./t')`,
+/// `const { a, b: c } = require('./t')`, `require('./t').x`, `import x, { a as b } from './t'`,
+/// `import * as ns from './t'`.
+fn script_bindings(root: &Path, base: &str, importer: &str, text: &str, target: &str) -> Vec<(String, Binding)> {
+    let mut bindings = Vec::new();
+    let bytes = text.as_bytes();
+    let resolves = |specifier: &str| script_resolve(root, base, importer, specifier).as_deref() == Some(target);
+    let mut at = 0;
+    while let Some(found) = text[at..].find("require(") {
+        let start = at + found;
+        at = start + 8;
+        if start > 0 && is_ident(bytes[start - 1]) {
+            continue;
+        }
+        let Some(close) = closing(text, start + 7, Syntax::Script) else { continue };
+        if !literal(&text[start + 8..close], Syntax::Script).is_some_and(|specifier| resolves(&specifier)) {
+            continue;
+        }
+        let after = text[close + 1..].trim_start();
+        let member = after.strip_prefix('.').map(|rest| rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect::<String>());
+        let statement = text[..start].rsplit(['\n', ';']).next().unwrap_or("").trim_end();
+        let Some(left) = statement.strip_suffix('=') else { continue };
+        let left = left.trim();
+        let left = ["const ", "let ", "var ", "import "].iter().find_map(|keyword| left.rsplit_once(keyword).map(|(_, rest)| rest)).unwrap_or(left).trim();
+        if let Some(inner) = left.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) {
+            for item in inner.split(',') {
+                let (exported, local) = item.split_once(':').map_or((item.trim(), item.trim()), |(exported, local)| (exported.trim(), local.trim()));
+                if !exported.is_empty() {
+                    bindings.push((local.to_string(), Binding::Named(exported.to_string())));
+                }
+            }
+        } else if !left.is_empty() && left.bytes().all(is_ident) {
+            let binding = match member.as_deref() {
+                None | Some("default") => Binding::Default,
+                Some(name) => Binding::Named(name.to_string()),
+            };
+            bindings.push((left.to_string(), binding));
+        }
+    }
+    let mut at = 0;
+    while let Some(found) = text[at..].find("import") {
+        let start = at + found;
+        at = start + 6;
+        if start > 0 && is_ident(bytes[start - 1]) || bytes.get(start + 6).is_some_and(|byte| is_ident(*byte)) {
+            continue;
+        }
+        let line_before = text[..start].rsplit('\n').next().unwrap_or("").trim();
+        if !(line_before.is_empty() || line_before.ends_with(';')) {
+            continue;
+        }
+        // The clause runs to `from '<specifier>'`.
+        let rest = &text[start + 6..];
+        let Some(from) = keyword_from(rest) else { continue };
+        let clause = rest[..from].trim();
+        if clause.contains([';', '\'', '"', '`']) || clause.starts_with("type ") {
+            continue;
+        }
+        let after = rest[from + 4..].trim_start();
+        let end = literal_end(after.as_bytes(), 0, Syntax::Script).unwrap_or(0);
+        if !literal(&after[..end], Syntax::Script).is_some_and(|specifier| resolves(&specifier)) {
+            continue;
+        }
+        let (default, named) = match clause.find('{') {
+            Some(open) => (clause[..open].trim().trim_end_matches(',').trim(), Some(clause[open..].trim())),
+            None => (clause, None),
+        };
+        for part in default.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+            if let Some(namespace) = part.strip_prefix("* as ") {
+                bindings.push((namespace.trim().to_string(), Binding::Namespace));
+            } else if part.bytes().all(is_ident) {
+                bindings.push((part.to_string(), Binding::Default));
+            }
+        }
+        if let Some(named) = named.and_then(|named| named.strip_prefix('{')).and_then(|named| named.split('}').next()) {
+            for item in named.split(',').map(str::trim).filter(|item| !item.is_empty()) {
+                let (exported, local) = item.split_once(" as ").map_or((item, item), |(exported, local)| (exported.trim(), local.trim()));
+                bindings.push((local.to_string(), if exported == "default" { Binding::Default } else { Binding::Named(exported.to_string()) }));
+            }
+        }
+    }
+    bindings
+}
+
+/// Where the `from` keyword of an import clause starts in `rest` (the text after `import`).
+fn keyword_from(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let mut search = 0;
+    while let Some(found) = rest[search..].find("from") {
+        let at = search + found;
+        search = at + 4;
+        if rest[..at].contains(';') || at > 4000 {
+            return None;
+        }
+        let before = at == 0 || bytes[at - 1].is_ascii_whitespace() || bytes[at - 1] == b'}';
+        if before && rest[at + 4..].trim_start().starts_with(['\'', '"']) {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// The identifier a file exports as its default (`module.exports = x`, `export default x`):
+/// `Some("")` when it exports something else, `None` when it has no default export.
+fn default_export(text: &str) -> Option<String> {
+    let common = text
+        .match_indices("module.exports")
+        .find_map(|(at, _)| text[at + "module.exports".len()..].trim_start().strip_prefix('=').filter(|rest| !rest.starts_with('=')));
+    let after = common.or_else(|| text.find("export default ").map(|at| &text[at + "export default ".len()..]))?;
+    let after = after.trim_start();
+    let value: String = after.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect();
+    let rest = after[value.len()..].trim_start();
+    let plain = !value.is_empty() && !["function", "class", "async", "new"].contains(&value.as_str()) && (rest.is_empty() || rest.starts_with([';', '\n', '\r']));
+    Some(if plain { value } else { String::new() })
+}
+
+/// True when `name`, exported by the router's file, is the router `receiver`.
+fn exports_as(text: &str, name: &str, receiver: &str) -> bool {
+    name == receiver
+        || text.contains(&format!("exports.{name} = {receiver}"))
+        || text.contains(&format!("{receiver} as {name}"))
+        || text.contains(&format!("{name}: {receiver}"))
+}
+
+/// The prefixes the router `receiver` of `file` is served under: the paths every `use` that
+/// mounts it adds (in this file, or in another that requires or imports it, nested routers
+/// followed up to the application), and a Koa router's own prefix.
+pub fn script_prefixes(root: &Path, file: &str, receiver: &str) -> Mounted {
+    let base = nearest(root, file, holds_any(&["package.json"])).unwrap_or_default();
+    let tree = Tree::walk(root, &base, SCRIPT_EXTENSIONS, Syntax::Script);
+    let mut visited = HashSet::new();
+    match script_prefixes_in(&tree, &base, file, receiver, 0, &mut visited) {
+        Ok(Some(prefixes)) => Mounted::At(prefixes),
+        Ok(None) => Mounted::Unknown,
+        Err(()) => Mounted::Unresolvable,
+    }
+}
+
+/// The receiver that stands for a module's anonymous default export
+/// (`export default Router().use(…)`); no identifier can be spelled so.
+const DEFAULT_EXPORT: &str = "export default";
+
+/// The router a chained call (`.use` after a `)`) belongs to: `api` in
+/// `const api = Router()\n  .use(a)\n  .use(b)`, the default export in
+/// `export default Router().use('/api', api)`.
+fn chain_owner(text: &str, at: usize) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut dot = at.checked_sub(1).filter(|dot| bytes[*dot] == b'.')?;
+    for _ in 0..64 {
+        // The end of the previous link of the chain: `…)`.
+        let end = bytes[..dot].iter().rposition(|byte| !byte.is_ascii_whitespace())?;
+        if bytes[end] != b')' {
+            return None;
+        }
+        let mut depth = 0usize;
+        let open = (0..=end).rev().find(|index| {
+            match bytes[*index] {
+                b')' => depth += 1,
+                b'(' => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        })?;
+        let start = open - bytes[..open].iter().rev().take_while(|byte| is_ident(**byte) || **byte == b'.').count();
+        if bytes[start] == b'.' {
+            dot = start;
+            continue;
+        }
+        // The chain's head (`Router()`, `express.Router()`): what it is assigned to.
+        let before = text[..start].trim_end();
+        if before.ends_with(DEFAULT_EXPORT) || before.ends_with("module.exports =") {
+            return Some(DEFAULT_EXPORT.to_string());
+        }
+        let left = before.strip_suffix('=').filter(|left| !left.ends_with(['=', '!', '<', '>']))?.trim_end();
+        let name = &left[left.len() - left.bytes().rev().take_while(|byte| is_ident(*byte)).count()..];
+        return (!name.is_empty()).then(|| name.to_string());
+    }
+    None
+}
+
+/// The right side of `const|let|var name (: Type)? = …`, up to the end of its statement.
+fn script_assignment<'t>(text: &'t str, name: &str) -> Option<&'t str> {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while let Some(found) = text[at..].find(name) {
+        let start = at + found;
+        at = start + name.len();
+        let before = text[..start].trim_end();
+        let declared = ["const", "let", "var"].iter().any(|keyword| before.ends_with(keyword) && !before[..before.len() - keyword.len()].ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+        if !declared || bytes.get(at).is_some_and(|byte| is_ident(*byte)) {
+            continue;
+        }
+        let rest = &text[at..];
+        let rest = match rest.trim_start().strip_prefix(':') {
+            Some(typed) => &typed[typed.find('=')?..],
+            None => rest.trim_start(),
+        };
+        let value = rest.strip_prefix('=')?.trim_start();
+        let offset = offset_in(text, value);
+        let mut end = offset;
+        while end < bytes.len() && !matches!(bytes[end], b';' | b'\n') {
+            if let Some(after) = literal_end(bytes, end, Syntax::Script) {
+                end = after;
+                continue;
+            }
+            if matches!(bytes[end], b'(' | b'[' | b'{') {
+                end = closing(text, end, Syntax::Script).unwrap_or(bytes.len() - 1);
+            }
+            end += 1;
+        }
+        return Some(&text[offset..end.min(bytes.len())]);
+    }
+    None
+}
+
+/// The value of an expression naming a mount path: a literal, a template or concatenation of
+/// constants, a constant (`const API = '/api'`, `process.env.X || '/api'`), first of an array.
+fn script_value(tree: &Tree, text: &str, expression: &str, depth: usize) -> Result<String, ()> {
+    let expression = expression.trim();
+    if depth > 4 {
+        return Err(());
+    }
+    if let Some(value) = literal(expression, Syntax::Script) {
+        return Ok(value);
+    }
+    if let Some(inner) = expression.strip_prefix('`').and_then(|rest| rest.strip_suffix('`')) {
+        let mut value = String::new();
+        let mut rest = inner;
+        while let Some((before, after)) = rest.split_once("${") {
+            value.push_str(before);
+            let (name, after) = after.split_once('}').ok_or(())?;
+            value.push_str(&script_value(tree, text, name, depth + 1)?);
+            rest = after;
+        }
+        value.push_str(rest);
+        return Ok(value);
+    }
+    if let Some(inner) = expression.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        return script_value(tree, text, split_top(inner, ",", Syntax::Script).first().ok_or(())?, depth + 1);
+    }
+    for operator in ["||", "??"] {
+        let alternatives = split_top(expression, operator, Syntax::Script);
+        if alternatives.len() == 2 && alternatives[0].starts_with("process.env.") {
+            return script_value(tree, text, alternatives[1], depth + 1);
+        }
+    }
+    let parts = split_top(expression, "+", Syntax::Script);
+    if parts.len() > 1 {
+        return parts.iter().map(|part| script_value(tree, text, part, depth + 1)).collect();
+    }
+    let name = expression.rsplit('.').next().unwrap_or_default();
+    if name.is_empty() || !name.bytes().all(is_ident) {
+        return Err(());
+    }
+    if let Some(value) = script_assignment(text, name) {
+        return script_value(tree, text, value, depth + 1);
+    }
+    // A constant of another file (a config module): one literal value for the name anywhere.
+    let mut values = BTreeSet::new();
+    for (_, other) in tree.containing(name, None) {
+        for line in other.lines() {
+            let Some(position) = line.find(name) else { continue };
+            if position > 0 && is_ident(line.as_bytes()[position - 1]) {
+                continue;
+            }
+            let rest = line[position + name.len()..].trim_start();
+            let rest = rest.strip_prefix([':', '=']).filter(|rest| !rest.starts_with('=')).unwrap_or("");
+            let rest = rest.trim().trim_end_matches([',', ';']);
+            if let Some(value) = literal(rest, Syntax::Script) {
+                values.insert(value);
+            }
+        }
+    }
+    if values.len() == 1 {
+        Ok(values.into_iter().next().unwrap_or_default())
+    } else {
+        Err(())
+    }
+}
+
+fn script_prefixes_in(tree: &Tree, base: &str, file: &str, receiver: &str, depth: usize, visited: &mut HashSet<(String, String)>) -> Result<Option<Vec<String>>, ()> {
+    if depth > MAX_NESTING || !visited.insert((file.to_string(), receiver.to_string())) {
+        return Ok(None);
+    }
+    let Some(text) = tree.text(file) else { return Ok(None) };
+    let made = if receiver == DEFAULT_EXPORT {
+        // The anonymous default export's expression, its start at most.
+        let rest = text.find("export default ").map(|at| &text[at + DEFAULT_EXPORT.len() + 1..]).or_else(|| text.find("module.exports =").map(|at| &text[at + 16..]));
+        rest.map(|rest| rest.char_indices().nth(400).map_or(rest, |(at, _)| &rest[..at]))
+    } else {
+        script_assignment(&text, receiver)
+    };
+    let Some(made) = made else { return Ok(None) };
+    let compact: String = made.chars().filter(|c| !c.is_whitespace()).collect();
+    let application = ["express()", "newKoa(", "Koa()", "require('express')()", "require(\"express\")()"].iter().any(|start| compact.starts_with(start));
+    if application {
+        return Ok(Some(vec![String::new()]));
+    }
+    if !compact.contains("Router(") && !compact.contains("Router<") {
+        return Ok(None);
+    }
+    // A Koa router's own prefix: `new Router({ prefix: '/x' })` or `router.prefix('/x')`.
+    let own = made
+        .split("prefix")
+        .nth(1)
+        .and_then(|rest| rest.trim_start().strip_prefix(':'))
+        .map(|rest| rest.split([',', '}']).next().unwrap_or(""))
+        .map(|expression| script_value(tree, &text, expression, 0))
+        .or_else(|| calls(&text, &["prefix"], Syntax::Script).into_iter().find(|call| call.receiver == receiver).map(|call| script_value(tree, &text, call.args, 0)))
+        .transpose()?
+        .unwrap_or_default();
+    let exported = default_export(&text);
+    let stem = Path::new(file).file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+    let named = if stem == "index" { Path::new(file).parent().and_then(Path::file_name).map(|name| name.to_string_lossy().into_owned()).unwrap_or_default() } else { stem };
+    let mut prefixes = Vec::new();
+    for (other, other_text) in tree.containing(".use(", Some(file)) {
+        let same = other == file;
+        if !same && !other_text.contains(&named) {
+            continue;
+        }
+        let bindings = if same { Vec::new() } else { script_bindings(tree.root, base, &other, &other_text, file) };
+        // True when an argument of `use` is the router.
+        let mounts = |argument: &str| -> bool {
+            let argument = argument.trim();
+            let argument = [".routes()", ".middleware()", ".allowedMethods()"].iter().find_map(|call| argument.strip_suffix(call)).unwrap_or(argument);
+            if same {
+                return argument == receiver;
+            }
+            // `require('./x')`, `require('./x').member`, `name`, `name.member`.
+            let (head, member) = if argument.starts_with("require(") {
+                match closing(argument, 7, Syntax::Script) {
+                    Some(close) => (&argument[..=close], argument[close + 1..].strip_prefix('.')),
+                    None => return false,
+                }
+            } else {
+                match argument.split_once('.') {
+                    Some((head, member)) => (head, Some(member)),
+                    None => (argument, None),
+                }
+            };
+            // The module's default export is the router (or the file says nothing else).
+            let default = || receiver == DEFAULT_EXPORT || exported.as_deref().is_none_or(|name| name == receiver);
+            if let Some(inner) = head.strip_prefix("require(").and_then(|rest| rest.strip_suffix(')')) {
+                if !literal(inner, Syntax::Script).is_some_and(|specifier| script_resolve(tree.root, base, &other, &specifier).as_deref() == Some(file)) {
+                    return false;
+                }
+                return match member {
+                    None | Some("default") => default(),
+                    Some(member) => exports_as(&text, member, receiver),
+                };
+            }
+            bindings.iter().filter(|(local, _)| local == head).any(|(_, binding)| match (binding, member) {
+                (Binding::Default, None) | (Binding::Default | Binding::Namespace, Some("default")) => default(),
+                (Binding::Default | Binding::Namespace, Some(member)) => exports_as(&text, member, receiver),
+                (Binding::Named(name), None) => exports_as(&text, name, receiver),
+                _ => false,
+            })
+        };
+        for call in calls(&other_text, &["use"], Syntax::Script) {
+            // `app.use(…)`, or a link of a chain (`Router().use(a).use(b)`) whose owner is named.
+            let owner = if call.receiver.is_empty() { chain_owner(&other_text, call.at) } else { Some(call.receiver.to_string()) };
+            let Some(owner) = owner else { continue };
+            let args = split_top(call.args, ",", Syntax::Script);
+            let Some(first) = args.first() else { continue };
+            let pathlike = first.starts_with(['\'', '"', '`', '['])
+                || args.len() > 1
+                    && first.bytes().all(|byte| is_ident(byte) || byte == b'.')
+                    && !mounts(first)
+                    && (first.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c == '.')
+                        || ["prefix", "path", "base", "url", "route", "mount"].iter().any(|word| first.to_ascii_lowercase().contains(word)));
+            let mounted = if pathlike { &args[1..] } else { &args[..] };
+            if !mounted.iter().any(|argument| mounts(argument)) {
+                continue;
+            }
+            let path = if pathlike { script_value(tree, &other_text, first, 0)? } else { String::new() };
+            let parents = script_prefixes_in(tree, base, &other, &owner, depth + 1, visited)?.unwrap_or_else(|| vec![String::new()]);
+            for parent in parents {
+                prefixes.push(join_route(&join_route(&parent, &path), &own));
+            }
+        }
+    }
+    if prefixes.is_empty() {
+        prefixes.push(own);
+    }
+    Ok(Some(prefixes))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rails: config/routes.rb.
+
+struct RailsRoute {
+    method: String,
+    path: String,
+    controller: String,
+    action: String,
+}
+
+/// The route of the controller action that holds `index` of `file`
+/// (`app/controllers/<namespace>/<name>_controller.rb`), from `config/routes.rb`.
+pub fn rails(root: &Path, file: &str, lines: &[&str], index: usize) -> Option<(String, String)> {
+    let at = file.match_indices("app/controllers/").map(|(at, _)| at).find(|at| *at == 0 || file.as_bytes()[at - 1] == b'/')?;
+    let controller = file[at + "app/controllers/".len()..].strip_suffix("_controller.rb")?;
+    let action = ruby_action(lines, index)?;
+    let mut parser = RailsParser { root, app: &file[..at], frames: vec![Frame::default()], routes: Vec::new(), drawn: 0 };
+    parser.parse("config/routes.rb");
+    most_specific(parser.routes.into_iter().filter(|route| route.controller == controller && route.action == action).map(|route| (route.method, route.path)).collect())
+}
+
+/// The public instance method that holds the line.
+fn ruby_action(lines: &[&str], index: usize) -> Option<String> {
+    let own = indentation(lines[index]);
+    let definition = |line: &str| -> Option<(bool, String)> {
+        let trimmed = line.trim_start();
+        let (hidden, rest) = match trimmed.strip_prefix("private def ").or(trimmed.strip_prefix("protected def ")) {
+            Some(rest) => (true, rest),
+            None => (false, trimmed.strip_prefix("def ")?),
+        };
+        let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '?' | '!')).collect();
+        Some((hidden, name))
+    };
+    let at = (0..=index).rev().find(|at| definition(lines[*at]).is_some() && (indentation(lines[*at]) < own || *at == index))?;
+    let (hidden, name) = definition(lines[at])?;
+    if hidden || name.contains('.') || name.is_empty() {
+        return None;
+    }
+    let depth = indentation(lines[at]);
+    for line in lines[..at].iter().rev() {
+        let trimmed = line.trim();
+        if indentation(line) < depth && (trimmed.starts_with("class ") || trimmed.starts_with("module ")) {
+            break;
+        }
+        if indentation(line) == depth && (trimmed == "private" || trimmed == "protected") {
+            return None;
+        }
+    }
+    Some(name)
+}
+
+#[derive(Clone, Default)]
+struct Resource {
+    controller: String,
+    member: String,
+    collection: String,
+}
+
+#[derive(Clone, Default)]
+struct Frame {
+    /// Prefix of the paths declared in the block.
+    path: String,
+    /// Prefix of the controllers (`api/v1/`).
+    module: String,
+    /// The controller of routes that name only an action.
+    controller: Option<String>,
+    resource: Option<Resource>,
+    /// Inside a `concern` block: declared, not routed.
+    skip: bool,
+}
+
+struct RailsParser<'r> {
+    root: &'r Path,
+    app: &'r str,
+    frames: Vec<Frame>,
+    routes: Vec<RailsRoute>,
+    drawn: usize,
+}
+
+fn ruby_value(text: &str) -> Option<String> {
+    let text = text.trim();
+    if let Some(symbol) = text.strip_prefix(':') {
+        let symbol = literal(symbol, Syntax::Ruby).unwrap_or_else(|| symbol.to_string());
+        return (!symbol.is_empty() && symbol.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '/' | '?' | '!'))).then_some(symbol);
+    }
+    literal(text, Syntax::Ruby)
+}
+
+fn ruby_list(text: &str) -> Vec<String> {
+    let text = text.trim();
+    if let Some(inner) = ["%i[", "%w[", "%i(", "%w("].iter().find_map(|open| text.strip_prefix(open)) {
+        return inner.trim_end_matches([']', ')']).split_whitespace().map(str::to_string).collect();
+    }
+    if let Some(inner) = text.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        return split_top(inner, ",", Syntax::Ruby).into_iter().filter_map(ruby_value).collect();
+    }
+    ruby_value(text).into_iter().collect()
+}
+
+/// A routing method's arguments: positional ones, and options (`key: v`, `:key => v`; the
+/// `'path' => 'c#a'` form gives the path and a `to` option).
+fn ruby_args(text: &str) -> (Vec<String>, Vec<(String, String)>) {
+    let text = text.trim();
+    let text = match text.strip_prefix('(').filter(|_| closing(text, 0, Syntax::Ruby) == Some(text.len() - 1)) {
+        Some(inner) => &inner[..inner.len() - 1],
+        None => text,
+    };
+    let mut positional = Vec::new();
+    let mut options = Vec::new();
+    for (index, piece) in split_top(text, ",", Syntax::Ruby).into_iter().enumerate() {
+        let rocket = split_top(piece, "=>", Syntax::Ruby);
+        if rocket.len() == 2 {
+            match rocket[0].strip_prefix(':').filter(|_| index > 0) {
+                Some(key) => options.push((key.to_string(), rocket[1].to_string())),
+                None => {
+                    positional.push(rocket[0].to_string());
+                    options.push(("to".to_string(), rocket[1].to_string()));
+                }
+            }
+            continue;
+        }
+        let key: String = piece.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        match piece[key.len()..].strip_prefix(':').filter(|rest| !key.is_empty() && !rest.starts_with(':')) {
+            Some(value) => options.push((key, value.trim().to_string())),
+            None => positional.push(piece.to_string()),
+        }
+    }
+    (positional, options)
+}
+
+fn option<'o>(options: &'o [(String, String)], key: &str) -> Option<&'o str> {
+    options.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str())
+}
+
+/// A path without its optional groups (`(.:format)`, `(/:page)`).
+fn required_part(path: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0;
+    for c in path.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            c if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn singular(word: &str) -> String {
+    if let Some(stem) = word.strip_suffix("ies") {
+        format!("{stem}y")
+    } else if ["sses", "xes", "ches", "shes", "zes"].iter().any(|ending| word.ends_with(ending)) {
+        word[..word.len() - 2].to_string()
+    } else if word.ends_with('s') && !word.ends_with("ss") {
+        word[..word.len() - 1].to_string()
+    } else {
+        word.to_string()
+    }
+}
+
+fn plural(word: &str) -> String {
+    if word.ends_with('y') && !["ay", "ey", "oy", "uy"].iter().any(|ending| word.ends_with(ending)) {
+        format!("{}ies", &word[..word.len() - 1])
+    } else if ["s", "x", "ch", "sh", "z"].iter().any(|ending| word.ends_with(ending)) {
+        format!("{word}es")
+    } else {
+        format!("{word}s")
+    }
+}
+
+fn opens_block(line: &str) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let first = words.first().copied().unwrap_or("");
+    if ["if", "unless", "case", "begin", "while", "until", "for", "def", "class", "module"].contains(&first) {
+        return !line.ends_with(" end");
+    }
+    let before_bars = line.trim_end().strip_suffix('|').and_then(|rest| rest.rsplit_once('|')).map_or(line.trim_end(), |(before, _)| before.trim_end());
+    (before_bars.ends_with(" do") || before_bars == "do" || before_bars.ends_with('{')) && !line.ends_with(" end")
+}
+
+impl RailsParser<'_> {
+    fn parse(&mut self, routes_file: &str) {
+        let path = self.root.join(self.app).join(routes_file);
+        let Some(text) = std::fs::metadata(&path).ok().filter(|metadata| metadata.len() <= MAX_FILE_BYTES).and_then(|_| std::fs::read_to_string(&path).ok()) else {
+            return;
+        };
+        let text = blank_comments(&text, Syntax::Ruby);
+        let mut statement = String::new();
+        for line in text.lines() {
+            statement.push_str(line.trim());
+            statement.push(' ');
+            let open = statement.matches(['(', '[', '{']).count() > statement.matches([')', ']', '}']).count();
+            let trimmed = statement.trim_end();
+            // A statement continues on the next line while a bracket is open or it ends with a
+            // comma (an argument list over several lines); one that never closes is dropped.
+            if open && !trimmed.ends_with('{') || trimmed.ends_with(',') || trimmed.ends_with('\\') {
+                if statement.len() > 4000 {
+                    statement.clear();
+                }
+                continue;
+            }
+            let complete = std::mem::take(&mut statement);
+            self.statement(complete.trim());
+        }
+    }
+
+    fn statement(&mut self, line: &str) {
+        if line.is_empty() {
+            return;
+        }
+        if line == "end" || line == "}" || ["end ", "end.", "end)", "end;", "} "].iter().any(|start| line.starts_with(start)) {
+            if self.frames.len() > 1 {
+                self.frames.pop();
+            }
+            return;
+        }
+        let opens = opens_block(line);
+        let body = if opens {
+            let line = line.trim_end();
+            let line = line.strip_suffix('|').and_then(|rest| rest.rsplit_once('|')).map_or(line, |(before, _)| before.trim_end());
+            line.strip_suffix(" do").or(line.strip_suffix('{')).unwrap_or(line)
+        } else {
+            line
+        };
+        let word: String = body.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let rest = &body[word.len()..];
+        let top = self.frames.last().cloned().unwrap_or_default();
+        let mut next = top.clone();
+        if !top.skip {
+            let (positional, options) = ruby_args(rest);
+            match word.as_str() {
+                "namespace" => {
+                    if let Some(name) = positional.first().and_then(|value| ruby_value(value)) {
+                        let path = option(&options, "path").and_then(ruby_value).unwrap_or_else(|| name.clone());
+                        let module = option(&options, "module").and_then(ruby_value).unwrap_or_else(|| name.clone());
+                        next = Frame { path: join_route(&top.path, &path), module: format!("{}{module}/", top.module), ..Frame::default() };
+                    }
+                }
+                "scope" => {
+                    if let Some(path) = positional.first().and_then(|value| ruby_value(value)).or_else(|| option(&options, "path").and_then(ruby_value)) {
+                        next.path = join_route(&top.path, &required_part(&path));
+                    }
+                    if let Some(module) = option(&options, "module").and_then(ruby_value) {
+                        next.module = format!("{}{module}/", top.module);
+                    }
+                    if let Some(controller) = option(&options, "controller").and_then(ruby_value) {
+                        next.controller = Some(format!("{}{controller}", next.module));
+                    }
+                }
+                "controller" => {
+                    if let Some(controller) = positional.first().and_then(|value| ruby_value(value)) {
+                        next.controller = Some(format!("{}{controller}", top.module));
+                    }
+                }
+                "resources" | "resource" => {
+                    for name in positional.iter().filter_map(|value| ruby_value(value)) {
+                        let resource = self.resources(&top, &name, &options, word == "resource");
+                        next.path = resource.1;
+                        next.controller = Some(resource.0.controller.clone());
+                        next.resource = Some(resource.0);
+                    }
+                }
+                "member" | "collection" => {
+                    if let Some(resource) = &top.resource {
+                        next.path = if word == "member" { resource.member.clone() } else { resource.collection.clone() };
+                    }
+                }
+                "get" | "post" | "put" | "patch" | "delete" | "match" | "root" => self.verb(&top, &word, &positional, &options),
+                "draw" => {
+                    if let Some(name) = positional.first().and_then(|value| ruby_value(value)) {
+                        if self.drawn < 16 && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '/')) {
+                            self.drawn += 1;
+                            self.parse(&format!("config/routes/{name}.rb"));
+                        }
+                    }
+                }
+                "concern" => next.skip = true,
+                _ => {}
+            }
+        }
+        if opens {
+            self.frames.push(next);
+        }
+    }
+
+    /// The routes of `resources :name` (or `resource :name`); the resource and the path of the
+    /// routes nested in its block.
+    fn resources(&mut self, top: &Frame, name: &str, options: &[(String, String)], singular_resource: bool) -> (Resource, String) {
+        let segment = option(options, "path").and_then(ruby_value).unwrap_or_else(|| name.to_string());
+        let module = match option(options, "module").and_then(ruby_value) {
+            Some(module) => format!("{}{module}/", top.module),
+            None => top.module.clone(),
+        };
+        let controller = option(options, "controller").and_then(ruby_value).unwrap_or_else(|| if singular_resource { plural(name) } else { name.to_string() });
+        let controller = format!("{module}{controller}");
+        let base = join_route(&top.path, &segment);
+        let param = option(options, "param").and_then(ruby_value).unwrap_or_else(|| "id".to_string());
+        let only = option(options, "only").map(ruby_list);
+        let except = option(options, "except").map(ruby_list).unwrap_or_default();
+        let member = if singular_resource { base.clone() } else { format!("{base}/:{param}") };
+        let actions: &[(&str, &str, &str)] = if singular_resource {
+            &[("show", "GET", ""), ("create", "POST", ""), ("new", "GET", "/new"), ("edit", "GET", "/edit"), ("update", "PATCH", ""), ("update", "PUT", ""), ("destroy", "DELETE", "")]
+        } else {
+            &[("index", "GET", ""), ("create", "POST", ""), ("new", "GET", "/new"), ("show", "GET", "#"), ("edit", "GET", "#/edit"), ("update", "PATCH", "#"), ("update", "PUT", "#"), ("destroy", "DELETE", "#")]
+        };
+        if !top.skip {
+            for (action, method, suffix) in actions {
+                if only.as_ref().is_some_and(|only| !only.iter().any(|kept| kept == action)) || except.iter().any(|left| left == action) {
+                    continue;
+                }
+                let path = match suffix.strip_prefix('#') {
+                    Some(rest) => format!("{member}{rest}"),
+                    None => format!("{base}{suffix}"),
+                };
+                self.routes.push(RailsRoute { method: method.to_string(), path, controller: controller.clone(), action: action.to_string() });
+            }
+        }
+        let nested = if singular_resource { base.clone() } else { format!("{base}/:{}_{param}", singular(name)) };
+        (Resource { controller, member, collection: base }, nested)
+    }
+
+    fn verb(&mut self, top: &Frame, word: &str, positional: &[String], options: &[(String, String)]) {
+        let methods: Vec<String> = match word {
+            "root" => vec!["GET".to_string()],
+            "match" => {
+                let via = option(options, "via").map(ruby_list).unwrap_or_default();
+                let via: Vec<String> = via.iter().filter_map(|verb| method_of(verb).map(str::to_string)).collect();
+                if via.is_empty() {
+                    vec!["GET".to_string()]
+                } else {
+                    via
+                }
+            }
+            verb => vec![verb.to_ascii_uppercase()],
+        };
+        let to = option(options, "to").and_then(ruby_value).or_else(|| (word == "root").then(|| positional.first().and_then(|value| ruby_value(value))).flatten());
+        let written = if word == "root" { None } else { positional.first().and_then(|value| ruby_value(value)) };
+        let qualify = |controller: &str| match controller.strip_prefix('/') {
+            Some(absolute) => absolute.to_string(),
+            None => format!("{}{controller}", top.module),
+        };
+        let target = if let Some((controller, action)) = to.as_deref().and_then(|to| to.split_once('#')) {
+            Some((qualify(controller), action.to_string()))
+        } else if let (Some(controller), Some(action)) = (option(options, "controller").and_then(ruby_value), option(options, "action").and_then(ruby_value)) {
+            Some((qualify(&controller), action))
+        } else if let Some(controller) = &top.controller {
+            option(options, "action").and_then(ruby_value).or_else(|| written.clone().filter(|path| !path.contains(['/', ':', '*', '(']))).map(|action| (controller.clone(), action))
+        } else {
+            // `get 'photos/search'`: the controller and the action the path names.
+            written.as_deref().map(|path| path.trim_matches('/').split('/').collect::<Vec<_>>()).filter(|segments| segments.len() == 2 && segments.iter().all(|segment| !segment.is_empty() && !segment.contains([':', '*', '(']))).map(|segments| (qualify(segments[0]), segments[1].to_string()))
+        };
+        let Some((controller, action)) = target else { return };
+        let base = match (option(options, "on").and_then(ruby_value).as_deref(), &top.resource) {
+            (Some("member"), Some(resource)) => resource.member.clone(),
+            (Some("collection"), Some(resource)) => resource.collection.clone(),
+            _ => top.path.clone(),
+        };
+        let path = match &written {
+            Some(written) => join_route(&base, &required_part(written)),
+            None => join_route(&base, ""),
+        };
+        for method in methods {
+            self.routes.push(RailsRoute { method, path: path.clone(), controller: controller.clone(), action: action.clone() });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// ASP.NET: the [Route] of a controller declared elsewhere.
+
+/// The `[Route]` template of controller `class` (declared in `file`) when another declaration of
+/// the partial class carries it, or a base class does (attribute routes are inherited):
+/// `Ok(None)` when none does, `Err` when declarations disagree.
+pub fn aspnet_class_route(root: &Path, file: &str, class: &str, namespace: Option<&str>, partial: bool, base_type: Option<&str>) -> Result<Option<String>, ()> {
+    let framework = |name: &str| ["Controller", "ControllerBase"].contains(&name);
+    if !partial && base_type.is_none_or(framework) {
+        return Ok(None);
+    }
+    let base = nearest(root, file, holds_extension("sln")).unwrap_or_default();
+    let tree = Tree::walk(root, &base, &["cs"], Syntax::CSharp);
+    let mut templates = BTreeSet::new();
+    if partial {
+        templates.extend(cs_declared_routes(&tree, class, namespace, true));
+    }
+    let mut base_type = base_type.map(str::to_string);
+    let mut depth = 0;
+    while templates.is_empty() && depth < 4 {
+        let Some(parent) = base_type.take().filter(|parent| !framework(parent)) else { break };
+        templates.extend(cs_declared_routes(&tree, &parent, None, false));
+        base_type = cs_declarations(&tree, &parent).into_iter().find_map(|(_, line)| cs_base_type(&line));
+        depth += 1;
+    }
+    match templates.len() {
+        0 => Ok(None),
+        1 => Ok(templates.into_iter().next()),
+        _ => Err(()),
+    }
+}
+
+/// The first base type a class declaration names (`class A : B<T>, IC` → `B`).
+pub fn cs_base_type(line: &str) -> Option<String> {
+    let after = line.split(" class ").nth(1).or_else(|| line.trim_start().strip_prefix("class "))?;
+    let bases = after.split_once(':')?.1;
+    let first: String = bases.trim_start().chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.').collect();
+    let first = first.rsplit('.').next().unwrap_or_default().to_string();
+    (!first.is_empty()).then_some(first)
+}
+
+/// The declarations of class `name` in the program: (file, declaration line).
+fn cs_declarations(tree: &Tree, name: &str) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for (file, text) in tree.containing(&format!("class {name}"), None) {
+        for line in text.lines() {
+            if cs_declares(line, name) {
+                found.push((file.clone(), line.to_string()));
+            }
+        }
+    }
+    found
+}
+
+fn cs_declares(line: &str, name: &str) -> bool {
+    let Some(rest) = line.split("class ").nth(1).filter(|_| line.trim_start().starts_with("class ") || line.contains(" class ")) else { return false };
+    rest.strip_prefix(name).is_some_and(|after| !after.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+}
+
+/// The namespace declared before line `at`.
+pub fn cs_namespace(lines: &[&str], at: usize) -> Option<String> {
+    lines[..at].iter().rev().find_map(|line| {
+        let rest = line.trim_start().strip_prefix("namespace ")?;
+        Some(rest.trim().trim_end_matches(['{', ';']).trim().to_string())
+    })
+}
+
+/// The `[Route]` templates on the declarations of class `name` (only `partial` ones, in the
+/// same namespace, when asked).
+fn cs_declared_routes(tree: &Tree, name: &str, namespace: Option<&str>, partial: bool) -> Vec<String> {
+    let mut templates = Vec::new();
+    for (_, text) in tree.containing(&format!("class {name}"), None) {
+        let lines: Vec<&str> = text.lines().collect();
+        for (at, line) in lines.iter().enumerate() {
+            if !cs_declares(line, name) || partial && !line.split_whitespace().any(|word| word == "partial") {
+                continue;
+            }
+            if namespace.is_some() && cs_namespace(&lines, at).is_some() && cs_namespace(&lines, at).as_deref() != namespace {
+                continue;
+            }
+            // The attributes right above the declaration.
+            let mut above = at;
+            while above > 0 {
+                let previous = lines[above - 1].trim();
+                if !(previous.is_empty() || previous.starts_with('[')) {
+                    break;
+                }
+                above -= 1;
+                if let Some(template) = previous.split("Route(").nth(1).and_then(crate::conventions::first_literal) {
+                    templates.push(template);
+                }
+            }
+        }
+    }
+    templates
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(root: &Path, file: &str, text: &str) {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn line_of(root: &Path, file: &str, needle: &str) -> usize {
+        std::fs::read_to_string(root.join(file)).unwrap().lines().position(|line| line.contains(needle)).unwrap() + 1
+    }
+
+    fn route_at(root: &Path, file: &str, needle: &str) -> Option<(String, String)> {
+        crate::conventions::route(root, file, line_of(root, file, needle))
+    }
+
+    fn pair(method: &str, route: &str) -> Option<(String, String)> {
+        Some((method.to_string(), route.to_string()))
+    }
+
+    #[test]
+    fn scanning_skips_strings_and_comments() {
+        let text = blank_comments("x = 1 # path('a/', v)\npath('b/', v) # c\n", Syntax::Python);
+        let found = calls(&text, &["path"], Syntax::Python);
+        assert_eq!(found.len(), 1);
+        assert_eq!(split_top(found[0].args, ",", Syntax::Python), vec!["'b/'", "v"]);
+        let script = blank_comments("const re = /'/g; // app.use('/x', r)\napp.use('/api', files);\n", Syntax::Script);
+        let found = calls(&script, &["use"], Syntax::Script);
+        assert_eq!((found.len(), found[0].receiver), (1, "app"));
+        assert_eq!(literal("r'^a/$'", Syntax::Python).as_deref(), Some("^a/$"));
+        assert_eq!(literal("`/a/${b}`", Syntax::Script), None);
+        assert_eq!(regex_route(r"^items/(?P<pk>[0-9]+)/$").as_deref(), Some("items/<pk>/"));
+        assert_eq!(regex_route(r"^api/v1/"), Some("api/v1/".to_string()));
+        assert_eq!(regex_route(r"^files/(.*)$"), None);
+    }
+
+    #[test]
+    fn django_views_are_routed_through_their_url_confs() {
+        let root = crate::util::temp_dir("spector-django").unwrap();
+        write(&root, "manage.py", "import os\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'mysite.settings')\n");
+        write(&root, "mysite/settings.py", "ROOT_URLCONF = 'mysite.urls'\n");
+        write(
+            &root,
+            "mysite/urls.py",
+            "from django.urls import include, path, re_path\nfrom shop import views as shop_views\n\nurlpatterns = [\n    path('admin/', admin.site.urls),\n    path('api/', include('shop.urls')),\n    re_path(r'^legacy/(?P<slug>[-\\w]+)/$', shop_views.legacy),\n    path('nested/', include([\n        path('inline/<str:name>/', shop_views.inline),\n    ])),\n]\n",
+        );
+        write(
+            &root,
+            "shop/urls.py",
+            "from django.urls import path\nfrom . import views\nfrom .views import ItemView\n\napp_name = 'shop'\nurlpatterns = [\n    path('items/<int:pk>/', views.item_detail, name='detail'),\n    path('items/', views.item_detail),\n    path('things/<slug:slug>/', ItemView.as_view(), name='thing'),\n    path('files/', include('shop.file_urls')),\n]\n",
+        );
+        write(&root, "shop/file_urls.py", "from django.urls import path\nfrom shop.views import download\n\nurlpatterns = [path('<path:name>', download)]\n");
+        write(
+            &root,
+            "shop/views.py",
+            "from django.http import HttpResponse\nfrom django.views import View\nfrom django.views.decorators.http import require_POST\n\n\ndef item_detail(request, pk):\n    q = request.GET.get('q')\n    return HttpResponse(open(q).read())\n\n\nclass ItemView(View):\n    def get(self, request, slug):\n        return HttpResponse(slug)\n\n    def post(self, request, slug):\n        data = request.POST['data']\n        return HttpResponse(open(data).read())\n\n\n@require_POST\ndef download(request, name):\n    return HttpResponse(open(name).read())\n\n\ndef legacy(request, slug):\n    return HttpResponse(open(slug).read())\n\n\ndef inline(request, name):\n    return HttpResponse(open(name).read())\n\n\ndef unrouted(request):\n    return HttpResponse(open(request.GET['f']).read())\n",
+        );
+        // The pattern without `pk` cannot call a view that requires it.
+        assert_eq!(route_at(&root, "shop/views.py", "open(q)"), pair("GET", "/api/items/<int:pk>/"));
+        // A class view's method gives the HTTP method.
+        assert_eq!(route_at(&root, "shop/views.py", "open(data)"), pair("POST", "/api/things/<slug:slug>/"));
+        let download = crate::conventions::route(&root, "shop/views.py", line_of(&root, "shop/views.py", "def download") + 1);
+        assert_eq!(download, pair("POST", "/api/files/<path:name>"));
+        assert_eq!(route_at(&root, "shop/views.py", "open(slug)"), pair("GET", "/legacy/<slug>/"));
+        let inline = crate::conventions::route(&root, "shop/views.py", line_of(&root, "shop/views.py", "def inline") + 1);
+        assert_eq!(inline, pair("GET", "/nested/inline/<str:name>/"));
+        // A view no pattern names has no route.
+        assert_eq!(route_at(&root, "shop/views.py", "request.GET['f']"), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn django_without_a_settings_module_uses_the_project_url_conf() {
+        let root = crate::util::temp_dir("spector-django-plain").unwrap();
+        write(&root, "proj/wsgi.py", "application = None\n");
+        write(&root, "proj/urls.py", "from django.urls import path, include\nurlpatterns = [path('v1/', include('notes.urls'))]\n");
+        write(&root, "notes/urls.py", "from django.urls import path\nfrom notes.views import NoteDetail\nurlpatterns = [path('notes/<int:id>/', NoteDetail.as_view())]\n");
+        write(&root, "notes/views.py", "class NoteDetail(APIView):\n    def delete(self, request, id):\n        os.remove(request.data['path'])\n");
+        assert_eq!(route_at(&root, "notes/views.py", "os.remove"), pair("DELETE", "/v1/notes/<int:id>/"));
+        // Another app's view of the same name is not this one.
+        write(&root, "other/views.py", "class NoteDetail(APIView):\n    def delete(self, request, id):\n        os.remove(request.data['path'])\n");
+        assert_eq!(route_at(&root, "other/views.py", "os.remove"), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rest_framework_view_sets_are_routed_through_their_router() {
+        let root = crate::util::temp_dir("spector-drf").unwrap();
+        write(&root, "manage.py", "\n");
+        write(&root, "config/settings/base.py", "ROOT_URLCONF = \"config.urls\"\n");
+        write(&root, "config/urls.py", "from django.urls import include, path\n\nurlpatterns = [\n    path(\"api/\", include(\"config.api_router\")),\n    path(\"v2/\", include(\"notes.urls\")),\n]\n");
+        write(
+            &root,
+            "config/api_router.py",
+            "from rest_framework.routers import DefaultRouter\nfrom docs.views import DocumentViewSet\n\nrouter = DefaultRouter()\nrouter.register(r\"documents\", DocumentViewSet, basename=\"document\")\n\nurlpatterns = router.urls\n",
+        );
+        write(&root, "notes/urls.py", "from django.urls import include, path\nfrom rest_framework import routers\nfrom . import views\n\nrouter = routers.SimpleRouter(trailing_slash=False)\nrouter.register('notes', views.NoteViewSet)\nurlpatterns = [path('', include(router.urls))]\n");
+        write(
+            &root,
+            "docs/views.py",
+            "class DocumentViewSet(viewsets.ModelViewSet):\n    lookup_field = \"slug\"\n\n    def retrieve(self, request, slug=None):\n        return Response(open(request.query_params['f']).read())\n\n    def list(self, request):\n        return Response(os.listdir(request.query_params['d']))\n\n    @action(\n        detail=True,\n        methods=[\"post\"],\n        url_path=\"render\",\n    )\n    def render_page(self, request, slug=None):\n        return Response(eval(request.data['code']))\n",
+        );
+        write(&root, "notes/views.py", "class NoteViewSet(viewsets.ViewSet):\n    def destroy(self, request, pk=None):\n        os.remove(request.data['path'])\n");
+        assert_eq!(route_at(&root, "docs/views.py", "open(request"), pair("GET", "/api/documents/<slug>/"));
+        assert_eq!(route_at(&root, "docs/views.py", "os.listdir"), pair("GET", "/api/documents/"));
+        assert_eq!(route_at(&root, "docs/views.py", "eval("), pair("POST", "/api/documents/<slug>/render/"));
+        assert_eq!(route_at(&root, "notes/views.py", "os.remove"), pair("DELETE", "/v2/notes/<pk>"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fastapi_routers_included_elsewhere_get_their_prefixes() {
+        let root = crate::util::temp_dir("spector-fastapi").unwrap();
+        write(&root, "backend/pyproject.toml", "[project]\nname='x'\n");
+        write(&root, "backend/app/core/config.py", "class Settings:\n    API_V1_STR: str = \"/api/v1\"\n");
+        write(&root, "backend/app/main.py", "from fastapi import FastAPI\nfrom app.api.main import api_router\nfrom app.core.config import settings\n\napp = FastAPI()\napp.include_router(api_router, prefix=settings.API_V1_STR)\n");
+        write(&root, "backend/app/api/main.py", "from fastapi import APIRouter\nfrom app.api.routes import items, users as people\n\napi_router = APIRouter()\napi_router.include_router(items.router)\napi_router.include_router(people.router, prefix=\"/users\", tags=[\"users\"])\n");
+        write(&root, "backend/app/api/routes/items.py", "from fastapi import APIRouter\n\nrouter = APIRouter(prefix=\"/items\", tags=[\"items\"])\n\n@router.get(\"/{name}\")\ndef read(name: str):\n    return open(name).read()\n");
+        write(&root, "backend/app/api/routes/users.py", "from fastapi import APIRouter\n\nrouter = APIRouter()\n\n@router.post(\"/avatar\")\ndef avatar(url: str):\n    return requests.get(url).text\n");
+        assert_eq!(route_at(&root, "backend/app/api/routes/items.py", "open(name)"), pair("GET", "/api/v1/items/{name}"));
+        assert_eq!(route_at(&root, "backend/app/api/routes/users.py", "requests.get"), pair("POST", "/api/v1/users/avatar"));
+        // A prefix that is not a known constant: no route is certain.
+        write(&root, "backend/app/main.py", "from fastapi import FastAPI\nfrom app.api.main import api_router\n\napp = FastAPI()\napp.include_router(api_router, prefix=compute())\n");
+        assert_eq!(route_at(&root, "backend/app/api/routes/items.py", "open(name)"), None);
+        // Flask: a blueprint registered under another prefix than its own.
+        write(&root, "svc/requirements.txt", "flask\n");
+        write(&root, "svc/app.py", "from flask import Flask\nfrom views.files import bp as files_bp\napp = Flask(__name__)\napp.register_blueprint(files_bp, url_prefix='/files')\n");
+        write(&root, "svc/views/files.py", "from flask import Blueprint, request\nbp = Blueprint('files', __name__, url_prefix='/f')\n\n@bp.route('/read')\ndef read():\n    return open(request.args['name']).read()\n");
+        assert_eq!(route_at(&root, "svc/views/files.py", "open(request"), pair("GET", "/files/read"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn express_and_koa_mounts_add_their_prefixes() {
+        let root = crate::util::temp_dir("spector-express").unwrap();
+        write(&root, "package.json", "{}");
+        write(
+            &root,
+            "app.js",
+            "const express = require('express');\nconst app = express();\nconst api = require('./routes');\nconst files = require('./routes/files');\napp.use('/api', api);\napp.use('/api/files', auth, files);\nmodule.exports = app;\n",
+        );
+        write(&root, "routes/index.js", "const { Router } = require('express');\nconst router = Router();\nrouter.use('/users', require('./users'));\nmodule.exports = router;\n");
+        write(&root, "routes/users.js", "const express = require('express');\nconst router = express.Router();\nrouter.get('/:id/avatar', (req, res) => {\n  res.send(fs.readFileSync(req.query.path));\n});\nmodule.exports = router;\n");
+        write(&root, "routes/files.js", "const router = require('express').Router();\nrouter.post('/upload', (req, res) => {\n  fs.writeFileSync(req.body.name, 'x');\n});\nmodule.exports = router;\n");
+        assert_eq!(route_at(&root, "routes/users.js", "readFileSync"), pair("GET", "/api/users/:id/avatar"));
+        assert_eq!(route_at(&root, "routes/files.js", "writeFileSync"), pair("POST", "/api/files/upload"));
+        // The application's own routes are unchanged.
+        write(&root, "server.js", "const app = express();\napp.get('/ping', (req, res) => {\n  exec(req.query.host);\n});\n");
+        assert_eq!(route_at(&root, "server.js", "exec("), pair("GET", "/ping"));
+        // A router mounted inline (`require` in the `use`), and one mounted in its own file.
+        write(&root, "main.js", "const app = require('express')();\napp.use('/admin', require('./admin/tools'));\n");
+        write(&root, "admin/tools.js", "const router = require('express').Router();\nrouter.get('/run', (req, res) => {\n  exec(req.query.cmd);\n});\nmodule.exports = router;\n");
+        assert_eq!(route_at(&root, "admin/tools.js", "exec("), pair("GET", "/admin/run"));
+        write(&root, "local.js", "const app = express();\nconst api = express.Router();\napi.delete('/files/:name', (req, res) => {\n  fs.unlinkSync(req.params.name);\n});\napp.use('/v1', api);\n");
+        assert_eq!(route_at(&root, "local.js", "unlinkSync"), pair("DELETE", "/v1/files/:name"));
+        // A call before the router is middleware (`cors()`): the router is at the root.
+        write(&root, "main.js", "const app = require('express')();\napp.use(cors(), require('./admin/tools'));\n");
+        assert_eq!(route_at(&root, "admin/tools.js", "exec("), pair("GET", "/run"));
+        // A mount path no file assigns: no route is certain.
+        write(&root, "main.js", "const app = require('express')();\napp.use(ADMIN_PREFIX, require('./admin/tools'));\n");
+        assert_eq!(route_at(&root, "admin/tools.js", "exec("), None);
+
+        // ES modules, a TypeScript source imported as `.js`, a prefix constant.
+        let es = crate::util::temp_dir("spector-express-es").unwrap();
+        write(&es, "package.json", "{}");
+        write(&es, "src/server.ts", "import express from 'express';\nimport docs from './routes/docs.js';\nimport { config } from './config.js';\nconst app = express();\napp.use(`${config.API_PREFIX}/docs`, docs);\n");
+        write(&es, "src/config.ts", "export const config = {\n  API_PREFIX: '/v2',\n};\n");
+        write(&es, "src/routes/docs.ts", "import { Router } from 'express';\nconst router: Router = Router();\nrouter.get('/read', (req, res) => {\n  res.send(readFileSync(String(req.query.file)));\n});\nexport default router;\n");
+        assert_eq!(route_at(&es, "src/routes/docs.ts", "readFileSync"), pair("GET", "/v2/docs/read"));
+        // Chained routers: `Router().use(a).use(b)`, an anonymous default export mounting them, and
+        // a registration whose path is on the next line.
+        write(&es, "src/main.ts", "import express from 'express';\nimport routes from './app/routes';\nconst app = express();\napp.use(cors());\napp.use(routes);\n");
+        write(&es, "src/app/routes.ts", "import { Router } from 'express';\nimport tags from './tag/tag.controller';\nimport files from './file/file.controller';\n\nconst api = Router()\n  .use(tags)\n  .use(files);\n\nexport default Router().use('/api', api);\n");
+        write(&es, "src/app/tag/tag.controller.ts", "import { Router } from 'express';\nconst router = Router();\nrouter.get('/tags', (req, res) => {\n  res.send(exec(req.query.q));\n});\nexport default router;\n");
+        write(&es, "src/app/file/file.controller.ts", "import { Router } from 'express';\nconst router = Router();\nrouter.get('/files', (req, res) => res.send('x'));\nrouter.get(\n  '/files/:name',\n  async (req, res) => {\n    res.send(readFileSync(req.params.name));\n  },\n);\nexport default router;\n");
+        assert_eq!(route_at(&es, "src/app/tag/tag.controller.ts", "exec("), pair("GET", "/api/tags"));
+        assert_eq!(route_at(&es, "src/app/file/file.controller.ts", "readFileSync"), pair("GET", "/api/files/:name"));
+        // Koa: a router with its own prefix, nested in another.
+        let koa = crate::util::temp_dir("spector-koa").unwrap();
+        write(&koa, "package.json", "{}");
+        write(&koa, "index.js", "const Koa = require('koa');\nconst Router = require('@koa/router');\nconst app = new Koa();\nconst api = new Router();\nconst notes = require('./notes');\napi.use('/api', notes.routes(), notes.allowedMethods());\napp.use(api.routes());\n");
+        write(&koa, "notes.js", "const Router = require('@koa/router');\nconst router = new Router({ prefix: '/notes' });\nrouter.get('/:id', async (ctx) => {\n  ctx.body = fs.readFileSync(ctx.query.path);\n});\nmodule.exports = router;\n");
+        assert_eq!(route_at(&koa, "notes.js", "readFileSync"), pair("GET", "/api/notes/:id"));
+        for directory in [root, es, koa] {
+            let _ = std::fs::remove_dir_all(directory);
+        }
+    }
+
+    #[test]
+    fn rails_actions_are_routed_through_config_routes() {
+        let root = crate::util::temp_dir("spector-rails").unwrap();
+        write(
+            &root,
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n  root 'home#index'\n  get 'search', to: 'search#run'\n  post '/ping' => 'tools#ping'\n  resources :documents, only: [:index, :show] do\n    member do\n      get :download\n    end\n    collection do\n      post :import\n    end\n    resources :comments, except: %i[destroy]\n  end\n  resource :profile, only: [:show, :update]\n  namespace :api do\n    scope '/v1', module: 'v1' do\n      resources :files, param: :name\n      get 'export(.:format)', to: 'exports#create'\n    end\n  end\n  # get 'commented', to: 'tools#commented'\nend\n",
+        );
+        write(&root, "app/controllers/documents_controller.rb", "class DocumentsController < ApplicationController\n  def show\n    send_file params[:id]\n  end\n\n  def download\n    send_file params[:path]\n  end\n\n  def import\n    open(params[:url])\n  end\n\n  private\n\n  def helper\n    File.read(params[:x])\n  end\nend\n");
+        write(&root, "app/controllers/comments_controller.rb", "class CommentsController < ApplicationController\n  def create\n    system(params[:cmd])\n  end\nend\n");
+        write(&root, "app/controllers/profiles_controller.rb", "class ProfilesController < ApplicationController\n  def update\n    eval(params[:code])\n  end\nend\n");
+        write(&root, "app/controllers/tools_controller.rb", "class ToolsController < ApplicationController\n  def ping\n    `ping #{params[:host]}`\n  end\nend\n");
+        write(&root, "app/controllers/search_controller.rb", "class SearchController < ApplicationController\n  def run\n    User.where(\"name = '#{params[:q]}'\")\n  end\nend\n");
+        write(&root, "app/controllers/api/v1/files_controller.rb", "module Api\n  module V1\n    class FilesController < ApplicationController\n      def show\n        send_file params[:name]\n      end\n    end\n  end\nend\n");
+        write(&root, "app/controllers/api/v1/exports_controller.rb", "module Api\n  module V1\n    class ExportsController < ApplicationController\n      def create\n        system(params[:cmd])\n      end\n    end\n  end\nend\n");
+        let at = |file: &str, needle: &str| route_at(&root, file, needle);
+        assert_eq!(at("app/controllers/documents_controller.rb", "params[:id]"), pair("GET", "/documents/:id"));
+        assert_eq!(at("app/controllers/documents_controller.rb", "params[:path]"), pair("GET", "/documents/:id/download"));
+        assert_eq!(at("app/controllers/documents_controller.rb", "params[:url]"), pair("POST", "/documents/import"));
+        // A private method is no action.
+        assert_eq!(at("app/controllers/documents_controller.rb", "params[:x]"), None);
+        assert_eq!(at("app/controllers/comments_controller.rb", "params[:cmd]"), pair("POST", "/documents/:document_id/comments"));
+        assert_eq!(at("app/controllers/profiles_controller.rb", "params[:code]"), pair("PATCH", "/profile"));
+        assert_eq!(at("app/controllers/tools_controller.rb", "params[:host]"), pair("POST", "/ping"));
+        assert_eq!(at("app/controllers/search_controller.rb", "params[:q]"), pair("GET", "/search"));
+        assert_eq!(at("app/controllers/api/v1/files_controller.rb", "params[:name]"), pair("GET", "/api/v1/files/:name"));
+        assert_eq!(at("app/controllers/api/v1/exports_controller.rb", "params[:cmd]"), pair("GET", "/api/v1/export"));
+        // Routes drawn from another file, and a route declared over several lines.
+        write(&root, "config/routes.rb", "Rails.application.routes.draw do\n  draw :admin\nend\n");
+        write(&root, "config/routes/admin.rb", "namespace :admin do\n  match 'reports/:id',\n        to: 'reports#show',\n        via: [:post]\nend\n");
+        write(&root, "app/controllers/admin/reports_controller.rb", "class Admin::ReportsController < ApplicationController\n  def show\n    send_file params[:id]\n  end\nend\n");
+        assert_eq!(at("app/controllers/admin/reports_controller.rb", "params[:id]"), pair("POST", "/admin/reports/:id"));
+        // An action no route names has none.
+        assert_eq!(at("app/controllers/documents_controller.rb", "params[:id]"), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn aspnet_routes_come_from_another_part_of_the_controller() {
+        let root = crate::util::temp_dir("spector-aspnet").unwrap();
+        write(&root, "Web/Web.csproj", "<Project Sdk=\"Microsoft.NET.Sdk.Web\"></Project>");
+        write(&root, "Web/Controllers/FilesController.cs", "namespace Web.Controllers;\n\n[ApiController]\n[Route(\"api/[controller]\")]\npublic partial class FilesController : ControllerBase\n{\n}\n");
+        write(&root, "Web/Controllers/FilesController.Read.cs", "namespace Web.Controllers;\n\npublic partial class FilesController\n{\n    [HttpGet(\"read\")]\n    public IActionResult Read([FromQuery] string path)\n    {\n        return Ok(System.IO.File.ReadAllText(path));\n    }\n}\n");
+        assert_eq!(route_at(&root, "Web/Controllers/FilesController.Read.cs", "ReadAllText"), pair("GET", "/api/Files/read"));
+        // An inherited route template.
+        write(&root, "Web/Controllers/ApiBase.cs", "namespace Web.Controllers;\n\n[Route(\"api/v2/[controller]\")]\npublic abstract class ApiBase : ControllerBase\n{\n}\n");
+        write(&root, "Web/Controllers/DocsController.cs", "namespace Web.Controllers;\n\npublic class DocsController : ApiBase\n{\n    [HttpPost(\"run\")]\n    public IActionResult Run(string cmd)\n    {\n        Process.Start(cmd);\n        return Ok();\n    }\n}\n");
+        assert_eq!(route_at(&root, "Web/Controllers/DocsController.cs", "Process.Start"), pair("POST", "/api/v2/Docs/run"));
+        // Parts that disagree: no route is certain.
+        write(&root, "Web/Controllers/FilesController.Other.cs", "namespace Web.Controllers;\n\n[Route(\"other\")]\npublic partial class FilesController\n{\n}\n");
+        assert_eq!(route_at(&root, "Web/Controllers/FilesController.Read.cs", "ReadAllText"), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
