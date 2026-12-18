@@ -582,14 +582,15 @@ pub struct LearnedRequest {
     /// The input the shape carries the attack in.
     pub input: String,
     pub shape: crate::hint::Hint,
-    /// What found the shape: `convention-route`, `model-request`, `model-hint`, `learned-request`.
+    /// What found the shape: `convention-route`, `model-request`, `model-hint`, `learned-request`,
+    /// `crawled-route` (the program's own pages).
     pub via: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared: Option<RouteDeclaration>,
 }
 
 /// The ways a request shape is found that the request book learns from.
-pub const REQUEST_SOURCES: &[&str] = &["convention-route", "model-request", "model-hint", "learned-request"];
+pub const REQUEST_SOURCES: &[&str] = &["convention-route", "model-request", "model-hint", "learned-request", "crawled-route"];
 
 /// The request of `candidate` (a finding that verified with it) as a hint the next run applies:
 /// its method, its route with the input's placeholder as `{INPUT}`, where the input goes and its

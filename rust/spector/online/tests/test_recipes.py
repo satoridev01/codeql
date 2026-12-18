@@ -267,10 +267,15 @@ class LearnedBookTest(unittest.TestCase):
         self.assertEqual((route["language"], route["pattern"], route["extension"], route["route"]),
                          ("python", "@api.route('…')", "py", "/api/items/{INPUT}/fetch"))
         self.assertNotIn("o/app", json.dumps(route), "the repositories a route line came from are counted, not named")
-        # A convention's route needs no evidence for the conventions.
+        # A convention's route needs no evidence for the conventions, nor one the program's own pages link to.
         recipes.record_requests(book, [item("rss1-c", via="convention-route", input="url")], "o/app", ["rss1-c"])
         self.assertEqual(len(json.loads(book.read_text())["routes"]), 1)
         self.assertEqual(len(json.loads(book.read_text())["requests"]), 2)
+        crawled = dict(shape, route="/cmdInjection/exec.Command/query/unsafe", location="query", name="input", siblings={}, setup=[])
+        kept = recipes.record_requests(book, [item("rss1-d", via="crawled-route", input="input", shape=crawled)], "o/app", ["rss1-d"])
+        self.assertEqual([change for change, _ in kept], ["learned"])
+        self.assertEqual(len(json.loads(book.read_text())["routes"]), 1)
+        self.assertEqual(len(json.loads(book.read_text())["requests"]), 3)
 
     def test_sign_in_flows_are_kept_by_name_per_repository_and_framework(self):
         book = recipes.request_book_path(self.book)

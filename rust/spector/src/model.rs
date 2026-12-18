@@ -347,7 +347,8 @@ pub struct Exploitation {
     /// (`sign-in`, the web frameworks' own sign-ins `spring-default-user`,
     /// `spring-configured-user`, `django-superuser`, `identity-register`, `identity-api`,
     /// `seeded-token`, `written-token`, `re-encode`, `placeholder-relocation`, `repair-fields`,
-    /// `configuration-switch`) and the kind of change a model suggested (`model-hint`, with
+    /// `configuration-switch`), a route and input read from the program's own pages
+    /// (`crawled-route`), and the kind of change a model suggested (`model-hint`, with
     /// `hint:route`, `hint:method`, `hint:location`, `hint:name`, `hint:siblings`, `hint:setup`),
     /// and what the books of earlier runs of the repository gave (`learned-start`: the remedies
     /// its program listened with; `learned-request`: a request shape that verified a finding of

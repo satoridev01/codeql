@@ -1041,6 +1041,8 @@ fn run_group_steps(
     // The reserve's candidates attacked, and whether one verified (the reserve then stops).
     let mut reserve_attacked = 0;
     let mut reserve_verified = false;
+    // What the program's own pages link to, read once per program (and once more with a session).
+    let mut crawls: Crawls = BTreeMap::new();
     for (index, from_reserve) in turns.iter().map(|(index, from_reserve)| (index, *from_reserve)) {
         let candidate = &file.candidates[*index];
         if from_reserve {
@@ -1102,6 +1104,14 @@ fn run_group_steps(
             })
             .flatten()
             .map(|(method, route)| by_declared_route(candidate, &method, &route));
+        // A finding whose route the source does not say and no convention gives: the program's
+        // own pages are read before a model is asked for a request (after the book's shape, when
+        // it has one); any other, after the model's request shapes.
+        let crawl_before_model = unrouted && by_convention.is_none();
+        // Whether the program's pages are read before anything is sent: nothing else gives a
+        // route. Not when they were read already and lead nowhere near the finding.
+        let pages_fit = crawls.get(&false).is_none_or(|endpoints| !crate::crawl::shapes(candidate, endpoints, 1).is_empty());
+        let mut crawl_first = false;
         // How the request shape in use was found, and the setup requests it needs, for the
         // request book once a finding verifies with it; whether a model gave its route.
         let mut shape_by: Option<&'static str> = None;
@@ -1131,17 +1141,18 @@ fn run_group_steps(
             shape_by = Some("convention-route");
             recovered = Some(shaped);
             recovered.as_ref().unwrap_or(candidate)
+        } else if unrouted && pages_fit && candidate.input.is_some() {
+            // Its route is looked for in the program's own pages once it runs, and asked of a
+            // model only when they do not reproduce it (`crawled_routes`).
+            crawl_first = true;
+            candidate
         } else if unrouted && from_reserve {
             verdicts.insert(*index, Verdict { exploitation: Exploitation::skipped(RESERVE_WITHOUT_ROUTE), fix: None });
             continue;
         } else if unrouted {
             steps.entry(*index).or_default().push("model-request");
-            let suggested = turn_model
-                .and_then(|model| crate::hint::ask(root, candidate, &crate::driver::Response::default(), None, model))
-                .and_then(|hint| crate::hint::apply(candidate, &hint));
-            match suggested {
-                Some(mut shaped) if shaped.entry.route.is_some() => {
-                    shaped.entry.kind = "http".to_string();
+            match model_request(root, candidate, turn_model) {
+                Some(shaped) => {
                     progress.debug(format!(
                         "a model suggested the request that reaches the handler: {} {}",
                         shaped.entry.method.as_deref().unwrap_or("GET"),
@@ -1462,6 +1473,10 @@ fn run_group_steps(
         let prefixed: Option<Candidate>;
         // The value moved to the input whose placeholder the program's answer named.
         let relocated: Option<Candidate>;
+        // The request shapes the program's own pages give, and the request a model suggests for a
+        // finding whose route only the pages or a model would give, after the pages.
+        let crawl_slots: [std::cell::OnceCell<Candidate>; MAX_CRAWLED_SHAPES] = Default::default();
+        let requested: std::cell::OnceCell<Candidate> = std::cell::OnceCell::new();
         let mut session = Session::new(sandbox.as_mut(), candidate, progress, "original");
         session.root = Some(root.to_path_buf());
         session.plan = signin_plan.clone();
@@ -1542,7 +1557,68 @@ fn run_group_steps(
                 }
             }
         }
-        let (mut exploitation, mut hit) = exploit::verify(&mut session);
+        // A finding whose route nothing else gave: the program's own pages first; when they do not
+        // reproduce it, the request a model suggests (never for the reserve), else the nearest shape
+        // the pages gave that the program answered, which the remedies below retry.
+        let mut crawled = false;
+        let mut first: Option<(Exploitation, Option<exploit::Attempt>)> = None;
+        if crawl_first {
+            crawled = true;
+            let round = crawled_routes(&mut session, &mut crawls, &crawl_slots);
+            if round.tried {
+                tried_by.push(CRAWLED_ROUTE.to_string());
+            }
+            if let Some(done) = round.verified {
+                enabled_by.push(CRAWLED_ROUTE.to_string());
+                shape_by = Some(CRAWLED_ROUTE);
+                first = Some(done);
+            } else {
+                if !from_reserve {
+                    steps.entry(*index).or_default().push("model-request");
+                }
+                match model_request(root, candidate, turn_model) {
+                    Some(shaped) => {
+                        progress.debug(format!(
+                            "a model suggested the request that reaches the handler: {} {}",
+                            shaped.entry.method.as_deref().unwrap_or("GET"),
+                            shaped.entry.route.as_deref().unwrap_or("?")
+                        ));
+                        shape_by = Some("model-request");
+                        route_by_model = true;
+                        session.candidate = requested.get_or_init(|| shaped);
+                    }
+                    None => match round.best {
+                        Some((shape, attempted)) => {
+                            shape_by = Some(CRAWLED_ROUTE);
+                            session.candidate = shape;
+                            first = Some((attempted, None));
+                        }
+                        None => {
+                            if from_reserve && !round.tried {
+                                // Not attacked after all: it is not counted among the reserve's.
+                                reserve_attacked -= 1;
+                                if let Some(own) = steps.get_mut(index) {
+                                    own.retain(|step| *step != "reserve");
+                                }
+                            }
+                            let reason = if from_reserve { RESERVE_WITHOUT_ROUTE } else { "no request that reaches the handler could be recovered" };
+                            let mut exploitation = Exploitation::skipped(reason);
+                            exploitation.tried_by = tried_by;
+                            progress.event("candidate_finished", Some(&candidate.fingerprint), Some("skipped"), Some(candidate_started.elapsed()));
+                            verdicts.insert(*index, Verdict { exploitation, fix: None });
+                            continue;
+                        }
+                    },
+                }
+            }
+        }
+        let (mut exploitation, mut hit) = match first {
+            Some(done) => done,
+            None => exploit::verify(&mut session),
+        };
+        // From here on the finding is the request shape in use: the pages' or the model's when
+        // nothing else gave its route.
+        let candidate: &Candidate = session.candidate;
         // A token this repository's program accepted on an earlier run (the seeded one, the one it
         // wrote, one signed with a secret the verifier knows), presented first on a refusal: before
         // a sign-in whose failed logins count against a lockout. Refused, the refusal is answered
@@ -1949,6 +2025,19 @@ fn run_group_steps(
                 }
             }
         }
+        // The program's own pages, for a finding whose route the source does not say and no
+        // convention gives: after the book's shape, before a model's. An attack that ran the sink
+        // had the right route; another route would not change what the sink did.
+        let crawlable = |exploitation: &Exploitation, session: &Session| {
+            exploitation.outcome == "not-reproduced" && !mcp && !keyless && !session.reached && !progress.exhausted()
+        };
+        if crawl_before_model && !crawled && crawlable(&exploitation, &session) {
+            crawled = true;
+            if let Some((retried, retried_hit)) = crawled_retry(&mut session, &mut crawls, &crawl_slots, &mut tried_by, &mut enabled_by, &mut shape_by, &mut shape_setup) {
+                exploitation = retried;
+                hit = retried_hit;
+            }
+        }
         // A model's request shapes, for every language: a Rust finding's route and input are read
         // from the source, but not always where the program serves it (mysaturnus/goya-ledger's
         // snapshot path traversal verified only with the model's route, method and setup).
@@ -2005,6 +2094,14 @@ fn run_group_steps(
                 }
             }
         }
+        // Any other finding: the program's own pages after the model's request shapes, so they
+        // displace none of the shapes that work.
+        if !crawled && crawlable(&exploitation, &session) {
+            if let Some((retried, retried_hit)) = crawled_retry(&mut session, &mut crawls, &crawl_slots, &mut tried_by, &mut enabled_by, &mut shape_by, &mut shape_setup) {
+                exploitation = retried;
+                hit = retried_hit;
+            }
+        }
         if exploitation.is_verified() && !session.auth.is_empty() {
             // Whichever retry verified it, its requests carried the session in effect: what
             // opened it enabled the verification, and the report says so.
@@ -2013,8 +2110,11 @@ fn run_group_steps(
             credit_session(&mut exploitation, &mut enabled_by, &mut tried_by, &operator, account.as_deref(), signin_plan.as_ref());
         }
         if exploitation.is_verified() {
-            if shape_by == Some("learned-request") && !enabled_by.iter().any(|step| step == "learned-request") {
-                enabled_by.push("learned-request".to_string());
+            // The book's shape, or the pages' that a remedy then verified, enabled it too.
+            for step in ["learned-request", CRAWLED_ROUTE] {
+                if shape_by == Some(step) && !enabled_by.iter().any(|known| known == step) {
+                    enabled_by.push(step.to_string());
+                }
             }
             // The request that verified it, when a convention, a model or the book gave its shape:
             // the request book keeps it for the handler (and, when a model found the route, the
@@ -2088,6 +2188,148 @@ fn by_declared_route(candidate: &Candidate, method: &str, route: &str) -> Candid
         }
     }
     shaped
+}
+
+/// The request a model suggests for a handler whose route nothing else gave, when it names a
+/// route: it only suggests, the attack and the oracles decide.
+fn model_request(root: &Path, candidate: &Candidate, model: Option<&FixOptions>) -> Option<Candidate> {
+    let hint = crate::hint::ask(root, candidate, &crate::driver::Response::default(), None, model?)?;
+    let mut shaped = crate::hint::apply(candidate, &hint)?;
+    shaped.entry.route.as_ref()?;
+    shaped.entry.kind = "http".to_string();
+    Some(shaped)
+}
+
+/// The ledger's name for a request shape read from the program's own pages.
+const CRAWLED_ROUTE: &str = "crawled-route";
+/// The most request shapes the program's pages give one finding, and the most requests those
+/// shapes send for it (a harmless request each, then attacks).
+const MAX_CRAWLED_SHAPES: usize = 12;
+const MAX_CRAWL_REQUESTS: usize = 60;
+/// How long reading a program's pages may take.
+const MAX_CRAWL_TIME: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// What a program's pages lead to, by whether a session was in effect when they were read: a
+/// started program serves the same pages on every start, and a session may open more of them.
+type Crawls = BTreeMap<bool, Vec<crate::crawl::Endpoint>>;
+
+/// What the request shapes the program's pages gave came to for one finding.
+struct CrawledRound<'a> {
+    /// Whether any was sent.
+    tried: bool,
+    /// The attack that verified, with the session's candidate left at its shape.
+    verified: Option<(Exploitation, Option<exploit::Attempt>)>,
+    /// The first shape attacked, and what came of it, when none verified.
+    best: Option<(&'a Candidate, Exploitation)>,
+}
+
+/// Tries the request shapes the program's own pages give the session's finding: the pages are
+/// read once per program and session state (`crawls`), the endpoints nearest the finding become
+/// shapes (kept in `slots`), each is sent once with a harmless value to see whether the planned
+/// sink runs, and the attack (`exploit::verify`) runs on those whose request ran it, then on the
+/// others the program answered, in their rank, within `MAX_CRAWL_REQUESTS`. No model: the reserve
+/// may use it. The session's candidate is left at the shape that verified, else as it was.
+fn crawled_routes<'a>(session: &mut Session<'a>, crawls: &mut Crawls, slots: &'a [std::cell::OnceCell<Candidate>]) -> CrawledRound<'a> {
+    let mut round = CrawledRound { tried: false, verified: None, best: None };
+    let from: &'a Candidate = session.candidate;
+    let progress: &'a Progress = session.progress;
+    if from.input.is_none() || exploit::shapes(from).is_empty() {
+        return round;
+    }
+    let signed = !session.auth.is_empty();
+    if let std::collections::btree_map::Entry::Vacant(unread) = crawls.entry(signed) {
+        let started = Instant::now();
+        let auth = session.auth.clone();
+        let sandbox = &mut *session.sandbox;
+        let site = crate::crawl::crawl(&mut |spec: &crate::driver::RequestSpec| sandbox.send(spec), &auth, &|| {
+            progress.exhausted() || started.elapsed() > MAX_CRAWL_TIME
+        });
+        progress.debug(format!(
+            "read the program's own pages{}: {} page(s) in {} request(s), {} endpoint(s) they lead to",
+            if signed { " with the session" } else { "" },
+            site.pages,
+            site.requests,
+            site.endpoints.len()
+        ));
+        unread.insert(site.endpoints);
+    }
+    let shaped = crate::crawl::shapes(from, &crawls[&signed], slots.len());
+    // A harmless request to each: the sink marker says which endpoint reaches the planned sink.
+    let mut used = 0;
+    let mut probed: Vec<(&'a Candidate, String, String, bool, u16)> = Vec::new();
+    for (slot, shape) in slots.iter().zip(shaped) {
+        if used >= MAX_CRAWL_REQUESTS || progress.exhausted() {
+            break;
+        }
+        let crate::crawl::Shaped { candidate, endpoint, input } = shape;
+        let candidate: &'a Candidate = slot.get_or_init(|| candidate);
+        let Some(spec) = exploit::harmless_request(candidate, &session.auth) else { continue };
+        let _ = session.sandbox.take_sink_hits();
+        let answer = session.sandbox.send(&spec);
+        used += 1;
+        round.tried = true;
+        let reached = session.sandbox.take_sink_hits().contains(&from.fingerprint);
+        if reached {
+            progress.event("positive_evidence", Some(&from.fingerprint), Some("sink_hit"), None);
+        }
+        progress.debug(format!(
+            "a harmless value to {endpoint} in `{input}`, from the program's own pages: HTTP {}{}",
+            answer.status,
+            if reached { ", and the planned sink ran" } else { "" }
+        ));
+        probed.push((candidate, endpoint, input, reached, answer.status));
+    }
+    let reached = probed.iter().filter(|(_, _, _, reached, _)| *reached);
+    let answered = probed.iter().filter(|(_, _, _, reached, status)| !*reached && !matches!(status, 0 | 404 | 405));
+    let order: Vec<(&'a Candidate, String, String)> =
+        reached.chain(answered).map(|(candidate, endpoint, input, _, _)| (*candidate, endpoint.clone(), input.clone())).collect();
+    let setup = std::mem::take(&mut session.setup);
+    let echoed = session.echoed.clone();
+    for (shape, endpoint, input) in order {
+        // The first attack always runs; the others while the requests they would send fit.
+        if progress.exhausted() || (round.best.is_some() && used + exploit::shapes(shape).len() > MAX_CRAWL_REQUESTS) {
+            break;
+        }
+        progress.debug(format!("the route from the program's own pages: {endpoint}, the value in `{input}`"));
+        session.candidate = shape;
+        let before = session.tried;
+        let (mut exploitation, hit) = exploit::verify(session);
+        used += session.tried.saturating_sub(before);
+        if exploitation.is_verified() {
+            exploitation.how = exploitation.how.take().map(|how| {
+                format!("{how}; the route and the input that carries the value were read from the program's own pages ({endpoint}, the value in `{input}`)")
+            });
+            round.verified = Some((exploitation, hit));
+            return round;
+        }
+        session.echoed = echoed.clone();
+        round.best.get_or_insert((shape, exploitation));
+    }
+    session.candidate = from;
+    session.setup = setup;
+    round
+}
+
+/// `crawled_routes` as a retry of the remedies: its ledger entered, and when a shape verified,
+/// what it came to (the request book learns its shape, which needs no setup).
+fn crawled_retry<'a>(
+    session: &mut Session<'a>,
+    crawls: &mut Crawls,
+    slots: &'a [std::cell::OnceCell<Candidate>],
+    tried_by: &mut Vec<String>,
+    enabled_by: &mut Vec<String>,
+    shape_by: &mut Option<&'static str>,
+    shape_setup: &mut Vec<crate::hint::Setup>,
+) -> Option<(Exploitation, Option<exploit::Attempt>)> {
+    let round = crawled_routes(session, crawls, slots);
+    if round.tried {
+        tried_by.push(CRAWLED_ROUTE.to_string());
+    }
+    let verified = round.verified?;
+    enabled_by.push(CRAWLED_ROUTE.to_string());
+    *shape_by = Some(CRAWLED_ROUTE);
+    shape_setup.clear();
+    Some(verified)
 }
 
 /// What the request book keeps of a finding that verified with the request of `verified`, whose
@@ -3545,6 +3787,133 @@ mod tests {
         // The next one has a route of its own and is attacked.
         assert_eq!(report.findings[2].exploitation.outcome, "not-reproduced");
         assert!(reserved(&report.findings[2]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What a shell does with the verifier's injected command (`echo $((a*b))>file`): the
+    /// product written to the file.
+    fn emulated_shell(value: &str) {
+        let Some(at) = value.find("echo $((") else { return };
+        let Some((product, rest)) = value[at + 8..].split_once("))>") else { return };
+        let Some((left, right)) = product.split_once('*') else { return };
+        let path: String = rest.chars().take_while(|character| !";\n`)'\"&|#".contains(*character)).collect();
+        if let (Ok(left), Ok(right)) = (left.parse::<u64>(), right.parse::<u64>()) {
+            let _ = std::fs::write(path.trim(), (left * right).to_string());
+        }
+    }
+
+    /// The requests a fake program was sent, as (method, path).
+    type Sent = std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>>;
+
+    /// A Rust program that declares its routes from data (`verify_crawled` serves it): its index
+    /// links to its handlers, the one at `/cmdi/query` runs the planned sink (a command) only with
+    /// its input `cmd`, which no literal of the source names, and `/cmdi/exec/run` answers without
+    /// running it. Its repository, the finding `candidate` made a command injection of it, and
+    /// what the program will have been sent.
+    fn crawled_program(candidate: Candidate) -> (PathBuf, CandidateFile, Sent) {
+        let root = util::temp_dir("rustspector-crawled").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\nfn run(p: String) {\n    let _ = std::process::Command::new(p);\n}\n").unwrap();
+        let mut candidate = candidate;
+        candidate.class = "command-injection".into();
+        candidate.function = Some("run".into());
+        candidate.sink.api = "std::process::Command::new".into();
+        (candidate.sink.line, candidate.sink.col) = (3, 13);
+        candidate.input = Some(crate::model::InputPlan {
+            location: crate::model::InputLocation::Query,
+            names: vec!["q".into()],
+            position: None,
+            siblings: Vec::new(),
+            encoding: None,
+            prefix: None,
+        });
+        let file = CandidateFile { tool: Tool::current(), git: None, complete: true, notes: Vec::new(), candidates: vec![candidate] };
+        (root, file, std::rc::Rc::new(std::cell::RefCell::new(Vec::new())))
+    }
+
+    fn verify_crawled(root: &Path, file: &CandidateFile, sent: &Sent) -> Report {
+        use crate::sandbox::fake::Fake;
+        let sandboxes = |_: Runtime, _: Target| -> Result<Box<dyn Sandbox>, StageError> {
+            let sent = sent.clone();
+            let program: crate::sandbox::fake::Handler = Box::new(move |spec, _| {
+                let path = spec.path.split('?').next().unwrap_or_default().to_string();
+                sent.borrow_mut().push((spec.method.clone(), spec.path.clone()));
+                match path.as_str() {
+                    "/" => (
+                        Fake::answer(
+                            200,
+                            r#"<html><head><link rel="stylesheet" href="/static/app.css"></head><body>
+                               <a href="/cmdi/exec/run?cmd=">Run</a> <a href="/cmdi/query?cmd=">Command</a>
+                               <a href="/about">About</a> <a href="/logout">Log out</a></body></html>"#,
+                        ),
+                        false,
+                    ),
+                    "/about" => (Fake::answer(200, "<p>A program whose routes are a table.</p>"), false),
+                    "/cmdi/exec/run" => (Fake::answer(200, "usage: give a command"), false),
+                    "/cmdi/query" => match Fake::query(spec, "cmd") {
+                        Some(value) => {
+                            emulated_shell(&value);
+                            (Fake::answer(200, "ran"), true)
+                        }
+                        None => (Fake::answer(400, "cmd is required"), false),
+                    },
+                    _ => (Fake::answer(404, ""), false),
+                }
+            });
+            Ok(Box::new(Fake::new(&file.candidates[0].fingerprint, program)))
+        };
+        let progress = Progress::new(false, false, None);
+        verify_with(root, file, &reserve_options(1, None), &progress, &|| Ok(Runtime::Docker), &sandboxes).unwrap()
+    }
+
+    #[test]
+    fn a_route_the_program_only_declares_from_data_is_read_from_its_own_pages() {
+        // go-test-bench: the paths are built from a table, and no convention reads them. The
+        // finding's own guess of its input (`q`) is not the program's (`cmd`).
+        let mut unrouted = crate::learned::tests_candidate();
+        unrouted.entry = crate::model::Entry { kind: "request".into(), ..Default::default() };
+        let (root, file, sent) = crawled_program(unrouted);
+        let report = verify_crawled(&root, &file, &sent);
+        let exploitation = &report.findings[0].exploitation;
+        assert_eq!(exploitation.outcome, "verified", "{exploitation:?}");
+        assert!(exploitation.enabled_by.iter().any(|step| step == CRAWLED_ROUTE), "{:?}", exploitation.enabled_by);
+        assert!(exploitation.tried_by.iter().any(|step| step == CRAWLED_ROUTE), "{:?}", exploitation.tried_by);
+        assert!(!exploitation.tried_by.iter().any(|step| step.starts_with("model")), "no model: {:?}", exploitation.tried_by);
+        assert!(exploitation.how.as_deref().is_some_and(|how| how.contains("read from the program's own pages (GET /cmdi/query (inputs cmd)")), "{:?}", exploitation.how);
+        let poc = exploitation.poc.as_ref().unwrap();
+        assert!(poc.target.starts_with("/cmdi/query?cmd="), "{}", poc.target);
+        // The request book learns the route as any shape that verified.
+        let [learned] = &report.request_shapes[..] else { panic!("{:?}", report.request_shapes) };
+        assert_eq!((learned.via.as_str(), learned.shape.route.as_deref(), learned.shape.name.as_deref()), (CRAWLED_ROUTE, Some("/cmdi/query"), Some("cmd")));
+        let sent = sent.borrow();
+        // Read with GET only, never a page that signs out or an asset; the endpoint whose harmless
+        // request did not run the sink was read as a page and sent that request, and no attack,
+        // though it ranked first.
+        assert!(sent.iter().all(|(method, _)| method == "GET"));
+        assert!(sent.iter().any(|(_, path)| path == "/about"));
+        assert!(!sent.iter().any(|(_, path)| path.starts_with("/logout") || path.starts_with("/static")), "{sent:?}");
+        let run: Vec<&str> = sent.iter().filter(|(_, path)| path.starts_with("/cmdi/exec/run")).map(|(_, path)| path.as_str()).collect();
+        assert_eq!(run, vec!["/cmdi/exec/run?cmd=", "/cmdi/exec/run?cmd=127.0.0.1"], "{sent:?}");
+        assert_eq!(sent.iter().filter(|(_, path)| path == "/").count(), 1, "the pages are read once: {sent:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_finding_whose_own_route_is_not_served_tries_the_programs_pages_last() {
+        let mut routed = crate::learned::tests_candidate();
+        routed.entry.method = Some("GET".into());
+        routed.entry.route = Some("/run".into());
+        let (root, file, sent) = crawled_program(routed);
+        let report = verify_crawled(&root, &file, &sent);
+        let exploitation = &report.findings[0].exploitation;
+        assert_eq!(exploitation.outcome, "verified", "{exploitation:?}");
+        assert!(exploitation.enabled_by.iter().any(|step| step == CRAWLED_ROUTE), "{:?}", exploitation.enabled_by);
+        let sent = sent.borrow();
+        // Its own route first, the pages only after it was not served.
+        let own = sent.iter().position(|(_, path)| path.starts_with("/run")).unwrap();
+        let index = sent.iter().position(|(_, path)| path == "/").unwrap();
+        assert!(own < index, "{sent:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

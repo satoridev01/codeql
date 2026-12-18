@@ -202,7 +202,7 @@ codeql-spector replay PATH --report report.json --fingerprint rss1-…
 | `--fix`, `--no-fix-llm`, `--fix-attempts`, `--fix-timeout`, `--fix-model` | off, –, 3, 1200 s, the CLI's own | The fix stage. `--no-fix-llm` only replays recorded fixes. |
 | `--stage-fixes DIR` | – | Write proven fixes as replayable examples (they hold repository code: keep the directory private). |
 | `--max-candidates N` | 5 | Candidates driven per repository; the rest are `skipped` for budget. |
-| `--reserve-until S` | 0 (none) | Until `S` seconds after the engine started, a program that verified none of the budget's candidates is attacked with up to 32 more over the budget, in their rank, until one verifies: on the program already built and started (never one of their own), without a model (a candidate whose request only a model would suggest is not attempted). Their ledger says `reserve`. |
+| `--reserve-until S` | 0 (none) | Until `S` seconds after the engine started, a program that verified none of the budget's candidates is attacked with up to 32 more over the budget, in their rank, until one verifies: on the program already built and started (never one of their own), without a model (a candidate whose route neither the source, a convention nor the program's own pages give is not attempted). Their ledger says `reserve`. |
 | `--verify-fingerprint FP`, `--verify-until-first` | – | Select findings; stop at the first verified one. |
 | `--format text\|json\|spector`, `-o FILE` | `text` | `json` is Satori's shape, `spector` the contract. |
 | `--min-severity`, `--fail-on` | `low`, – | Filter; exit 1 at or above a severity. |

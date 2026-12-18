@@ -596,9 +596,9 @@ def record_start(path: Path, started: Mapping[str, Any], repository: str) -> Opt
 # model or try every account again:
 # - `requests`: the request (method, route, where the input goes and its name, the other
 #   fields, setup requests, the input's encoding) that verified a finding of a handler whose
-#   route the source did not say, as a convention, a model or this book gave it, per repository
-#   and handler (file, function or lines, input). Only shapes of findings the report says
-#   verified are kept. The adapter tries a handler's shape before it asks a model.
+#   route the source did not say, as a convention, a model, the program's own pages or this book
+#   gave it, per repository and handler (file, function or lines, input). Only shapes of findings
+#   the report says verified are kept. The adapter tries a handler's shape before it asks a model.
 # - `routes`: per language, the lines that declared routes a model had to find (the convention
 #   missed them), by their pattern: evidence for new convention rules, never code.
 # - `signins` and `frameworks`: how sessions were opened (the login route and its fields, where
@@ -612,7 +612,7 @@ MAX_REQUESTS = 20000
 MAX_ROUTE_LINES_PER_LANGUAGE = 200
 MAX_SIGNINS = 5000
 MAX_FRAMEWORK_FLOWS = 2000
-REQUEST_VIAS = ("convention-route", "model-request", "model-hint", "learned-request")
+REQUEST_VIAS = ("convention-route", "model-request", "model-hint", "learned-request", "crawled-route")
 FLOW_ACCOUNTS = ("known", "setup", "seeded", "source-default", "registered", "default", "token")
 _NAME = re.compile(r"[A-Za-z0-9_.\-\[\]]{1,120}$")
 _METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
