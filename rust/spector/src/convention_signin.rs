@@ -248,10 +248,20 @@ fn handler_window(lines: &[&str], start: usize) -> String {
     let indentation = |line: &str| line.len() - line.trim_start().len();
     let own = lines.get(start).map_or(0, |line| indentation(line));
     let mut window = Vec::new();
+    // A decorator's own function: decorators and the first `def` after the declaration are its
+    // (a black-formatted `@router.post(\n    "/register",\n)` then `async def register_user(`);
+    // only after it does another decorator or `def` start the next handler.
+    let is_def = |trimmed: &str| trimmed.starts_with("def ") || trimmed.starts_with("async def ");
+    let mut own_def = lines.get(start).is_some_and(|line| is_def(line.trim_start()));
     for (offset, line) in lines.iter().enumerate().skip(start).take(HANDLER_LINES) {
         let trimmed = line.trim_start();
+        if offset > start && !own_def && is_def(trimmed) && indentation(line) <= own {
+            own_def = true;
+            window.push(*line);
+            continue;
+        }
         if offset > start + 1 && indentation(line) <= own && !trimmed.is_empty() {
-            let next = trimmed.starts_with('@') || trimmed.starts_with("def ") || trimmed.starts_with("async def ") || trimmed.starts_with("[Http");
+            let next = ((trimmed.starts_with('@') || is_def(trimmed)) && own_def) || trimmed.starts_with("[Http");
             let declared = declares(line) && literals(line).iter().any(|literal| literal.starts_with('/'));
             if next || declared {
                 break;
@@ -341,8 +351,28 @@ fn after_marker(text: &str, marker: &str, into: &mut Vec<String>) {
 /// The fields of a class (a Pydantic model, a Java or C# form object), when `sources` define it:
 /// (name, type, optional).
 fn class_fields(sources: &[(String, String)], class: &str) -> Vec<(String, String, bool)> {
+    class_fields_in(sources, class, None, 0)
+}
+
+/// The module a file imports `class` from (`from apis.auth.schemas import UserCreate`), as the
+/// path it ends with (`apis/auth/schemas.py`).
+fn imported_from(imports: &str, class: &str) -> Option<String> {
+    imports.lines().find_map(|line| {
+        let (module, names) = line.trim().strip_prefix("from ")?.split_once(" import ")?;
+        names.split(',').any(|name| name.trim().split(" as ").next().unwrap_or_default().trim() == class).then(|| format!("{}.py", module.trim().replace('.', "/")))
+    })
+}
+
+/// A class's fields, its bases' first (a Python `class UserCreate(UserBase)`, a Java `extends`),
+/// from the module `preferred` names when two modules declare it (an API schema and a database
+/// one), else from the first that does.
+fn class_fields_in(sources: &[(String, String)], class: &str, preferred: Option<&str>, depth: usize) -> Vec<(String, String, bool)> {
     let indentation = |line: &str| line.len() - line.trim_start().len();
-    for (_, text) in sources {
+    let mut ordered: Vec<&(String, String)> = sources.iter().collect();
+    if let Some(module) = preferred {
+        ordered.sort_by_key(|(path, _)| !path.ends_with(module));
+    }
+    for (_, text) in ordered {
         let lines: Vec<&str> = text.lines().collect();
         let declares_class = |line: &str| {
             line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).collect::<Vec<_>>().windows(2).any(|pair| pair[0] == "class" && pair[1] == class)
@@ -391,6 +421,23 @@ fn class_fields(sources: &[(String, String)], class: &str) -> Vec<(String, Strin
             }
         }
         fields.retain(|(name, _, _)| !name.is_empty());
+        // The bases' fields first, when they are the project's own classes.
+        let declaration = lines[start];
+        let bases: Vec<String> = if let Some(inside) = declaration.split_once('(').and_then(|(_, rest)| rest.rsplit_once(')')).map(|(inside, _)| inside) {
+            inside.split(',').map(|base| identifier(base.trim())).collect()
+        } else if let Some(rest) = declaration.split_once(" extends ").map(|(_, rest)| rest) {
+            vec![identifier(rest.trim())]
+        } else {
+            Vec::new()
+        };
+        if depth < 3 {
+            for base in bases.iter().filter(|base| base.starts_with(|c: char| c.is_ascii_uppercase()) && !["BaseModel", "Model", "Schema", "Generic", "Enum", "SQLModel", "Object"].contains(&base.as_str())) {
+                let inherited = class_fields_in(sources, base, None, depth + 1);
+                let own = std::mem::take(&mut fields);
+                fields = inherited.into_iter().filter(|(name, _, _)| !own.iter().any(|(known, _, _)| known == name)).collect();
+                fields.extend(own);
+            }
+        }
         if !fields.is_empty() {
             return fields;
         }
@@ -400,7 +447,7 @@ fn class_fields(sources: &[(String, String)], class: &str) -> Vec<(String, Strin
 
 /// The fields a handler reads from its body, and whether the body is JSON (`None` when nothing
 /// in the handler says).
-fn handler_fields(handler: &str, sources: &[(String, String)], language: Language) -> (Vec<Field>, Option<bool>) {
+fn handler_fields(handler: &str, sources: &[(String, String)], language: Language, imports: &str) -> (Vec<Field>, Option<bool>) {
     let mut names: Vec<String> = Vec::new();
     let mut json: Option<bool> = None;
     let mut typed: Vec<Field> = Vec::new();
@@ -486,7 +533,7 @@ fn handler_fields(handler: &str, sources: &[(String, String)], language: Languag
                 } else if !annotation.contains("OAuth2PasswordRequestForm") {
                     let class = identifier(annotation.trim_start_matches("Annotated["));
                     if class.starts_with(|c: char| c.is_ascii_uppercase()) && !["Request", "Session", "Response", "BackgroundTasks"].contains(&class.as_str()) {
-                        let fields = class_fields(sources, &class);
+                        let fields = class_fields_in(sources, &class, imported_from(imports, &class).as_deref(), 0);
                         if !fields.is_empty() {
                             typed.extend(fields.iter().map(|(name, ty, optional)| field(name, ty, *optional)));
                             json = Some(true);
@@ -604,7 +651,7 @@ pub fn plan(root: &Path, language: Language) -> Option<Plan> {
                     continue;
                 }
                 seen.push(path.clone());
-                let (mut fields, json) = handler_fields(&handler, &sources, language);
+                let (mut fields, json) = handler_fields(&handler, &sources, language, text);
                 let untyped = fields.is_empty();
                 if untyped {
                     // A handler that parses its body itself: the fields sign-in bodies have.
@@ -650,7 +697,7 @@ pub fn plan(root: &Path, language: Language) -> Option<Plan> {
                         handler.push_str(&handler_window(&lines, at));
                     }
                 }
-                let (fields, json) = handler_fields(&handler, &sources, language);
+                let (fields, json) = handler_fields(&handler, &sources, language, text);
                 if !fields.iter().any(|field| crate::signin::credential(&field.name) == Some("password")) {
                     continue;
                 }
@@ -678,6 +725,21 @@ mod tests {
 
     fn names(step: &Step) -> Vec<&str> {
         step.fields.iter().map(|field| field.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_model_s_fields_come_from_its_bases_and_from_the_module_its_handler_imports() {
+        // Damn-Vulnerable-RESTaurant: two `UserCreate`s, a database one inheriting its fields and
+        // the API's, which the handler imports.
+        let sources = vec![
+            ("app/db/schemas.py".to_string(), "class UserBase(BaseModel):\n    username: str\n    role: UserRole\n\nclass UserCreate(UserBase):\n    password: str\n".to_string()),
+            ("app/apis/auth/schemas.py".to_string(), "class UserCreate(BaseModel):\n    username: str\n    password: str\n    phone_number: str\n".to_string()),
+        ];
+        let names = |fields: Vec<(String, String, bool)>| fields.into_iter().map(|(name, _, _)| name).collect::<Vec<_>>();
+        assert_eq!(names(class_fields(&sources, "UserCreate")), vec!["username", "role", "password"], "the base's fields first");
+        let imports = "from apis.auth.schemas import UserCreate, UserRead\nfrom db.session import get_db\n";
+        assert_eq!(imported_from(imports, "UserCreate").as_deref(), Some("apis/auth/schemas.py"));
+        assert_eq!(names(class_fields_in(&sources, "UserCreate", imported_from(imports, "UserCreate").as_deref(), 0)), vec!["username", "password", "phone_number"]);
     }
 
     #[test]
