@@ -3374,7 +3374,8 @@ mod tests {
             if sql.contains("information_schema.columns") {
                 return Ok(schema.to_string());
             }
-            if sql.starts_with("SELECT DISTINCT \"role\"::text FROM \"public\".\"users\"") {
+            // The newest account's role (the one the verifier registered).
+            if sql.starts_with("SELECT \"role\"::text FROM \"public\".\"users\" ORDER BY \"id\" DESC LIMIT 1") {
                 return Ok(format!("{}\n", state.borrow()));
             }
             let (_, rest) = sql.split_once("SET \"role\" = CAST('").ok_or("not a promotion")?;

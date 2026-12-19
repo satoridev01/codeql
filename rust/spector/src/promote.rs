@@ -455,7 +455,9 @@ fn role_values(column: &Column) -> Vec<String> {
     if column.labels.is_empty() {
         return FREE_TEXT.iter().map(|value| (*value).to_string()).collect();
     }
-    let fresh: Vec<(usize, &String)> = column.labels.iter().enumerate().filter(|(_, label)| !column.held.contains(label)).collect();
+    // Every label held (accounts of every role): which one the verifier's holds is not known.
+    let all_held = column.held.len() > 1 && column.labels.iter().all(|label| column.held.contains(label));
+    let fresh: Vec<(usize, &String)> = column.labels.iter().enumerate().filter(|(_, label)| all_held || !column.held.contains(label)).collect();
     let mut admin: Vec<(usize, usize, String)> =
         fresh.iter().filter_map(|(at, label)| admin_rank(label).map(|rank| (rank, *at, (*label).clone()))).collect();
     admin.sort();
@@ -785,6 +787,10 @@ fn read_tables(sandbox: &mut dyn Sandbox, database: &Database) -> Result<Vec<Tab
     // The role the account holds was refused: the column's other labels are tried.
     if let Some(index) = accounts(&tables) {
         let target = dialect.table(&tables[index]);
+        // The role of the account the verifier just registered, the newest by its key (seeded
+        // accounts may hold every role: Damn-Vulnerable-RESTaurant seeds a Chef, an Employee and a
+        // Customer), else the roles every account holds.
+        let newest = tables[index].columns.iter().find(|key| key.primary && integer(key)).map(|key| dialect.ident(&key.name));
         for column in tables[index].columns.iter_mut() {
             let lower = column.name.to_ascii_lowercase();
             if column.labels.is_empty() || column.ty == "ARRAY" || !ROLE_TEXT.contains(&lower.as_str()) {
@@ -794,7 +800,11 @@ fn read_tables(sandbox: &mut dyn Sandbox, database: &Database) -> Result<Vec<Tab
                 Dialect::Postgres => format!("{}::text", dialect.ident(&column.name)),
                 _ => dialect.ident(&column.name),
             };
-            let Ok(held) = database.run(sandbox, &format!("SELECT DISTINCT {value} FROM {target} LIMIT 20;"), false) else { continue };
+            let query = match &newest {
+                Some(key) => format!("SELECT {value} FROM {target} ORDER BY {key} DESC LIMIT 1;"),
+                None => format!("SELECT DISTINCT {value} FROM {target} LIMIT 20;"),
+            };
+            let Ok(held) = database.run(sandbox, &query, false) else { continue };
             let held: Vec<String> = rows(&held, dialect).into_iter().filter_map(|row| row.into_iter().next()).filter(|label| column.labels.contains(label)).collect();
             if !held.is_empty() {
                 column.held = held;
@@ -896,6 +906,15 @@ pub fn apply(sandbox: &mut dyn Sandbox, promotion: &Promotion) -> Result<Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roles_every_account_holds_leave_every_label_to_try() {
+        let mut role = Column { name: "role".into(), ty: "ENUM".into(), not_null: false, default: false, primary: false, labels: vec!["CHEF".into(), "EMPLOYEE".into(), "CUSTOMER".into()], cast: None, held: Vec::new() };
+        role.held = vec!["CUSTOMER".into()];
+        assert_eq!(role_values(&role), vec!["CHEF", "EMPLOYEE"]);
+        role.held = vec!["CHEF".into(), "EMPLOYEE".into(), "CUSTOMER".into()];
+        assert_eq!(role_values(&role).len(), 3, "seeded accounts of every role: none is known to be the verifier's");
+    }
 
     #[test]
     fn a_promotion_in_a_service_outlives_the_program() {
