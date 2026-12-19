@@ -1297,15 +1297,108 @@ fn token_header(sandbox: &mut dyn Sandbox, token: &TokenStep, account: &Account)
 /// HTTP Basic with `account`, when the program checks it: its credentials are not refused and
 /// the same user with a password minted now is (401), so the header is what lets a request in.
 fn basic_session(sandbox: &mut dyn Sandbox, account: &Account) -> Option<Vec<(String, String)>> {
-    let header = |password: &str| ("Authorization".to_string(), format!("Basic {}", util::base64_encode(format!("{}:{password}", account.username).as_bytes())));
-    let mut spec = RequestSpec::get("/");
-    spec.headers = vec![header(&account.password)];
+    basic_at(sandbox, "/", &account.username, &account.password)
+}
+
+/// HTTP Basic with `username` and `password` at `path`, when the program checks them there: the
+/// credentials are not refused and another password is.
+pub fn basic_at(sandbox: &mut dyn Sandbox, path: &str, username: &str, password: &str) -> Option<Vec<(String, String)>> {
+    let header = |password: &str| ("Authorization".to_string(), format!("Basic {}", util::base64_encode(format!("{username}:{password}").as_bytes())));
+    let mut spec = RequestSpec::get(path);
+    spec.headers = vec![header(password)];
     let right = sandbox.send(&spec);
     if !right.answered() || right.status == 401 {
         return None;
     }
     spec.headers = vec![header(&format!("Wq{}!x{}", util::hex(&util::random_bytes(6)), util::hex(&util::random_bytes(2))))];
-    (sandbox.send(&spec).status == 401).then(|| vec![header(&account.password)])
+    (sandbox.send(&spec).status == 401).then(|| vec![header(password)])
+}
+
+/// The accounts tried with HTTP Basic on a route that asks for it, in order, at most two
+/// passwords per user name (a program may lock an account after a few failures): the seed
+/// identity a plan installs the program with (`spectoradmin`, and `admin`, with the seed
+/// password), those the program's source gives a default password, and those its README
+/// documents as the default sign-in.
+pub fn basic_accounts(source_defaults: &[(String, String)], root: &std::path::Path) -> Vec<(String, String)> {
+    let mut accounts: Vec<(String, String)> =
+        vec![(SEED_USERNAME.to_string(), SEED_PASSWORD.to_string()), ("admin".to_string(), SEED_PASSWORD.to_string())];
+    for pair in source_defaults.iter().cloned().chain(documented_credentials(root)) {
+        let tried = accounts.iter().filter(|(user, _)| *user == pair.0).count();
+        if !accounts.contains(&pair) && tried < 2 {
+            accounts.push(pair);
+        }
+    }
+    accounts.truncate(8);
+    accounts
+}
+
+/// The default sign-in a repository's README documents: a user name and a password written
+/// together on a line about signing in (`admin` / `district`, `admin:Admin123`, "username
+/// `admin`, password `Admin123`"). At most four pairs.
+pub fn documented_credentials(root: &std::path::Path) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = Vec::new();
+    let readmes = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase().starts_with("readme"))
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .map(|text| text.chars().take(200_000).collect::<String>());
+    for text in readmes {
+        for line in text.lines() {
+            for pair in credentials_on(line) {
+                if !found.contains(&pair) && found.len() < 4 {
+                    found.push(pair);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The user name and password a line about signing in gives, by the two shapes READMEs write
+/// them in: `user / password` (or `user:password`) after a user name an administrator has, and
+/// `username … X … password … Y`.
+fn credentials_on(line: &str) -> Vec<(String, String)> {
+    let lower = line.to_ascii_lowercase();
+    if !["login", "log in", "sign in", "username", "user name", "credential", "password", "default"].iter().any(|word| lower.contains(word)) {
+        return Vec::new();
+    }
+    let clean = |token: &str| -> Option<String> {
+        let token = token.trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | '*' | ',' | ';' | '.' | ')' | '(' | '[' | ']'));
+        (token.len() >= 3 && token.len() <= 40 && !token.contains("://") && token.chars().all(|c| c.is_ascii_graphic())).then(|| token.to_string())
+    };
+    let mut pairs = Vec::new();
+    // `admin` / `district`, admin:Admin123.
+    for user in ["admin", "administrator", "superuser", "sysadmin", "root", "demo"] {
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(user).map(|at| at + from) {
+            from = at + user.len();
+            let before_ok = at == 0 || !lower.as_bytes()[at - 1].is_ascii_alphanumeric();
+            let rest = line[from..].trim_start_matches(['`', '\'', '"', '*']).trim_start();
+            let Some(after) = rest.strip_prefix('/').or_else(|| rest.strip_prefix(':')) else { continue };
+            let after = after.trim_start();
+            if !before_ok || after.is_empty() {
+                continue;
+            }
+            if let Some(password) = after.split_whitespace().next().and_then(clean) {
+                pairs.push((line[at..at + user.len()].to_string(), password));
+            }
+        }
+    }
+    // username `admin` … password `Admin123`.
+    let value_after = |word: &str| -> Option<String> {
+        let at = lower.find(word)? + word.len();
+        let rest = line[at..].trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '*'));
+        let rest = rest.strip_prefix("is ").unwrap_or(rest);
+        rest.split_whitespace().next().and_then(clean)
+    };
+    if let (Some(user), Some(password)) = (value_after("username").or_else(|| value_after("user name")), value_after("password")) {
+        if !pairs.iter().any(|(known, _)| *known == user) {
+            pairs.push((user, password));
+        }
+    }
+    pairs
 }
 
 impl Provision {
@@ -1888,6 +1981,23 @@ fn default_attempts(plan: &Plan, csrf: &Csrf) -> Vec<RequestSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_readme_documents_the_default_sign_in() {
+        assert_eq!(credentials_on("Log in with `admin` / `district` to explore the demo."), vec![("admin".to_string(), "district".to_string())]);
+        assert_eq!(credentials_on("The default username is admin and password: Admin123"), vec![("admin".to_string(), "Admin123".to_string())]);
+        assert_eq!(credentials_on("Default credentials: admin:changeme"), vec![("admin".to_string(), "changeme".to_string())]);
+        assert!(credentials_on("See https://admin.example.com/docs for the admin/guide").is_empty(), "no line about signing in");
+        assert!(credentials_on("Login at http://localhost:8080/admin/").is_empty(), "a path is no password");
+        let root = crate::util::temp_dir("spector-readme-credentials").unwrap();
+        std::fs::write(root.join("README.md"), "# App\n\nLog in with `admin` / `district`.\n").unwrap();
+        let accounts = basic_accounts(&[("admin".to_string(), "Admin123".to_string())], &root);
+        assert_eq!(accounts[0], (SEED_USERNAME.to_string(), SEED_PASSWORD.to_string()));
+        assert_eq!(accounts[1], ("admin".to_string(), SEED_PASSWORD.to_string()));
+        assert_eq!(accounts[2], ("admin".to_string(), "Admin123".to_string()));
+        assert!(!accounts.contains(&("admin".to_string(), "district".to_string())), "two passwords at most per user name");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_layout_s_meta_tag_gives_the_anti_forgery_token() {

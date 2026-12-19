@@ -1752,6 +1752,25 @@ fn run_group_steps(
                     tried_by.push("learned-signin".to_string());
                 }
             }
+            if !signed {
+                // The route asked for HTTP Basic (OpenMRS's and DHIS2's APIs): the accounts the
+                // program is known to have, presented that way.
+                if let Some(path) = session.basic_challenge.clone() {
+                    let defaults = signin_plan.as_ref().map(|plan| plan.defaults.clone()).unwrap_or_default();
+                    for (username, password) in crate::signin::basic_accounts(&defaults, root) {
+                        if let Some(headers) = crate::signin::basic_at(session.sandbox, &path, &username, &password) {
+                            progress.debug(format!("answered 401 with an HTTP Basic challenge: signed in as `{username}` and trying again"));
+                            session.present(headers, crate::signin::Privilege::High, "http-basic");
+                            signed = true;
+                            via = "http-basic".to_string();
+                            break;
+                        }
+                    }
+                    if !signed {
+                        progress.debug("answered 401 with an HTTP Basic challenge: no known account was accepted");
+                    }
+                }
+            }
             if !signed && !tokens.is_empty() && token_tried != Some("seeded-token") {
                 // The program guards its API with an access token from its settings: the
                 // seeded one, presented the common ways.
