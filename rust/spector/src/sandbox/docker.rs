@@ -1875,6 +1875,10 @@ impl DockerSandbox {
                 // no entry: a program that keeps its data under it (`~/.OpenMRS`) gets `/tmp`.
                 // Its heap may take 40% of the container's memory, which also holds `/app`.
                 "-e", "JAVA_TOOL_OPTIONS=-Duser.home=/tmp -XX:MaxRAMPercentage=40",
+                // The Maven images' entrypoint copies its settings to MAVEN_CONFIG (`/root/.m2`),
+                // which the sandbox's user cannot write: every start error of a Java program
+                // began with its complaint, which a model reading the error took for the cause.
+                "-e", "MAVEN_CONFIG=/tmp/.m2",
             ]
             .iter()
             .map(|arg| (*arg).to_string()),
