@@ -1,0 +1,32 @@
+# Request inputs of the HTTP servers C and C++ programs embed, which codeql/cpp-all 12.4.2 does
+# not model as remote sources: any program built on civetweb or mongoose (`mg_*`), libmicrohttpd
+# (`MHD_*`), libevent's evhttp or cpp-httplib.
+#
+# Checked with CodeQL 2.27.7: a civetweb handler passing `mg_read`'s body through `mg_get_var`,
+# and `mg_get_header`'s value, to `fopen` is reported twice by `cpp/path-injection` with these
+# rows, never without. The libmicrohttpd, evhttp and cpp-httplib rows follow the same patterns
+# (a returned string, a filled buffer) and were not run on a program of their own.
+extensions:
+  - addsTo:
+      pack: codeql/cpp-all
+      extensible: sourceModel
+    data:
+      # civetweb and mongoose (the API they share).
+      - ["", "", False, "mg_read", "", "", "Argument[*1]", "remote", "manual"]
+      - ["", "", False, "mg_get_header", "", "", "ReturnValue[*]", "remote", "manual"]
+      # libmicrohttpd.
+      - ["", "", False, "MHD_lookup_connection_value", "", "", "ReturnValue[*]", "remote", "manual"]
+      # libevent's HTTP server.
+      - ["", "", False, "evhttp_request_get_uri", "", "", "ReturnValue[*]", "remote", "manual"]
+      - ["", "", False, "evhttp_find_header", "", "", "ReturnValue[*]", "remote", "manual"]
+      # cpp-httplib.
+      - ["httplib", "Request", True, "get_param_value", "", "", "ReturnValue", "remote", "manual"]
+      - ["httplib", "Request", True, "get_header_value", "", "", "ReturnValue", "remote", "manual"]
+  - addsTo:
+      pack: codeql/cpp-all
+      extensible: summaryModel
+    data:
+      # A variable of a query string or form body, a cookie of a Cookie header: copied out.
+      - ["", "", False, "mg_get_var", "", "", "Argument[*0]", "Argument[*3]", "taint", "manual"]
+      - ["", "", False, "mg_get_var2", "", "", "Argument[*0]", "Argument[*3]", "taint", "manual"]
+      - ["", "", False, "mg_get_cookie", "", "", "Argument[*0]", "Argument[*2]", "taint", "manual"]

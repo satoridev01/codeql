@@ -1,0 +1,7 @@
+name: satori/cpp-spector-models
+version: 0.1.0
+library: true
+extensionTargets:
+  codeql/cpp-all: "*"
+dataExtensions:
+  - "*.model.yml"
