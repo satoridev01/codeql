@@ -378,7 +378,7 @@ fn candidate(
             Source { kind: "browser".to_string(), expr, name: Some(name), file: first.location.file.clone(), line: first.location.line, col: first.location.col }
         }
         None if registration.is_some_and(|first| socket_read(&sources.snippet(&first.location).unwrap_or_else(|| first.message.clone())))
-            && crate::language::Language::of_file(&sink_location.file).starts_with('C') =>
+            && native_file(&sink_location.file) =>
         {
             // A native program reads its own socket (`recv`, `recvfrom`, `SSL_read`): not a web
             // request, the bytes it is sent. The program is started as it listens, and the value
@@ -390,7 +390,12 @@ fn candidate(
             input = Some(InputPlan { location: InputLocation::Body, names: Vec::new(), position: None, siblings: Vec::new(), encoding: None, prefix: None });
             Source { kind: "socket".to_string(), expr, name: None, file: first.location.file.clone(), line: first.location.line, col: first.location.col }
         }
-        None if !sink_location.file.ends_with(".rs") && registration.is_some() => {
+        None if !sink_location.file.ends_with(".rs")
+            && registration.is_some_and(|first| {
+                // A native program's flow is a request only when an embedded HTTP server read it.
+                !native_file(&sink_location.file) || embedded_http_read(&sources.snippet(&first.location).unwrap_or_else(|| first.message.clone()))
+            }) =>
+        {
             // Another language, whose entry points the adapter does not recover from the source:
             // the request is left to a model reading the handler before the attack (its route,
             // method, where the input goes); it suggests, the oracles decide.
@@ -605,7 +610,13 @@ fn candidate(
             }
         }
         None => {
+            // A native program's flow that is not a socket read: what it reads says which input it
+            // is (an argument, the environment, a file, standard input), and a flow from a buffer's
+            // allocation reads none (a write past it is CodeQL's claim, not an attacker's value).
+            let native = (model.is_none() && native_file(&sink_location.file))
+                .then(|| native_source(&registration.and_then(|step| sources.snippet(&step.location)).unwrap_or_default()));
             let (kind, reason) = match model {
+                _ if native.is_some() => native.expect("checked"),
                 Some("commandargs") => ("cli", "the source is a command-line argument; the driver for command-line programs is not built yet"),
                 Some("environment") => ("env", "the source is an environment variable; the driver for command-line programs is not built yet"),
                 Some("stdin") => ("stdin", "the source is standard input; the driver for command-line programs is not built yet"),
@@ -928,13 +939,44 @@ fn nest_parameter(decorator: &str) -> Option<(InputLocation, Option<String>)> {
     Some((location, named))
 }
 
+/// Whether a native source reads a request an embedded HTTP server parsed (civetweb's and
+/// mongoose's `mg_…`, libmicrohttpd's `MHD_…`, libevent's `evhttp_…`, cpp-httplib's).
+fn embedded_http_read(expr: &str) -> bool {
+    let compact: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+    ["mg_", "MHD_", "evhttp_", "httplib", "get_param_value", "get_header_value"].iter().any(|marker| compact.contains(marker))
+}
+
+/// Whether a file is C or C++ (not C#): a native program, whose inputs are its sockets, arguments,
+/// environment, files and standard input rather than a framework's request.
+fn native_file(file: &str) -> bool {
+    matches!(crate::language::Language::of_file(file), "C" | "C++")
+}
+
+/// What a native program's flow starts at, other than its socket: the kind of input and why it
+/// is not driven; a flow that starts at none (a buffer's allocation, its size) is not one an
+/// attacker's value is known to reach.
+fn native_source(expr: &str) -> (&'static str, &'static str) {
+    let compact: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+    let has = |words: &[&str]| words.iter().any(|word| compact.contains(word));
+    if has(&["argv"]) {
+        ("cli", "the source is a command-line argument; the driver for command-line programs is not built yet")
+    } else if has(&["getenv(", "secure_getenv(", "environ"]) {
+        ("env", "the source is an environment variable; the driver for command-line programs is not built yet")
+    } else if has(&["stdin", "std::cin"]) || ["getchar(", "gets(", "scanf("].iter().any(|read| compact.starts_with(read) || compact.contains(&format!("={read}"))) {
+        ("stdin", "the source is standard input; the driver for command-line programs is not built yet")
+    } else if has(&["fread(", "fgets(", "fscanf(", "fgetc(", "getc(", "ifstream", "getline(", "read(", "mmap("]) {
+        ("file", "the source is a file the program reads; the driver for file inputs is not built yet")
+    } else {
+        ("library", "the flow starts at a buffer's allocation or another value of the program, not at an input it reads, so no value an attacker sends is known to reach it")
+    }
+}
+
 /// Whether a source expression reads a socket directly (`recv`, `recvfrom`, `recvmsg`,
 /// `SSL_read`, `BIO_read`, `read` on a connection): a native server's own protocol, not a web
 /// request an embedded HTTP server parsed (those are `mg_read`, `MHD_…`, `evhttp_…`).
 pub fn socket_read(expr: &str) -> bool {
     let compact: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
-    let http = ["mg_", "MHD_", "evhttp_", "httplib", "get_param_value", "get_header_value"];
-    if http.iter().any(|marker| compact.contains(marker)) {
+    if embedded_http_read(expr) {
         return false;
     }
     ["recv(", "recvfrom(", "recvmsg(", "SSL_read(", "BIO_read(", "::recv(", "read_some(", "async_read("].iter().any(|read| compact.contains(read))
@@ -2032,6 +2074,23 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
     }
 
     #[test]
+    fn a_native_flow_from_an_allocation_or_a_file_is_no_request() {
+        let code = "void put(Uint32 lengthField) {\n    Uint8 *value = new (std::nothrow) Uint8[lengthField + 1];\n    if (value) {\n        value[lengthField] = 0;\n    }\n}\nint main(int argc, char **argv) {\n    char line[64];\n    fgets(line, sizeof(line), f);\n    strcpy(dest, line);\n}\n";
+        let one = |rule: &str, sink: (usize, &str), steps: Vec<(usize, &str)>| flow_candidates("dcmdata/libsrc/dcbytstr.cc", code, &[(rule, sink, steps)]).remove(0);
+        let allocation = one("cpp/invalid-pointer-deref", (4, "value[lengthField] = 0"), vec![(2, "new (std::nothrow) Uint8[lengthField + 1]"), (4, "value[lengthField] = 0")]);
+        assert_eq!(allocation.source.kind, "library");
+        assert_ne!(allocation.entry.kind, "request", "a native program has no request left to a model");
+        assert!(allocation.undrivable.as_deref().is_some_and(|reason| reason.contains("allocation")), "{:?}", allocation.undrivable);
+        let read = one("cpp/path-injection", (10, "strcpy(dest, line)"), vec![(9, "fgets(line, sizeof(line), f)"), (10, "line")]);
+        assert_eq!(read.source.kind, "file");
+        assert!(read.undrivable.is_some());
+        // An embedded HTTP server's request body is still a request.
+        let server = "void handle(struct mg_connection *conn) {\n    char body[256];\n    mg_read(conn, body, sizeof(body));\n    system(body);\n}\n";
+        let request = flow_candidates("src/server.c", server, &[("cpp/command-line-injection", (4, "body"), vec![(3, "mg_read(conn, body, sizeof(body))"), (4, "body")])]).remove(0);
+        assert_eq!(request.source.kind, "http");
+    }
+
+    #[test]
     fn a_cookie_or_header_read_by_name_is_sent_there_and_a_whole_request_is_not_sent() {
         let views = "import os\nfrom django.http import HttpResponse\n\n\ndef profile(request):\n    token = request.COOKIES.get(\"token\")\n    return HttpResponse(os.popen(\"echo \" + token).read())\n\n\ndef forwarded(request):\n    host = request.META.get(\"HTTP_X_FORWARDED_HOST\")\n    return HttpResponse(os.popen(\"ping \" + host).read())\n\n\ndef dump(request):\n    return HttpResponse(os.popen(request.get_full_path()).read())\n\n\ndef xxe_parse(request):\n    parser = make_parser()\n    doc = parseString(request.body.decode('utf-8'), parser=parser)\n    return HttpResponse(doc)\n\n\ndef load(request):\n    data = json.loads(request.body)\n    return HttpResponse(open(data[\"path\"]).read())\n";
         let one = |rule: &str, sink: (usize, &str), steps: Vec<(usize, &str)>| flow_candidates("app/views.py", views, &[(rule, sink, steps)]).remove(0);
@@ -2127,6 +2186,16 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         assert!(socket_read("read(conn->fd, pdu, length)"));
         assert!(!socket_read("mg_read(conn, body, sizeof(body))"), "civetweb's body is an HTTP request's");
         assert!(!socket_read("fread(buf, 1, n, file)"));
+        // A native program's other inputs, and a flow from an allocation, which reads none.
+        assert_eq!(native_source("argv[1]").0, "cli");
+        assert_eq!(native_source("getenv(\"HOME\")").0, "env");
+        assert_eq!(native_source("fgets(line, sizeof(line), f)").0, "file");
+        assert_eq!(native_source("std::cin").0, "stdin");
+        assert_eq!(native_source("fgets(line, sizeof(line), stdin)").0, "stdin");
+        assert_eq!(native_source("n = scanf(\"%s\", buf)").0, "stdin");
+        assert_eq!(native_source("new (std::nothrow) Uint8[lengthField + 1]").0, "library");
+        assert_eq!(native_source("malloc(len)").0, "library");
+        assert!(native_file("dcmdata/libsrc/dcbytstr.cc") && native_file("src/main.c") && !native_file("Program.cs"));
         assert_eq!(spring_parameter("@QueryParam(\"patientId\") String "), Some((InputLocation::Query, Some("patientId".to_string()))));
         assert_eq!(spring_parameter("@PathParam(\"study\") String "), Some((InputLocation::Path, Some("study".to_string()))));
         assert_eq!(spring_parameter("@FormParam(\"file\") InputStream "), Some((InputLocation::Form, Some("file".to_string()))));
