@@ -1206,6 +1206,10 @@ fn collection_location(text: &str, file: &str) -> Option<InputLocation> {
         Some(InputLocation::Json)
     } else if has(&[".headers", ".META"]) {
         Some(InputLocation::Header)
+    } else if javascript && has(&["req.params", "request.params", "ctx.params"]) && !has(&[".query"]) {
+        // Express's and Koa's `params` are the route's path parameters (`/clock/:face`), not the
+        // query string (Ruby's `params` takes both, and stays a query below).
+        Some(InputLocation::Path)
     } else if has(&[".args", ".GET", ".query", ".values", "query_params", ".params"]) {
         Some(InputLocation::Query)
     } else {
@@ -2178,6 +2182,19 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         let response = flow_candidates("tool/Client.java", client, &[("java/log-injection", (2, "connection.getInputStream()"), vec![(2, "connection.getInputStream()")])]).remove(0);
         assert_eq!(response.source.kind, "client");
         assert!(response.undrivable.is_some());
+    }
+
+    #[test]
+    fn an_express_route_parameter_is_sent_in_the_path() {
+        assert_eq!(collection_location("req.params.face", "lib/server/clocks.js"), Some(InputLocation::Path));
+        assert_eq!(collection_location("ctx.params.id", "src/routes.ts"), Some(InputLocation::Path));
+        assert_eq!(collection_location("req.query.face", "lib/server/clocks.js"), Some(InputLocation::Query));
+        assert_eq!(collection_location("request.params.get('q')", "app/views.py"), Some(InputLocation::Query), "Pyramid's params are the query's and the form's");
+        // Nightscout's clock face: the marker in front of the log line ran, the value was sent
+        // as `?face=`.
+        let clocks = "function clock(req, res) {\n  let face = req.params.face;\n  console.log('Clockface requested:', face);\n  res.send(face);\n}\n";
+        let flow = flow_candidates("lib/server/clocks.js", clocks, &[("js/log-injection", (3, "face"), vec![(2, "req.params.face"), (3, "face")])]).remove(0);
+        assert_eq!(input_of(&flow), Some((InputLocation::Path, vec!["face".to_string()])));
     }
 
     #[test]
