@@ -3378,6 +3378,29 @@ fn as_proven(mut candidate: Candidate, exploitation: &Exploitation) -> Candidate
         }
         candidate.severity = crate::model::Severity::Low;
     }
+    // A finding whose entry the source did not give names the request that proved it, as one
+    // whose route it gave does (`Server-side request forgery in POST /openmrs/initialsetup:
+    // …`); a path segment that carries the attack's value is the input's placeholder.
+    let placed = candidate.title.split_once(": ").is_some_and(|(head, _)| head.contains(" in "));
+    if let (false, true, Some(poc)) = (placed, exploitation.is_verified(), exploitation.poc.as_ref()) {
+        if poc.method != "RAW" && poc.target.starts_with('/') {
+            let name = candidate.input.as_ref().and_then(|plan| plan.names.first().cloned()).unwrap_or_else(|| "value".to_string());
+            let path: Vec<String> = poc
+                .target
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default()
+                .split('/')
+                .map(|segment| {
+                    let lower = segment.to_ascii_lowercase();
+                    if ["spector", "%0a", "%0d", "..", "%2e%2e"].iter().any(|mark| lower.contains(mark)) { format!("{{{name}}}") } else { segment.to_string() }
+                })
+                .collect();
+            if let Some((head, rest)) = candidate.title.split_once(": ") {
+                candidate.title = format!("{head} in {} {}: {rest}", poc.method, util::clip(&path.join("/"), 60));
+            }
+        }
+    }
     candidate
 }
 
@@ -3445,6 +3468,30 @@ mod tests {
         assert_eq!(fence_language("dcmnet/libsrc/dulfsm.cc"), "cpp");
         assert_eq!(fence_language("src/main.rs"), "rust");
         assert_eq!(fence_language("templates/page.vm"), "");
+    }
+
+    #[test]
+    fn a_verified_finding_names_the_request_that_proved_it() {
+        let mut candidate = crate::learned::tests_candidate();
+        candidate.title = "Server-side request forgery: `remoteUrl` reaches `new URL(url).openConnection()`".into();
+        let mut exploitation = Exploitation::not_reproduced(1);
+        exploitation.outcome = "verified".into();
+        exploitation.poc = Some(crate::model::Poc { method: "POST".into(), target: "/openmrs/initialsetup?page=remotedetails.vm".into(), ..Default::default() });
+        assert_eq!(
+            as_proven(candidate.clone(), &exploitation).title,
+            "Server-side request forgery in POST /openmrs/initialsetup: `remoteUrl` reaches `new URL(url).openConnection()`"
+        );
+        // The value carried in the path is the input's placeholder, not the payload.
+        candidate.title = "Log injection: `face` reaches `console.log`".into();
+        candidate.input = Some(crate::model::InputPlan { location: crate::model::InputLocation::Path, names: vec!["face".into()], position: Some(0), siblings: Vec::new(), encoding: None, prefix: None });
+        exploitation.poc = Some(crate::model::Poc { method: "GET".into(), target: "/clock/spector%0ASPECTOR-FORGED-ENTRY%20l1%20level%3DINFO".into(), ..Default::default() });
+        assert_eq!(as_proven(candidate.clone(), &exploitation).title, "Log injection in GET /clock/{face}: `face` reaches `console.log`");
+        // A title that names its entry already keeps it; an unverified one is as it was.
+        candidate.title = "Log injection in `clock`: `face` reaches `console.log`".into();
+        assert_eq!(as_proven(candidate.clone(), &exploitation).title, candidate.title);
+        let unverified = Exploitation::not_reproduced(1);
+        candidate.title = "Log injection: `face` reaches `console.log`".into();
+        assert_eq!(as_proven(candidate.clone(), &unverified).title, candidate.title);
     }
 
     #[test]

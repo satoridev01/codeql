@@ -257,6 +257,9 @@ fn candidate(
     let api = Facts::nearest(&facts.callees, sink_location)
         .map(str::to_string)
         .or_else(|| sources.text(&sink_location.file).and_then(|text| written_callee(text, sink_location)))
+        // What the sink's line calls, as written (`new URL(url).openConnection()`), when the
+        // analyzer resolved no callee.
+        .or_else(|| sources.line(sink_location).and_then(|line| written_call(&line)))
         .unwrap_or_else(|| "(unresolved call)".to_string());
     let sink_site = project.site_at(&sink_location.file, sink_location.line, sink_location.col);
     let function = sink_site.as_ref().and_then(|site| handler_name(&site.handler));
@@ -817,25 +820,25 @@ fn candidate(
     if info.class == "regex-injection" && sink_location.file.ends_with(".rs") {
         undrivable = undrivable.or_else(|| Some("Rust's `regex` crate matches in linear time, so a response-time oracle does not apply".to_string()));
     }
-    let mut description = if info.description.is_empty() {
-        result.message.replace("[user-provided value](1)", "user-provided value")
-    } else {
-        // The analyzer's own words, after the class's: some attacks read them (the repetition
-        // a backtracking alert names).
-        format!("{}\n\nCodeQL: {}", info.description, util::clip(&result.message, 600))
-    };
-    description.push_str(&format!(
-        "\n\nFlow: `{}` ({}:{}) reaches `{}` ({}:{}).",
+    // What flows where, in a sentence, then what the class lets an attacker do; the analyzer's
+    // own words last, without SARIF's links to its locations (`[user-provided value](1)`): some
+    // attacks read them (the repetition a backtracking alert names). Where the lines are is the
+    // excerpt's to show.
+    let short = |file: &str| file.rsplit('/').next().unwrap_or(file).to_string();
+    let mut description = format!(
+        "Data from `{}` ({}:{}) reaches `{}` ({}:{}){}.",
         util::clip(&source.expr, 120),
-        source.file,
+        short(&source.file),
         source.line,
         api,
-        sink_location.file,
-        sink_location.line
-    ));
-    if let Some(label) = &entry_label {
-        description.push_str(&format!(" Entry point: `{label}`."));
+        short(&sink_location.file),
+        sink_location.line,
+        entry_label.as_ref().map(|label| format!(", reachable from `{label}`")).unwrap_or_default()
+    );
+    if !info.description.is_empty() {
+        description.push_str(&format!("\n\n{}", info.description));
     }
+    description.push_str(&format!("\n\nCodeQL: {}", util::clip(&without_sarif_links(&result.message), 600)));
 
     let fingerprint_parts = [
         result.rule.as_str(),
@@ -938,6 +941,53 @@ fn handler_name(handler: &Handler) -> Option<String> {
 /// The input a class's attack sets, for a query whose flow does not start at a request: a
 /// header the attack itself fills, or for a stack trace any input of the handler (the model
 /// names it), which a malformed value makes raise.
+/// A SARIF message with its links to locations as their text (`[user-provided value](1)` as
+/// `user-provided value`).
+fn without_sarif_links(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        let linked = after.find("](").and_then(|close| {
+            let target = &after[close + 2..];
+            let end = target.find(')')?;
+            target[..end].chars().all(|c| c.is_ascii_digit()).then_some((close, close + 2 + end + 1))
+        });
+        match linked {
+            Some((close, consumed)) if !after[..close].contains(['[', ']']) => {
+                out.push_str(&rest[..open]);
+                out.push_str(&after[..close]);
+                rest = &after[consumed..];
+            }
+            _ => {
+                out.push_str(&rest[..=open]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What a sink's line calls, as it is written: the statement without its assignment, `return`,
+/// casts and semicolon (`final HttpURLConnection result = (HttpURLConnection) new
+/// URL(url).openConnection();` is `new URL(url).openConnection()`), clipped; `None` when it
+/// calls nothing.
+fn written_call(line: &str) -> Option<String> {
+    let mut text = line.trim().trim_end_matches(';').trim();
+    text = text.strip_prefix("return ").unwrap_or(text);
+    if let Some((left, right)) = text.split_once(" = ") {
+        if !left.ends_with(['=', '!', '<', '>']) {
+            text = right.trim();
+        }
+    }
+    // A cast in front: `(HttpURLConnection) new URL(url)…`.
+    while let Some(rest) = text.strip_prefix('(').and_then(|rest| rest.split_once(')')).filter(|(ty, _)| ty.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '<' | '>' | ' ' | '*'))).map(|(_, rest)| rest.trim_start()) {
+        text = rest;
+    }
+    (text.contains('(') && !text.is_empty()).then(|| util::clip(text, 60))
+}
+
 fn unsourced_input(class: &str) -> Option<(InputLocation, &'static str)> {
     match class {
         "jwt-unverified" => Some((InputLocation::Header, "Authorization")),
@@ -2182,6 +2232,15 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         let response = flow_candidates("tool/Client.java", client, &[("java/log-injection", (2, "connection.getInputStream()"), vec![(2, "connection.getInputStream()")])]).remove(0);
         assert_eq!(response.source.kind, "client");
         assert!(response.undrivable.is_some());
+    }
+
+    #[test]
+    fn a_findings_words_read_as_a_sentence() {
+        assert_eq!(without_sarif_links("Potential server-side request forgery due to a [user-provided value](1)."), "Potential server-side request forgery due to a user-provided value.");
+        assert_eq!(without_sarif_links("Path from [this](1) and [that](2) to a[0](x)"), "Path from this and that to a[0](x)");
+        assert_eq!(written_call("        final HttpURLConnection result = (HttpURLConnection) new URL(url).openConnection();").as_deref(), Some("new URL(url).openConnection()"));
+        assert_eq!(written_call("    return connection.getInputStream();").as_deref(), Some("connection.getInputStream()"));
+        assert_eq!(written_call("    value[lengthField] = 0;"), None, "an array write calls nothing");
     }
 
     #[test]
