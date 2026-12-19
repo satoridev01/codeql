@@ -188,34 +188,62 @@ const CSHARP_LOAD_SCRIPT: &str = "tar -xf - -C /src || exit 1; \
     grep -rlE --include='*.cs' 'partial[[:space:]]+class[[:space:]]+Program\\b' /src 2>/dev/null \
     | while IFS= read -r file; do sed -i -E 's/\\bpartial([[:space:]]+)class([[:space:]]+)Program\\b/partial\\1class\\2ProgramSpectorScan/g' \"$file\"; done; true";
 
+/// A phase of a native checkout's build: its configuration (with the network, in the scan's
+/// fetch step) or its compilation (offline, traced by CodeQL).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativePhase {
+    Configure,
+    Compile,
+}
+
 /// The build CodeQL traces for a C or C++ checkout (copied to `/work/src`), by the build system
 /// it has: the shallowest `CMakeLists.txt` that declares a project (Ninja, else Makefiles), else
 /// Meson, else Autotools (`configure`, generated from `configure.ac` when missing), else a
-/// Makefile. Every one keeps going past the units that do not compile (a missing library, a
-/// bundled dependency the offline build cannot download): what compiled is extracted. It always
-/// exits 0; CodeQL says when nothing compiled at all.
-pub fn native_build_script(threads: usize) -> String {
+/// Makefile. `Configure` only configures (where a build downloads what it wants); `Compile`
+/// compiles what was configured, configuring first (offline) when it was not, and keeps going
+/// past the units that do not compile (a missing library): what compiled is extracted. Both
+/// always exit 0; CodeQL says when nothing compiled at all.
+pub fn native_build_script(threads: usize, phase: NativePhase) -> String {
+    let configure_only = if phase == NativePhase::Configure { "1" } else { "0" };
     format!(
         r#"cd /work/src || exit 0
-J={threads}; B=/work/cqbuild; mkdir -p "$B"
+J={threads}; B=/work/cqbuild; ONLY_CONFIGURE={configure_only}; mkdir -p "$B"
 say() {{ echo "[native build] $*" >&2; }}
 top=$(find . -maxdepth 3 -name CMakeLists.txt -not -path '*/third*party*' -not -path '*/3rd*' -not -path '*/test*' -not -path '*/example*'       -exec grep -lis 'project *(' {{}} + 2>/dev/null | awk -F/ '{{ print NF, $0 }}' | sort -n | head -n 1 | cut -d' ' -f2-)
 if [ -n "$top" ]; then
-  dir=$(dirname "$top"); say "cmake in $dir"
-  if cmake -S "$dir" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=OFF > "$B/configure.log" 2>&1; then
-    ninja -C "$B" -k 0 -j "$J" 2>&1 | tail -n 30 >&2
-  else
-    rm -rf "$B"; mkdir -p "$B"
-    cmake -S "$dir" -B "$B" -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=OFF > "$B/configure.log" 2>&1 || tail -n 30 "$B/configure.log" >&2
-    make -C "$B" -k -j "$J" 2>&1 | tail -n 30 >&2
+  dir=$(dirname "$top")
+  if [ ! -f "$B/build.ninja" ] && [ ! -f "$B/Makefile" ]; then
+    say "cmake in $dir"
+    # A configuration that stops on an option of its own says which to set ("Please set the
+    # ALLOW_DOWNLOADS option to ON", "use -DUSE_SYSTEM_X=OFF"): it is set, at most three times.
+    EXTRA=""
+    for round in 1 2 3; do
+      if cmake -S "$dir" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=OFF $EXTRA > "$B/configure.log" 2>&1; then break; fi
+      # CMake wraps its messages: the lines are joined before the hint is read.
+      hint=$(tr "\\n" " " < "$B/configure.log" | tr -s " " | grep -oE "set the [A-Za-z0-9_]+ option to (ON|OFF)|-D[A-Z][A-Za-z0-9_]+=(ON|OFF)" | head -n 1 | sed -E "s/^set the ([A-Za-z0-9_]+) option to (ON|OFF)$/-D\\1=\\2/")
+      if [ -z "$hint" ] || echo " $EXTRA " | grep -qF " $hint "; then
+        rm -rf "$B"; mkdir -p "$B"
+        cmake -S "$dir" -B "$B" -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=OFF $EXTRA > "$B/configure.log" 2>&1 || tail -n 30 "$B/configure.log" >&2
+        break
+      fi
+      say "configuring again with $hint"; EXTRA="$EXTRA $hint"; rm -rf "$B"; mkdir -p "$B"
+    done
   fi
+  [ "$ONLY_CONFIGURE" = 1 ] && exit 0
+  if [ -f "$B/build.ninja" ]; then ninja -C "$B" -k 0 -j "$J" 2>&1 | tail -n 30 >&2; else make -C "$B" -k -j "$J" 2>&1 | tail -n 30 >&2; fi
 elif [ -f meson.build ]; then
-  say "meson"; meson setup "$B" > /dev/null 2>&1 && ninja -C "$B" -k 0 -j "$J" 2>&1 | tail -n 30 >&2
+  [ -f "$B/build.ninja" ] || {{ say "meson"; meson setup "$B" > "$B/configure.log" 2>&1 || tail -n 30 "$B/configure.log" >&2; }}
+  [ "$ONLY_CONFIGURE" = 1 ] && exit 0
+  ninja -C "$B" -k 0 -j "$J" 2>&1 | tail -n 30 >&2
 elif [ -f configure ] || [ -f configure.ac ] || [ -f configure.in ]; then
-  say "autotools"; [ -x configure ] || autoreconf -fi > /dev/null 2>&1
-  ./configure > "$B/configure.log" 2>&1 || tail -n 30 "$B/configure.log" >&2
+  if [ ! -f Makefile ]; then
+    say "autotools"; [ -x configure ] || autoreconf -fi > /dev/null 2>&1
+    ./configure > "$B/configure.log" 2>&1 || tail -n 30 "$B/configure.log" >&2
+  fi
+  [ "$ONLY_CONFIGURE" = 1 ] && exit 0
   make -k -j "$J" 2>&1 | tail -n 30 >&2
 elif [ -f Makefile ] || [ -f makefile ] || [ -f GNUmakefile ]; then
+  [ "$ONLY_CONFIGURE" = 1 ] && exit 0
   say "make"; make -k -j "$J" 2>&1 | tail -n 30 >&2
 else
   say "no build system found"
@@ -327,7 +355,17 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
     // workspace fetched already is not fetched again: every fetch takes cargo's package-cache
     // lock, which all the scans and builds on the host share.
     let cpp = request.language == crate::language::Language::Cpp;
-    let fetch_script = if request.language.buildless() || cpp {
+    let fetch_script = if cpp {
+        // C and C++: the checkout copied where a build may write, and configured with the
+        // network, which a configuration that downloads its third-party sources and assets needs
+        // (CMake's FetchContent, a project's own download step); the compilation that CodeQL
+        // traces runs offline after it.
+        format!(
+            "cp -a /src /work/src || exit 0; cat > /work/cq-configure.sh <<'SPECTOR_BUILD'\n{configure}\nSPECTOR_BUILD\n\
+             sh /work/cq-configure.sh; echo \"{FETCH_SUMMARY} manifests=1 failed=0\" >&2; true",
+            configure = native_build_script(request.threads, NativePhase::Configure),
+        )
+    } else if request.language.buildless() {
         // Extracted from source: nothing to download, no project code to run.
         format!("echo \"{FETCH_SUMMARY} manifests=0 failed=0\" >&2; true")
     } else if go {
@@ -376,7 +414,7 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
         network: true,
         memory: "4g",
         cpus: 2,
-        mounts: &[src.clone(), cargo_rw],
+        mounts: &if cpp { vec![src.clone(), cargo_rw.clone(), work.clone()] } else { vec![src.clone(), cargo_rw.clone()] },
         script: &fetch_script,
         args: &[],
         timeout: fetch_limit,
@@ -419,10 +457,10 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
         // C and C++ are extracted from the compilations CodeQL traces: the checkout is copied
         // where a build may write, and built by its own build system, offline.
         format!(
-            "cp -a /src /work/src || exit 1; cat > /work/cq-build.sh <<'SPECTOR_BUILD'\n{build}\nSPECTOR_BUILD\n\
+            "[ -d /work/src ] || cp -a /src /work/src || exit 1; cat > /work/cq-build.sh <<'SPECTOR_BUILD'\n{build}\nSPECTOR_BUILD\n\
              exec {DIST_MOUNT}/codeql database create /work/db --language=cpp --overwrite \
              --threads={threads} --ram={ram} --source-root /work/src --command 'sh /work/cq-build.sh'",
-            build = native_build_script(request.threads),
+            build = native_build_script(request.threads, NativePhase::Compile),
             threads = request.threads,
             ram = request.ram_mb,
         )
@@ -527,7 +565,7 @@ mod tests {
 
     #[test]
     fn a_native_checkout_is_built_by_its_own_build_system_and_never_fails_the_trace() {
-        let script = native_build_script(2);
+        let script = native_build_script(2, NativePhase::Compile);
         let root = crate::util::temp_dir("spector-native-build").unwrap();
         std::fs::write(root.join("build.sh"), &script).unwrap();
         let parsed = std::process::Command::new("sh").arg("-n").arg(root.join("build.sh")).output().unwrap();
