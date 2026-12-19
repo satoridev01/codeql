@@ -530,6 +530,25 @@ pub fn listening_ports(proc_net_tcp: &str) -> Vec<u16> {
 
 /// The listening ports bound to the loopback address only (`127.0.0.1`, `::1`): what a
 /// program keeps for itself, such as a health or metrics endpoint, while it serves on all.
+/// Whether an application server's output says it is still deploying the application: WildFly
+/// listens from early in its boot and deploys what its scanner found while it boots (the boot
+/// ends with `WFLYSRV0025`, or `WFLYSRV0026` with errors) or later (`WFLYSRV0027`, ended by
+/// `WFLYSRV0010` deployed or `WFLYSRV0021` rolled back); Tomcat deploying an archive or a
+/// directory after it started ends each with `… has finished`. Until then it answers 404 for the
+/// application's every path.
+pub fn still_deploying(logs: &str) -> bool {
+    let wildfly_booting = logs.contains("WFLYSRV0049") && !logs.contains("WFLYSRV0025") && !logs.contains("WFLYSRV0026");
+    let wildfly_deploying = logs.matches("WFLYSRV0027").count() > logs.matches("WFLYSRV0010").count() + logs.matches("WFLYSRV0021").count();
+    let tomcat_deploying = logs.matches("Deploying web application").count() > logs.matches("has finished").count();
+    wildfly_booting || wildfly_deploying || tomcat_deploying
+}
+
+/// Whether an application server's output says a deployment ended, deployed or not: what ends
+/// `still_deploying`, read from the end of the output when its start has scrolled out.
+pub fn deployment_ended(logs: &str) -> bool {
+    ["WFLYSRV0025", "WFLYSRV0026", "WFLYSRV0010", "WFLYSRV0021", "has finished"].iter().any(|marker| logs.contains(marker))
+}
+
 pub fn loopback_ports(proc_net_tcp: &str) -> Vec<u16> {
     let mut ports = Vec::new();
     for line in proc_net_tcp.lines() {
@@ -697,6 +716,20 @@ pub fn credentials_in(listing: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_application_server_deploying_the_application_is_not_ready() {
+        let booting = "WFLYSRV0049: WildFly 34.0.0.Final starting\nWFLYUT0006: Undertow HTTP listener default listening on 0.0.0.0:8080\nWFLYSRV0027: Starting deployment of \"ROOT.war\"\n";
+        assert!(still_deploying(booting));
+        assert!(!still_deploying(&format!("{booting}WFLYSRV0010: Deployed \"ROOT.war\"\nWFLYSRV0025: WildFly started in 61234ms\n")));
+        assert!(!still_deploying(&format!("{booting}WFLYSRV0021: Deploy of deployment \"ROOT.war\" was rolled back\nWFLYSRV0026: WildFly started (with errors)\n")));
+        let tomcat = "INFO [main] Deploying web application archive [/app/webapps/openmrs.war]\n";
+        assert!(still_deploying(tomcat));
+        assert!(!still_deploying(&format!("{tomcat}INFO [main] Deployment of web application archive [/app/webapps/openmrs.war] has finished in [80,000] ms\n")));
+        assert!(!still_deploying("Listening on :8080\n"));
+        assert!(!deployment_ended("liquibase: ChangeSet ran successfully\n"));
+        assert!(deployment_ended("WFLYSRV0025: WildFly started in 61234ms\n"));
+    }
+
     #[test]
     fn a_start_failure_keeps_the_exception_a_long_traceback_pushed_out() {
         let output = "/app/config/application.rb:12:in `<main>': uninitialized constant Foo (NameError)\n".to_string()

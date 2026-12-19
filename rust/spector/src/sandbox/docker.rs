@@ -1837,6 +1837,9 @@ impl DockerSandbox {
                 "--cpus", &self.options.cpus, "--user", USER, "--init", "--workdir", "/app",
                 "--log-driver", "json-file", "--log-opt", "max-size=5m", "--log-opt", "max-file=1",
                 "-e", "HOME=/tmp", "-e", &format!("{SINK_LOG_ENV}=/spector-sink/hits"),
+                // The JVM takes its home from the user database, where the sandbox's user has
+                // no entry: a program that keeps its data under it (`~/.OpenMRS`) gets `/tmp`.
+                "-e", "JAVA_TOOL_OPTIONS=-Duser.home=/tmp",
             ]
             .iter()
             .map(|arg| (*arg).to_string()),
@@ -1898,7 +1901,11 @@ impl DockerSandbox {
             let _ = docker(&["network", "connect", &self.name("pub"), &self.app_name()], None, QUICK);
         }
 
-        let deadline = Instant::now() + self.options.start_timeout;
+        let started_at = Instant::now();
+        let mut deadline = started_at + self.options.start_timeout;
+        // An application server still deploying the application has up to four times as long.
+        let deploying_deadline = started_at + self.options.start_timeout * 4;
+        let mut deploying = false;
         let mut listening: Vec<u16>;
         // One exec per round says both whether the program ended and what listens: the
         // daemon serves every sandbox on the host, and each call costs it.
@@ -1935,12 +1942,26 @@ impl DockerSandbox {
                     }
                 }
                 let Some(answer) = reply else { continue };
-                if answer.status != 404 || listening.len() == 1 {
+                if answer.status != 404 {
+                    return Ok(());
+                }
+                // A 404 from an application server that is still deploying the application is
+                // not the application's answer.
+                // Once seen deploying, until the deployment ends: its start may scroll out of the
+                // output's tail.
+                let logs = self.logs();
+                deploying = if deploying { !crate::sandbox::deployment_ended(&logs) } else { crate::sandbox::still_deploying(&logs) };
+                if deploying {
+                    // Waited for, not passed over for another port (WildFly's management one
+                    // answers while the application deploys).
+                    break;
+                }
+                if listening.len() == 1 {
                     return Ok(());
                 }
                 answering.get_or_insert((*port, self.tls));
             }
-            if let Some((port, tls)) = answering {
+            if let Some((port, tls)) = answering.filter(|_| !deploying) {
                 self.port = Some(port);
                 self.tls = tls;
                 return Ok(());
@@ -1954,12 +1975,21 @@ impl DockerSandbox {
             }
             self.port = None;
             self.tls = false;
+            if deploying && deadline < deploying_deadline {
+                deadline = deploying_deadline;
+            }
             if Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(Duration::from_millis(1000));
         }
-        let seconds = self.options.start_timeout.as_secs();
+        let seconds = started_at.elapsed().as_secs();
+        if deploying {
+            return Err(StageError::Start(format!(
+                "the application server was still deploying the application after {seconds} s (it answered 404 meanwhile):\n{}",
+                util::tail(&self.logs(), 40)
+            )));
+        }
         Err(StageError::Start(if listening.is_empty() {
             format!("the program did not listen within {seconds} s:\n{}", util::tail(&self.logs(), 40))
         } else {
