@@ -356,6 +356,12 @@ mod tests {
         assert!(slots.try_acquire(Pool::Downloads, 1).unwrap().is_err(), "one download at a time");
         drop(held);
         drop(download);
+        // A process another test forks in the meantime holds a lock file's descriptor until it
+        // execs (it closes on exec): the slots are free again within moments.
+        let started = std::time::Instant::now();
+        while slots.in_use(Pool::Deterministic) > 0 && started.elapsed() < std::time::Duration::from_secs(2) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         assert_eq!(slots.in_use(Pool::Deterministic), 0);
         assert_eq!(slots.acquire(Pool::Deterministic, 2).count(), 2);
         assert_eq!(slots.acquire(Pool::Downloads, 1).count(), 1);
