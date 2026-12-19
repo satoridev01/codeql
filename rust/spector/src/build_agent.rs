@@ -85,6 +85,41 @@ pub struct BuildPlan {
     pub learned: bool,
 }
 
+/// A plan whose build failed for a reason a build tool's own options fix, with those options;
+/// `None` when the failure is none of those, or the plan already has them.
+///
+/// - Maven could not find a test jar of the reactor (`…:jar:tests:…`, a `test-jar`): a module
+///   depends on another's tests, and `-Dmaven.test.skip=true` does not build them. The tests are
+///   compiled and not run (`-DskipTests`), in the fetch too (which then compiles the program,
+///   `-Dmaven.main.skip=true` dropped).
+/// - A Maven plugin that runs a program or a frontend toolchain at build time failed (DHIS2's
+///   `exec-maven-plugin` bundling its web apps, downloading them; `frontend-maven-plugin`): its
+///   executions are skipped with their own properties, for every Maven command.
+pub fn remedy(plan: &BuildPlan, printed: &str) -> Option<BuildPlan> {
+    let mut fixed = plan.clone();
+    let maven = |command: &str| command.contains("mvn ") || command.contains("mvnw ");
+    if printed.contains(":jar:tests:") || printed.contains(":test-jar:") {
+        for command in fixed.fetch.iter_mut().chain(fixed.build.iter_mut()).filter(|command| maven(command)) {
+            if command.contains("-Dmaven.test.skip=true") {
+                *command = command.replace("-Dmaven.test.skip=true", "-DskipTests").replace(" -Dmaven.main.skip=true", "");
+            }
+        }
+    }
+    let skips = [
+        ("org.codehaus.mojo:exec-maven-plugin", "-Dexec.skip=true"),
+        ("com.github.eirslett:frontend-maven-plugin", "-Dskip.npm -Dskip.yarn -Dskip.pnpm -Dskip.installnodenpm -Dskip.installyarn -Dskip.installnodepnpm"),
+    ];
+    for (plugin, skip) in skips {
+        if !printed.contains(&format!("Failed to execute goal {plugin}")) {
+            continue;
+        }
+        for command in fixed.fetch.iter_mut().chain(fixed.build.iter_mut()).filter(|command| maven(command) && !command.contains(skip)) {
+            *command = command.replace("mvnw ", &format!("mvnw {skip} ")).replace("mvn ", &format!("mvn {skip} "));
+        }
+    }
+    (fixed.fetch != plan.fetch || fixed.build != plan.build).then_some(fixed)
+}
+
 fn here() -> String {
     ".".to_string()
 }
@@ -288,6 +323,29 @@ pub fn plan(root: &Path, earlier: Option<(&BuildPlan, &str)>, files: &[String], 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_maven_build_that_wants_test_jars_or_a_plugin_that_fails_at_build_time_is_remedied() {
+        let plan = BuildPlan {
+            stack: "java-maven-21".to_string(),
+            fetch: vec!["cd dhis-2 && mvn -B -q -Dmaven.test.skip=true -Dmaven.main.skip=true -Dspring-boot.repackage.skip=true package -pl dhis-web-server -am".to_string()],
+            build: vec!["cd dhis-2 && mvn -B -o -q -Dmaven.test.skip=true package -pl dhis-web-server -am".to_string()],
+            start: "java -jar dhis-2/dhis-web-server/target/dhis.war".to_string(),
+            env: BTreeMap::new(),
+            workdir: ".".to_string(),
+            by_convention: false,
+            learned: false,
+        };
+        let tests = "[ERROR] Failed to execute goal on project dhis-test-web-api: Could not resolve dependencies | [ERROR] dependency: org.hisp.dhis:dhis-tracker:jar:tests:2.44-SNAPSHOT (test)";
+        let fixed = remedy(&plan, tests).unwrap();
+        assert_eq!(fixed.fetch[0], "cd dhis-2 && mvn -B -q -DskipTests -Dspring-boot.repackage.skip=true package -pl dhis-web-server -am");
+        assert_eq!(fixed.build[0], "cd dhis-2 && mvn -B -o -q -DskipTests package -pl dhis-web-server -am");
+        let bundler = "[ERROR] Failed to execute goal org.codehaus.mojo:exec-maven-plugin:3.6.4:java (bundle-apps) on project dhis-web-server";
+        let skipped = remedy(&fixed, bundler).unwrap();
+        assert!(skipped.fetch[0].contains("mvn -Dexec.skip=true -B") && skipped.build[0].contains("mvn -Dexec.skip=true -B"), "{:?}", skipped);
+        assert!(remedy(&skipped, bundler).is_none(), "already skipped");
+        assert!(remedy(&plan, "[ERROR] COMPILATION ERROR").is_none());
+    }
 
     #[test]
     fn only_a_plan_of_an_allowed_stack_and_plain_commands_is_accepted() {

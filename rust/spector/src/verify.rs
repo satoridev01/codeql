@@ -22,8 +22,12 @@ use crate::sandbox::local::{self, LocalSandbox};
 use crate::sandbox::{services, Options as SandboxOptions, Sandbox, StageError, Target};
 use crate::util;
 
-/// A source tree larger than this is not copied into a sandbox.
-const MAX_COPY_BYTES: u64 = 200 * 1024 * 1024;
+/// The most a repository's source tree (without `.git` and installed dependencies) may weigh to
+/// be copied into a sandbox: 1 GiB, or `SPECTOR_MAX_COPY_MB`. A monorepo with a frontend and its
+/// fixtures (OpenELIS, 251 MB; Medplum, 246 MB) is copied in seconds.
+fn max_copy_bytes() -> u64 {
+    std::env::var("SPECTOR_MAX_COPY_MB").ok().and_then(|value| value.trim().parse::<u64>().ok()).filter(|mb| *mb > 0).unwrap_or(1024) << 20
+}
 const MAX_START_REMEDIES: usize = 6;
 /// The most starts a model suggests for one program.
 const MAX_START_HINTS: usize = 2;
@@ -684,9 +688,9 @@ fn run_group_steps(
     };
     let _cleanup = RemoveOnDrop(work.clone());
     match util::copy_tree(root, &work) {
-        Ok(bytes) if bytes > MAX_COPY_BYTES => {
+        Ok(bytes) if bytes > max_copy_bytes() => {
             skip_all(
-                format!("the source tree is {} MB, over the {} MB a sandbox copy may take", bytes >> 20, MAX_COPY_BYTES >> 20),
+                format!("the source tree is {} MB, over the {} MB a sandbox copy may take", bytes >> 20, max_copy_bytes() >> 20),
                 &mut verdicts,
             );
             return verdicts;
@@ -919,6 +923,18 @@ fn run_group_steps(
     let mut max_replans = MAX_REPLANS + usize::from(launch.plan.as_ref().is_some_and(|plan| plan.by_convention));
     let mut current_plan = launch.plan.clone();
     let mut built = sandbox.build("original");
+    // A build tool's known failures (a reactor's test jars, a plugin that fails at build time)
+    // are fixed by its own options before any plan is asked for again.
+    for _ in 0..2 {
+        let (Err(StageError::Build(output)), Some(plan)) = (&built, current_plan.clone()) else { break };
+        let Some(fixed) = crate::build_agent::remedy(&plan, output) else { break };
+        eprintln!("[verify] the plan did not build; remedied with the build tool's options: {}", serde_json::to_string(&fixed).unwrap_or_default());
+        built = sandbox.replan(&fixed).and_then(|_| sandbox.build("original"));
+        if built.is_ok() {
+            notes.push("the plan's build was remedied with the build tool's own options (test jars, a plugin that failed at build time)".to_string());
+        }
+        current_plan = Some(fixed);
+    }
     // A learned plan that does not build falls through to the plan the program would have had
     // without the book, and that plan gets the replan any plan gets here.
     for _ in 0..2 {
