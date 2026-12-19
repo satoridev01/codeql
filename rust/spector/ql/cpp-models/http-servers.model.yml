@@ -4,7 +4,9 @@
 #
 # Checked with CodeQL 2.27.7: a civetweb handler passing `mg_read`'s body through `mg_get_var`,
 # and `mg_get_header`'s value, to `fopen` is reported twice by `cpp/path-injection` with these
-# rows, never without. The libmicrohttpd, evhttp and cpp-httplib rows follow the same patterns
+# rows, never without; so is a handler opening `mg_get_request_info`'s `local_uri`, `query_string`
+# or a header's `value` (a field is `Field[*name]`; the struct as a whole, `ReturnValue[*]`, does
+# not reach its fields; the header array is `Field[http_headers].Field[*value]`). The libmicrohttpd, evhttp and cpp-httplib rows follow the same patterns
 # (a returned string, a filled buffer) and were not run on a program of their own.
 extensions:
   - addsTo:
@@ -14,6 +16,14 @@ extensions:
       # civetweb and mongoose (the API they share).
       - ["", "", False, "mg_read", "", "", "Argument[*1]", "remote", "manual"]
       - ["", "", False, "mg_get_header", "", "", "ReturnValue[*]", "remote", "manual"]
+      # The request civetweb parsed: its path (`local_uri`, the older `uri`), its target as sent,
+      # its query string and its headers' values, fields of what `mg_get_request_info` returns.
+      - ["", "", False, "mg_get_request_info", "", "", "ReturnValue[*].Field[*local_uri]", "remote", "manual"]
+      - ["", "", False, "mg_get_request_info", "", "", "ReturnValue[*].Field[*local_uri_raw]", "remote", "manual"]
+      - ["", "", False, "mg_get_request_info", "", "", "ReturnValue[*].Field[*uri]", "remote", "manual"]
+      - ["", "", False, "mg_get_request_info", "", "", "ReturnValue[*].Field[*request_uri]", "remote", "manual"]
+      - ["", "", False, "mg_get_request_info", "", "", "ReturnValue[*].Field[*query_string]", "remote", "manual"]
+      - ["", "", False, "mg_get_request_info", "", "", "ReturnValue[*].Field[http_headers].Field[*value]", "remote", "manual"]
       # libmicrohttpd.
       - ["", "", False, "MHD_lookup_connection_value", "", "", "ReturnValue[*]", "remote", "manual"]
       # libevent's HTTP server.
