@@ -967,6 +967,21 @@ RUN apt-get update -qq && for package in \
     done && rm -rf /var/lib/apt/lists/*
 "#;
 
+/// Jakarta EE and Java EE: Maven to build the archive and WildFly to deploy it, in a
+/// `JBOSS_HOME` the sandbox's unprivileged user may write (deployments, data, logs).
+const WILDFLY_DOCKERFILE: &str = r#"FROM maven:3.9-eclipse-temurin-21
+USER root
+COPY --from=quay.io/wildfly/wildfly:latest-jdk21 /opt/jboss/wildfly /opt/wildfly
+RUN chmod -R a+rwX /opt/wildfly
+ENV JBOSS_HOME=/opt/wildfly
+"#;
+
+/// The WildFly stack's image, once per content of its Dockerfile.
+pub fn ensure_wildfly_image() -> Result<String, StageError> {
+    let digest = util::sha256_hex(WILDFLY_DOCKERFILE.as_bytes());
+    ensure_image(&format!("{PREFIX}wildfly:{}", &digest[..12]), "wildfly", &[("Dockerfile", WILDFLY_DOCKERFILE)])
+}
+
 /// The C and C++ toolchain image, once per content of its Dockerfile.
 pub fn ensure_cpp_image() -> Result<String, StageError> {
     let base = ensure_base_image()?;
@@ -1016,10 +1031,13 @@ RUN (getent group 10001 >/dev/null || groupadd -g 10001 spector) \
 
 /// The image a build agent's plan runs in.
 pub fn ensure_stack_image(stack: &str, image: &str) -> Result<String, StageError> {
-    // C and C++: the toolchain image this adapter builds, not one to pull.
+    // The stacks whose image this adapter builds (C and C++'s toolchain, WildFly), not one to pull.
     let built;
     let image = if image == crate::build_agent::CPP_STACK_IMAGE {
         built = ensure_cpp_image()?;
+        built.as_str()
+    } else if image == crate::build_agent::WILDFLY_STACK_IMAGE {
+        built = ensure_wildfly_image()?;
         built.as_str()
     } else {
         image
