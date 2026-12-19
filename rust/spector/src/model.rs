@@ -145,6 +145,9 @@ pub enum InputLocation {
     /// A field of a `multipart/form-data` body that also uploads a file (the verifier adds the
     /// file part; when the input is that part, the value is its file name).
     Multipart,
+    /// The fragment of a page's URL (`#…`), which a page's own scripts read
+    /// (`location.hash`, `location.href`): it never reaches the server.
+    Fragment,
 }
 
 /// A value another input of the same request needs so the handler accepts it.

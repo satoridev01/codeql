@@ -359,6 +359,24 @@ fn candidate(
                 col: sink_location.col,
             }
         }
+        None if registration.is_some_and(|first| browser_source(&sources.snippet(&first.location).unwrap_or_else(|| first.message.clone())).is_some()) => {
+            // A page's own script reads its URL (`location.hash`, `location.search`,
+            // `document.URL`): the page is opened with the value in its URL, in a browser; it
+            // never reaches the server. Its page is the application's root unless a model or the
+            // book names another (a single-page application serves its routes from it).
+            let first = registration.expect("checked above");
+            let expr = sources.snippet(&first.location).unwrap_or_else(|| first.message.clone());
+            let named = steps.iter().take(6).find_map(|step| sources.snippet(&step.location).and_then(|text| url_parameter_read(&text)));
+            let (location, name) = match (browser_source(&expr), named) {
+                (Some(InputLocation::Query), Some(name)) => (InputLocation::Query, name),
+                (Some(InputLocation::Query), None) => (InputLocation::Query, "q".to_string()),
+                (Some(location), _) => (location, "fragment".to_string()),
+                (None, _) => (InputLocation::Fragment, "fragment".to_string()),
+            };
+            entry = Entry { kind: "browser".to_string(), method: Some("GET".to_string()), route: Some("/".to_string()), ..Entry::default() };
+            input = Some(InputPlan { location, names: vec![name.clone()], position: None, siblings: Vec::new(), encoding: None, prefix: None });
+            Source { kind: "browser".to_string(), expr, name: Some(name), file: first.location.file.clone(), line: first.location.line, col: first.location.col }
+        }
         None if !sink_location.file.ends_with(".rs") && registration.is_some() => {
             // Another language, whose entry points the adapter does not recover from the source:
             // the request is left to a model reading the handler before the attack (its route,
@@ -895,6 +913,35 @@ fn nest_parameter(decorator: &str) -> Option<(InputLocation, Option<String>)> {
         .filter(|name| !name.is_empty() && name.len() <= 60 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
         .map(str::to_string);
     Some((location, named))
+}
+
+/// Where a page's script reads a value of its own URL from: `location.search` (and
+/// `URLSearchParams` over it) is the query; `location.hash`, `location.href`, `document.URL` and
+/// the rest of the URL carry it in the fragment, which never reaches the server. `None` for
+/// what is no read of the page's URL (a server's `req.url`, `window.name`, a message's data).
+pub fn browser_source(expr: &str) -> Option<InputLocation> {
+    let compact: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+    let reads = |what: &str| compact.contains(what);
+    if reads("location.search") || reads("location).search") {
+        return Some(InputLocation::Query);
+    }
+    let fragment = ["location.hash", "location.href", "document.URL", "document.documentURI", "document.baseURI", "location.toString", "window.location", "document.location", "location.pathname"];
+    fragment.iter().any(|read| reads(read)).then_some(InputLocation::Fragment)
+}
+
+/// The name of a URL parameter a page reads (`params.get('id')`, `searchParams.get("q")`,
+/// `getParameterByName('x')`).
+fn url_parameter_read(text: &str) -> Option<String> {
+    for marker in [".get(", "getParameterByName(", "getQueryParam(", "getParam("] {
+        if let Some(rest) = text.split(marker).nth(1) {
+            let quote = rest.trim_start().chars().next().filter(|c| matches!(c, '\'' | '"' | '`'))?;
+            let name: String = rest.trim_start()[1..].chars().take_while(|c| *c != quote).collect();
+            if !name.is_empty() && name.len() <= 60 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+                return Some(name);
+            }
+        }
+    }
+    None
 }
 
 /// The parameter of a method's declaration that `line`'s byte `at` falls in, with every
@@ -2041,6 +2088,13 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         assert_eq!(spring_parameter("@RequestParam(\"q\") String "), Some((InputLocation::Query, Some("q".to_string()))));
         assert_eq!(spring_parameter("@PathVariable Long "), Some((InputLocation::Path, None)));
         assert_eq!(spring_parameter("@Valid "), None);
+        // A page's own URL, read by its scripts: the fragment, or a named query parameter.
+        assert_eq!(browser_source("window.location.hash"), Some(InputLocation::Fragment));
+        assert_eq!(browser_source("document.URL"), Some(InputLocation::Fragment));
+        assert_eq!(browser_source("new URLSearchParams(window.location.search)"), Some(InputLocation::Query));
+        assert_eq!(browser_source("req.url"), None, "a server's request is no page's URL");
+        assert_eq!(browser_source("window.name"), None);
+        assert_eq!(url_parameter_read("const uid = params.get('StudyInstanceUIDs');").as_deref(), Some("StudyInstanceUIDs"));
         assert_eq!(spring_parameter("@QueryParam(\"patientId\") String "), Some((InputLocation::Query, Some("patientId".to_string()))));
         assert_eq!(spring_parameter("@PathParam(\"study\") String "), Some((InputLocation::Path, Some("study".to_string()))));
         assert_eq!(spring_parameter("@FormParam(\"file\") InputStream "), Some((InputLocation::Form, Some("file".to_string()))));

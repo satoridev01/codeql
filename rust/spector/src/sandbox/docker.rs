@@ -103,6 +103,8 @@ pub struct DockerSandbox {
     writable: Vec<String>,
     /// The browser container runs (`render_html`).
     browser_started: bool,
+    /// The browser on the sandbox's network that opens the program's pages was started.
+    page_browser_started: bool,
     /// The files container runs (`files_exec`).
     files_started: bool,
     /// How many times the application container moved to a new name (`app_name`).
@@ -261,6 +263,7 @@ impl DockerSandbox {
             services: Vec::new(),
             writable: Vec::new(),
             browser_started: false,
+            page_browser_started: false,
             files_started: false,
             app_generation: 0,
             stale_apps: Vec::new(),
@@ -1698,8 +1701,46 @@ impl Sandbox for DockerSandbox {
         Ok(rendered.out())
     }
 
+    fn render_url(&mut self, path: &str) -> Result<String, String> {
+        let port = self.port.ok_or("the program is not running")?;
+        let name = self.name("page-browser");
+        if !self.page_browser_started {
+            let image = ensure_browser_image().map_err(|error| error.message().to_string())?;
+            let mut args = vec!["run".to_string(), "-d".to_string(), "--name".to_string(), name.clone()];
+            args.extend(self.labels());
+            args.extend(self.weight());
+            // On the sandbox's internal network: it reaches the program (as `app`) and the
+            // sandbox's own services, nothing outside.
+            let network = self.name("net");
+            args.extend(
+                [
+                    "--init", "--network", network.as_str(), "--read-only", "--tmpfs", "/tmp:rw,exec,nosuid,size=512m,mode=1777",
+                    "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "1g", "--memory-swap", "1g",
+                    "--pids-limit", "512", "--user", USER, "-e", "HOME=/tmp", &image, "sleep", "infinity",
+                ]
+                .iter()
+                .map(|arg| (*arg).to_string()),
+            );
+            run_detached(&args, &name).map_err(|failure| format!("could not start the page browser: {}", util::clip(&failure, 300)))?;
+            self.page_browser_started = true;
+        }
+        let scheme = if self.tls { "https" } else { "http" };
+        let url = format!("{scheme}://app:{port}{}", if path.starts_with('/') { path.to_string() } else { format!("/{path}") });
+        let script = "exec timeout 45 chromium --headless --no-sandbox --disable-gpu --disable-dev-shm-usage --no-first-run \
+            --no-default-browser-check --disable-extensions --disable-sync --ignore-certificate-errors \
+            --user-data-dir=/tmp/page-profile --virtual-time-budget=8000 --dump-dom \"$1\" 2>/tmp/page.err";
+        let rendered = docker(&["exec", &name, "sh", "-c", script, "sh", &url], None, Duration::from_secs(90));
+        if rendered.stdout.is_empty() {
+            let said = docker(&["exec", &name, "sh", "-c", "grep -v -i dbus /tmp/page.err | tail -c 400"], None, QUICK).out();
+            let _ = docker(&["rm", "-f", "-v", &name], None, QUICK);
+            self.page_browser_started = false;
+            return Err(format!("the browser rendered nothing at {url}: {}", util::clip(said.trim(), 300)));
+        }
+        Ok(rendered.out())
+    }
+
     fn teardown(&mut self) {
-        let mut containers = vec![self.marker_name.clone(), self.name("build"), self.name("browser"), self.name("files")];
+        let mut containers = vec![self.marker_name.clone(), self.name("build"), self.name("browser"), self.name("page-browser"), self.name("files")];
         containers.push(self.app_name());
         containers.extend(self.stale_apps.drain(..));
         containers.extend(Service::ALL.iter().map(|service| self.name(&format!("svc-{}", service.name()))));
@@ -2108,6 +2149,7 @@ mod tests {
             services: Vec::new(),
             writable: Vec::new(),
             browser_started: false,
+            page_browser_started: false,
             files_started: false,
             app_generation: 0,
             stale_apps: Vec::new(),

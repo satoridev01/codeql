@@ -229,6 +229,13 @@ pub trait Sandbox {
         Err("this runtime has no browser".to_string())
     }
 
+    /// Opens the program's page at `path` (with its query and fragment) in a headless browser
+    /// that reaches only the program, runs its scripts, and returns the document as they left
+    /// it: a single-page application's own code reads the URL. Runtimes without one say so.
+    fn render_url(&mut self, _path: &str) -> Result<String, String> {
+        Err("this runtime has no browser that reaches the program".to_string())
+    }
+
     /// Gives the program an empty, writable directory at this absolute path from the next
     /// start on: one it wanted to create or write into outside its working tree. Returns
     /// whether the runtime can; one that runs the program on the host cannot.
