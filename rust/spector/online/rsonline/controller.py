@@ -27,7 +27,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import VERSION, discover, github, languages, preflight, resources, satori, state, status, util
 from .claude import ClaudeCLI
-from .pipeline import Job, Options, Pipeline
+from .pipeline import SARIF_CACHE_DAYS, Job, Options, Pipeline
 
 EXIT_OK = 0
 EXIT_FAILURE = 1
@@ -42,6 +42,9 @@ REWALK_S = 600.0
 #: Repositories an earlier pass handed over and did not settle that a pass takes up again, the most
 #: promising first: the rest were passed over for better ones, and come back when pushed again.
 REOFFER_LIMIT = 600
+#: Analyzed repositories that may wait per verification slot before static analysis waits: one
+#: 8-hour pass analyzed 471 with drivable findings and verified 127 at two slots.
+VERIFY_BACKLOG_PER_SLOT = 8
 #: Candidates one walk hands over in a pass of several languages before the next search's turn.
 WALK_QUOTA = 60
 
@@ -132,7 +135,7 @@ class Controller:
         self.fresh = LanguageQueues(list(options.languages), maxsize=max(50, 400 // len(options.languages)))
         self._quota_cuts: Dict[str, bool] = {}
         self.to_clone: "queue.Queue[Job]" = queue.Queue(maxsize=40)
-        self.to_verify: "queue.Queue[Job]" = queue.Queue()
+        self.to_verify = resources.Ranked(lambda job: job.verify_priority)
         self.to_review: "queue.Queue[Job]" = queue.Queue()
         self._active: Dict[str, int] = {"precheck": 0, "clone": 0, "static": 0, "verify": 0, "review": 0}
         self._active_lock = threading.Lock()
@@ -439,10 +442,25 @@ class Controller:
     def _admit(self) -> bool:
         return not self.machine.busy()
 
+    def verify_backlog(self) -> int:
+        """How many analyzed repositories may wait for verification before static analysis
+        waits too: analyzing more than verification attacks is lost when the pass ends."""
+        return max(4, VERIFY_BACKLOG_PER_SLOT * max(1, getattr(self.options, "parallel_verify", 1)))
+
+    def _wait_for_verify_room(self) -> None:
+        said = False
+        while not self.stopping() and self.to_verify.qsize() >= self.verify_backlog():
+            if not said:
+                self.store.emit("log", level="info", message="static analysis waits: %d analyzed repositories wait for verification"
+                                % self.to_verify.qsize())
+                said = True
+            time.sleep(5.0)
+
     def _static_loop(self) -> None:
         assert self.pipeline is not None
         while self.static_gate.acquire(self.stopping, self._admit):
             try:
+                self._wait_for_verify_room()
                 job = self.pool.pop(self.stopping)
                 if job is None:
                     return
@@ -597,6 +615,9 @@ class Controller:
                                  claude=self.claude, request_stop=self.request_stop)
         self.pipeline.pool_floor = self.pool.floor
         self._clean_stale()
+        pruned = self.pipeline.prune_sarif_cache()
+        if pruned:
+            self.store.emit("log", level="info", message="%d cached CodeQL logs older than %d days removed" % (pruned, SARIF_CACHE_DAYS))
         for signum in (signal.SIGINT, signal.SIGTERM):
             signal.signal(signum, self._on_signal)
 

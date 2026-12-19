@@ -78,6 +78,9 @@ PRIORITY_HISTORY = 400
 CLONE_EXPLORE_EVERY = 10
 
 
+# Days a cached CodeQL log is kept for a later pass over the same revision.
+SARIF_CACHE_DAYS = 3
+
 # Programs of a training repository (many labs) built in one verification; three otherwise.
 TRAINING_PROGRAMS = 12
 
@@ -186,6 +189,9 @@ class Job:
     screened: Optional[screen.Screen] = None
     contacts: Optional[Any] = None
     priority: float = 0.0
+    #: How promising its drivable findings are, once static analysis found them: the verify
+    #: lane takes the most promising first.
+    verify_priority: float = 0.0
     candidates_path: Optional[Path] = None
     verified_path: Optional[Path] = None
     drivable: List[str] = field(default_factory=list)
@@ -711,10 +717,13 @@ class Pipeline:
 
     # -- static -----------------------------------------------------------------------
     def sarif_cache(self, job: Job) -> Optional[Path]:
-        """Where CodeQL's log of a named repository is kept for the next pass: one file per
-        repository revision and version of the query packs (the directory the `packs` link
-        points to). `None` for a discovered repository, which is analyzed once."""
-        if job.name.casefold() not in self.named or not job.revision or not self.options.packs:
+        """Where CodeQL's log of a repository is kept for the next pass: one file per repository
+        revision and version of the query packs (the directory the `packs` link points to). A
+        named repository is analyzed again on every revision of the adapter; a discovered one
+        that a pass analyzed and did not verify before it ended is taken up again by the next
+        (344 of 471 analyzed with drivable findings in one 8-hour pass), which then does not
+        run CodeQL on it again. Logs older than `SARIF_CACHE_DAYS` are removed by `prune_sarif_cache`."""
+        if not job.revision or not self.options.packs:
             return None
         packs = os.path.basename(os.path.realpath(self.options.packs))
         if not packs:
@@ -723,6 +732,31 @@ class Pipeline:
         directory = self.store.path("sarif-cache")
         directory.mkdir(parents=True, exist_ok=True)
         return directory / ("%s-%s.sarif" % (job.slug, key))
+
+    def prune_sarif_cache(self) -> int:
+        """Removes the cached CodeQL logs older than `SARIF_CACHE_DAYS` (only this state's own
+        cache directory). How many."""
+        directory = self.store.path("sarif-cache")
+        cutoff = time.time() - SARIF_CACHE_DAYS * 86400
+        removed = 0
+        for entry in directory.glob("*.sarif*") if directory.is_dir() else []:
+            try:
+                if entry.stat().st_mtime < cutoff:
+                    entry.unlink()
+                    removed += 1
+            except OSError:
+                continue
+        return removed
+
+    def verify_promise(self, job: Job, candidates: Sequence[Mapping[str, Any]]) -> float:
+        """How likely verifying `job` gives a verified finding: the verification rates of the
+        classes of its three most promising drivable findings, summed (this state's history),
+        then its rank at discovery as a tie-break."""
+        yields = self.class_yields()
+        drivable = set(job.drivable)
+        rates = sorted((yields.get(str(item.get("class") or ""), recipes.PRIOR_RATE)
+                        for item in candidates if str(item.get("fingerprint")) in drivable), reverse=True)
+        return round(sum(rates[:3]) * 100 + min(job.priority, 1000) / 1000.0, 4)
 
     def static(self, job: Job) -> Optional[str]:
         options = self.options
@@ -802,6 +836,7 @@ class Pipeline:
             return "no-candidates"
         if not job.drivable:
             return "no-drivable-candidates"
+        job.verify_priority = self.verify_promise(job, candidates)
         return None
 
     def _progress_lines(self, job: Job, waits: resources.SlotWaits) -> Callable[[str], None]:

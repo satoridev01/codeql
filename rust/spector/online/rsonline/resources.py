@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fcntl
 import heapq
+import queue
 import json
 import os
 import random
@@ -60,6 +61,46 @@ class Gate:
         with self._condition:
             self._running = max(0, self._running - 1)
             self._condition.notify_all()
+
+
+class Ranked:
+    """Jobs waiting for a lane, the most promising first (`queue.Queue`'s `put`, `get`,
+    `get_nowait`, `empty`, `qsize`): what a pass verifies when static analysis finds more than
+    verification can attack."""
+
+    def __init__(self, rank: Callable[[Any], float]) -> None:
+        self._rank = rank
+        self._heap: List[Tuple[float, int, Any]] = []
+        self._count = 0
+        self._condition = threading.Condition()
+
+    def put(self, job: Any) -> None:
+        with self._condition:
+            self._count += 1
+            heapq.heappush(self._heap, (-float(self._rank(job)), self._count, job))
+            self._condition.notify()
+
+    def get(self, timeout: Optional[float] = None) -> Any:
+        with self._condition:
+            if not self._heap:
+                self._condition.wait(timeout=timeout)
+            if not self._heap:
+                raise queue.Empty
+            return heapq.heappop(self._heap)[2]
+
+    def get_nowait(self) -> Any:
+        with self._condition:
+            if not self._heap:
+                raise queue.Empty
+            return heapq.heappop(self._heap)[2]
+
+    def empty(self) -> bool:
+        with self._condition:
+            return not self._heap
+
+    def qsize(self) -> int:
+        with self._condition:
+            return len(self._heap)
 
 
 class Pool:
