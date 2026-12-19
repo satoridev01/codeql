@@ -835,7 +835,20 @@ pub fn plan(sandbox: &mut dyn Sandbox) -> Result<Vec<Promotion>, String> {
         match read_tables(sandbox, &database) {
             Ok(tables) => {
                 let found = attempts(&tables, database.dialect());
-                if !found.is_empty() {
+                if found.is_empty() {
+                    // What was read, for the reason: the tables, and the accounts table's columns.
+                    let names: Vec<String> = tables.iter().take(12).map(|table| table.name.clone()).collect();
+                    let account = accounts(&tables).map(|index| {
+                        let columns: Vec<String> = tables[index]
+                            .columns
+                            .iter()
+                            .take(16)
+                            .map(|column| if column.labels.is_empty() { format!("{}:{}", column.name, column.ty) } else { format!("{}:{}[{}]", column.name, column.ty, column.labels.join("|")) })
+                            .collect();
+                        format!("; accounts table `{}`: {}", tables[index].name, columns.join(", "))
+                    });
+                    reasons.push(format!("{} holds {} table(s) ({}){}", database.describe(), tables.len(), names.join(", "), account.unwrap_or_default()));
+                } else {
                     planned.push((database, found));
                 }
             }
