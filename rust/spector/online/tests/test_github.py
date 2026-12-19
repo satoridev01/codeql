@@ -670,6 +670,30 @@ class CloneCommand(unittest.TestCase):
         self.assertEqual(len(clones), 2)
         self.assertTrue(all("http.proxy=http://127.0.0.1:30501" in argv for argv in clones))
 
+    def test_a_repositorys_submodules_are_fetched_one_level_deep_over_https_only(self):
+        def with_modules(argv):
+            if subcommand(argv) == "clone":
+                Path(argv[-1]).mkdir(parents=True)
+                (Path(argv[-1]) / ".gitmodules").write_text('[submodule "dataexport"]\n\tpath = dataexport\n\turl = https://github.com/I-TECH-UW/dataexport.git\n')
+                return util.Finished(0, "", "", False, 0.0)
+            return None
+
+        run = RecordedRun(with_modules)
+        self.clone(run, proxy="http://127.0.0.1:30501")
+        updates = [argv for argv, _, _ in run.calls if subcommand(argv) == "submodule"]
+        self.assertEqual(len(updates), 1)
+        argv = updates[0]
+        self.assertIn("protocol.allow=never", argv)
+        self.assertIn("protocol.https.allow=always", argv)
+        self.assertIn("http.proxy=http://127.0.0.1:30501", argv)
+        self.assertEqual(argv[argv.index("submodule"):][:5], ["submodule", "update", "--init", "--depth", "1"])
+        self.assertNotIn("--recursive", argv)
+        # A repository without submodules is not asked for any.
+        shutil.rmtree(str(self.tmp / "dest"))
+        plain = RecordedRun()
+        self.clone(plain)
+        self.assertFalse([argv for argv, _, _ in plain.calls if subcommand(argv) == "submodule"])
+
     def test_a_destination_that_holds_something_is_refused_and_kept(self):
         (self.tmp / "dest").mkdir()
         (self.tmp / "dest" / "keep").write_text("mine")

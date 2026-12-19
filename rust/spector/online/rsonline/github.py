@@ -656,7 +656,8 @@ def clone(repository: str, dest: util.PathLike, *, token: Optional[str] = None, 
           stop: Optional[Callable[[], bool]] = None, proxy: Optional[str] = None,
           _source: Optional[util.PathLike] = None) -> CloneResult:
     """Clone the default branch of the GitHub repository `owner/repo` into `dest` (absent or
-    empty), one commit deep, without tags or submodules. The result names the commit checked out
+    empty), one commit deep, without tags; its submodules one level deep, at the commits it pins,
+    over HTTPS only. The result names the commit checked out
     and the size of its files. `token` authenticates the download: it reaches git as environment
     configuration, an `Authorization` header git sends to github.com only. `proxy` is the HTTP
     proxy the download goes through (the host's download proxy, `resources.DownloadProxy`). A
@@ -730,6 +731,13 @@ def clone(repository: str, dest: util.PathLike, *, token: Optional[str] = None, 
         for key, value in (("core.hooksPath", os.devnull), ("core.symlinks", "false"),
                            ("protocol.file.allow", "never"), ("submodule.recurse", "false")):
             git("config", "-C", str(target), "config", "--local", key, value, budget=left())
+        if not local and (target / ".gitmodules").is_file():
+            # Submodules a build needs (OpenELIS's `dataexport`): one level deep, at the commits the
+            # repository pins, over HTTPS only (no file, ssh or other transport), without hooks; one
+            # that cannot be fetched leaves its directory empty, as before.
+            git("submodule", "-C", str(target), "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+                "-c", "core.hooksPath=%s" % os.devnull, "submodule", "update", "--init", "--depth", "1", "--jobs", "2",
+                budget=left())
         head = git("rev-parse", "-C", str(target), "rev-parse", "HEAD", budget=left())
         revision = head.stdout.strip()
         if head.code != 0 or not _REVISION.match(revision):
