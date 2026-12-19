@@ -29,6 +29,10 @@ fn max_copy_bytes() -> u64 {
     std::env::var("SPECTOR_MAX_COPY_MB").ok().and_then(|value| value.trim().parse::<u64>().ok()).filter(|mb| *mb > 0).unwrap_or(1024) << 20
 }
 const MAX_START_REMEDIES: usize = 6;
+/// The candidates of a program not reproduced after whose attempts its output goes to the log,
+/// and how many of its last lines.
+const MAX_SHOWN_OUTPUTS: usize = 3;
+const OUTPUT_LINES: usize = 40;
 /// The most starts a model suggests for one program.
 const MAX_START_HINTS: usize = 2;
 /// Plans a build agent writes again for a planned program that did not start.
@@ -919,6 +923,8 @@ fn run_group_steps(
         _ => Vec::new(),
     };
     let mut replans = 0;
+    // How many candidates' attempts the program's output was shown after (`MAX_SHOWN_OUTPUTS`).
+    let mut shown_outputs = 0;
     // A convention that fails leaves the model as many plans as it had without one.
     let mut max_replans = MAX_REPLANS + usize::from(launch.plan.as_ref().is_some_and(|plan| plan.by_convention));
     let mut current_plan = launch.plan.clone();
@@ -2256,6 +2262,18 @@ fn run_group_steps(
             exploitation.enabled_by = enabled_by;
         }
         exploitation.tried_by = tried_by;
+        // What the program printed while it was attacked, after the first candidates it did not
+        // reproduce: a server that answered every request alike (404 while it deploys, 401 for a
+        // credential it wants) says why in its own output, which no verdict carries.
+        if exploitation.outcome == "not-reproduced" && shown_outputs < MAX_SHOWN_OUTPUTS {
+            shown_outputs += 1;
+            let output = session.sandbox.logs();
+            eprintln!(
+                "[verify] the program's output after the attempts on {} (its last {OUTPUT_LINES} lines):\n{}",
+                candidate.fingerprint,
+                util::tail(&output, OUTPUT_LINES)
+            );
+        }
         progress.event("candidate_finished", Some(&candidate.fingerprint), Some(&exploitation.outcome), Some(candidate_started.elapsed()));
         stopped_after_first = options.until_first && exploitation.is_verified();
         if exploitation.is_verified() {
