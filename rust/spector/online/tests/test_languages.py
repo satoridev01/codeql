@@ -133,6 +133,13 @@ class Screens(unittest.TestCase):
         self.assertEqual((native.direct, screen.skip_reason(native)), (("memory",), None))
         headers = screen.screen(self.tree({"include/codec.h": "int decode(const char* in, char* out);\n", "src/codec.c": "int decode(const char* in, char* out) { strcpy(out, in); return 0; }\n"}), "C")
         self.assertEqual(screen.skip_reason(headers), "library")
+        # A single-page application: a web client built and served statically is a program.
+        spa = screen.screen(self.tree({"package.json": "{\"scripts\": {\"build\": \"vite build\"}, \"dependencies\": {\"react\": \"18\"}}",
+                                       "public/index.html": "<div id=root></div>",
+                                       "src/viewer.js": "document.getElementById('root').innerHTML = decodeURIComponent(location.hash.slice(1));\n"}), "javascript")
+        self.assertNotEqual(screen.skip_reason(spa), "library")
+        plain = screen.screen(self.tree({"package.json": "{\"scripts\": {\"build\": \"tsc\"}}", "src/index.js": "module.exports = 1;\n"}), "javascript")
+        self.assertEqual(screen.skip_reason(plain), "library", "a package without a front-end framework and a page")
 
     def test_code_that_serves_no_request_has_no_program_to_drive(self):
         library = screen.screen(self.tree({"index.js": "module.exports = (p) => require('fs').readFileSync(p);\n"}), "javascript")

@@ -13,6 +13,7 @@ CTF): its findings are the point, and nobody is to be told about them.
 from __future__ import annotations
 
 import os
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -470,9 +471,45 @@ def _screen_dialect(root: Path, dialect: Dialect, program: "re.Pattern[str]", go
     if go_modules:
         result.binaries += _go_serving_mains(root, mains_by_module, handler_modules, modules)
     result.binaries += sum(1 for name in ("config.ru", "manage.py") if (root / name).is_file())
+    if dialect is DIALECTS["javascript"] and result.binaries == 0 and _single_page_application(root):
+        # A single-page application is a program too: served from its build, its own scripts
+        # read the page's URL in a browser (Bahmni's and OHIF's web clients).
+        result.binaries += 1
     result.with_handlers = tuple(sorted(near))
     result.direct = tuple(sorted(direct))
     return result
+
+
+#: The frameworks a single-page application is built with, as its `package.json` names them.
+_SPA_FRAMEWORKS = ("react", "react-dom", "vue", "@angular/core", "angular", "svelte", "preact", "solid-js", "ember-source", "backbone")
+
+
+def _single_page_application(root: Path) -> bool:
+    """Whether the tree is a web client that a static server serves: a `package.json` (at the
+    root or one level down) whose scripts build or serve it and whose dependencies name a
+    front-end framework, with an `index.html` beside it, in `public/` or in `src/`."""
+    for directory in [root] + [entry for entry in sorted(root.iterdir()) if entry.is_dir() and not entry.name.startswith(".")
+                               and entry.name not in ("node_modules", "test", "tests")][:40]:
+        manifest = directory / "package.json"
+        if not manifest.is_file():
+            continue
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
+        dependencies = {}
+        for key in ("dependencies", "devDependencies", "peerDependencies"):
+            if isinstance(data.get(key), dict):
+                dependencies.update(data[key])
+        builds = any(name in scripts for name in ("build", "start", "serve", "dev"))
+        framework = any(name in dependencies for name in _SPA_FRAMEWORKS)
+        page = any((directory / place / "index.html").is_file() for place in ("", "public", "src", "app", "platform/app/public"))
+        if builds and framework and page:
+            return True
+    return False
 
 
 def skip_reason(found: Screen) -> Optional[str]:
