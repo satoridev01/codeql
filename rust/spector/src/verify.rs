@@ -785,7 +785,9 @@ fn run_group_steps(
                     | crate::classes::Family::Redos
                     | crate::classes::Family::Exhaustion
                     | crate::classes::Family::CookieFlags
-                    | crate::classes::Family::Exposure)
+                    | crate::classes::Family::Exposure
+                    // The sanitizer's report names the sink in its stack: that binds it.
+                    | crate::classes::Family::MemoryCorruption)
             );
             match instrumented.failed.iter().find(|(id, _)| id == fingerprint).filter(|_| !keyed) {
                 Some((_, reason)) => {

@@ -307,6 +307,38 @@
       "not_when": "the keys are a fixed list checked before the copy",
       "change": "Skip the keys __proto__, constructor and prototype (or copy only own enumerable keys into an object created with Object.create(null)), and use a Map where a request chooses arbitrary keys.",
       "example": "function merge(target, source) {\n  for (const key of Object.keys(source)) {\n    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;\n    const value = source[key];\n    target[key] = value && typeof value === 'object' ? merge(target[key] ?? {}, value) : value;\n  }\n  return target;\n}\n"
+    },
+    {
+      "id": "memory-bounded-copy",
+      "class": "memory-corruption",
+      "when": "a length, an index or a size taken from the input decides how much is copied into, read from or written to a buffer (memcpy, strcpy, a loop over an array, a stream read)",
+      "not_when": "the buffer grows to fit (a std::string or std::vector the copy appends to)",
+      "change": "Check the length against the destination's capacity before the copy and refuse (or truncate to the capacity) when it does not fit; replace unbounded string functions with bounded ones that take the destination size; keep the program's usual error answer for a refused value.",
+      "example": "if (length > sizeof(buffer)) {\n    return /* the parser's error for a malformed element */;\n}\nmemcpy(buffer, source, length);"
+    },
+    {
+      "id": "memory-single-owner",
+      "class": "memory-corruption",
+      "when": "the same allocation is freed on two paths, or used after a path freed it (an error branch that frees and falls through)",
+      "not_when": "the object is reference-counted and every path takes and drops its own reference",
+      "change": "Give the allocation one owner (a std::unique_ptr, or set the pointer to NULL right after free and test it before use) so it is freed once and never used after.",
+      "example": "free(element);\nelement = NULL;\n/* ... */\nif (element != NULL) { use(element); }"
+    },
+    {
+      "id": "format-constant",
+      "class": "format-string",
+      "when": "a value from the input is passed as the format argument of printf, fprintf, sprintf, syslog or a logging macro built on them",
+      "not_when": "the format is a constant string and the value is one of its arguments",
+      "change": "Make the format a constant and pass the value as an argument of a `%s` conversion.",
+      "example": "printf(\"%s\", value);   /* not printf(value) */"
+    },
+    {
+      "id": "integer-checked-arithmetic",
+      "class": "integer-overflow",
+      "when": "a count or a size from the input is added to or multiplied by another before it sizes an allocation or bounds a copy",
+      "not_when": "the operands are bounded by a check right before the arithmetic",
+      "change": "Check the operands against the type's limits before the arithmetic (or use __builtin_add_overflow / __builtin_mul_overflow) and refuse a value that would overflow with the program's usual error answer.",
+      "example": "size_t total;\nif (__builtin_mul_overflow(count, element_size, &total)) {\n    return /* the parser's error for a malformed length */;\n}"
     }
   ]
 }

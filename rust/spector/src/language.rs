@@ -14,11 +14,14 @@ pub enum Language {
     Python,
     Ruby,
     CSharp,
+    /// C and C++, one language to CodeQL (`cpp`): extracted only from a build it traces.
+    Cpp,
 }
 
 /// Every language, in the order a checkout's manifests are weighed (nearest first; on a tie, the
 /// earlier wins: Rust and Go have the adapter's deterministic profiles).
-pub const ALL: &[Language] = &[Language::Rust, Language::Go, Language::Java, Language::CSharp, Language::Python, Language::Ruby, Language::JavaScript];
+pub const ALL: &[Language] =
+    &[Language::Rust, Language::Go, Language::Java, Language::CSharp, Language::Python, Language::Ruby, Language::JavaScript, Language::Cpp];
 
 /// Directories never searched for a project's manifests.
 const SKIPPED: &[&str] = &["target", "vendor", "node_modules", "third_party", "testdata", "examples", "example"];
@@ -34,6 +37,7 @@ impl Language {
             Language::Python => "python",
             Language::Ruby => "ruby",
             Language::CSharp => "csharp",
+            Language::Cpp => "cpp",
         }
     }
 
@@ -47,6 +51,7 @@ impl Language {
             Language::Python => "codeql/python-queries:codeql-suites/python-security-extended.qls",
             Language::Ruby => "codeql/ruby-queries:codeql-suites/ruby-security-extended.qls",
             Language::CSharp => "codeql/csharp-queries:codeql-suites/csharp-security-extended.qls",
+            Language::Cpp => "codeql/cpp-queries:codeql-suites/cpp-security-extended.qls",
         }
     }
 
@@ -75,13 +80,16 @@ impl Language {
             Language::Python => &["pyproject.toml", "requirements.txt", "setup.py", "Pipfile"],
             Language::Ruby => &["Gemfile"],
             Language::CSharp => &[".csproj", ".sln"],
+            // A C or C++ project is its build system's file (a bare Makefile marks too many
+            // projects of other languages).
+            Language::Cpp => &["CMakeLists.txt", "meson.build", "configure.ac", "configure.in"],
         }
     }
 
     /// Whether CodeQL extracts the language from source without building it: the scan then
     /// needs no toolchain of the project's.
     pub fn buildless(self) -> bool {
-        !matches!(self, Language::Rust | Language::Go)
+        !matches!(self, Language::Rust | Language::Go | Language::Cpp)
     }
 
     /// A language by the name a person or the online pass gives it (`Rust`, `go`, `javascript` …).
@@ -92,6 +100,7 @@ impl Language {
             "typescript" | "js" | "ts" => Some(Language::JavaScript),
             "c#" | "cs" => Some(Language::CSharp),
             "kotlin" => Some(Language::Java),
+            "c" | "c++" | "cxx" | "cc" => Some(Language::Cpp),
             _ => None,
         })
     }
@@ -109,6 +118,8 @@ impl Language {
             "rb" | "erb" => "Ruby",
             "cs" | "cshtml" | "razor" => "C#",
             "php" => "PHP",
+            "c" | "h" => "C",
+            "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" => "C++",
             _ => "the program's language",
         }
     }
@@ -176,6 +187,16 @@ mod tests {
         assert!(Language::Java.buildless() && !Language::Go.buildless());
         let _ = std::fs::remove_dir_all(&java);
         assert_eq!(Language::Go.suite(), "codeql/go-queries:codeql-suites/go-security-extended.qls");
+        // C and C++: the build system's file; a JavaScript project's own CMakeLists deeper down
+        // does not make it C++.
+        let native = crate::util::temp_dir("spector-language-cpp").unwrap();
+        std::fs::write(native.join("CMakeLists.txt"), "project(dicom CXX)\n").unwrap();
+        assert_eq!(Language::detect(&native), Language::Cpp);
+        assert!(!Language::Cpp.buildless());
+        assert_eq!((Language::Cpp.codeql(), Language::from_name("C++"), Language::of_file("src/a.cpp")), ("cpp", Some(Language::Cpp), "C++"));
+        std::fs::write(native.join("package.json"), "{}").unwrap();
+        assert_eq!(Language::detect(&native), Language::JavaScript, "as shallow: the earlier language wins");
+        let _ = std::fs::remove_dir_all(&native);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

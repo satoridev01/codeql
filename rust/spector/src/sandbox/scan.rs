@@ -188,6 +188,42 @@ const CSHARP_LOAD_SCRIPT: &str = "tar -xf - -C /src || exit 1; \
     grep -rlE --include='*.cs' 'partial[[:space:]]+class[[:space:]]+Program\\b' /src 2>/dev/null \
     | while IFS= read -r file; do sed -i -E 's/\\bpartial([[:space:]]+)class([[:space:]]+)Program\\b/partial\\1class\\2ProgramSpectorScan/g' \"$file\"; done; true";
 
+/// The build CodeQL traces for a C or C++ checkout (copied to `/work/src`), by the build system
+/// it has: the shallowest `CMakeLists.txt` that declares a project (Ninja, else Makefiles), else
+/// Meson, else Autotools (`configure`, generated from `configure.ac` when missing), else a
+/// Makefile. Every one keeps going past the units that do not compile (a missing library, a
+/// bundled dependency the offline build cannot download): what compiled is extracted. It always
+/// exits 0; CodeQL says when nothing compiled at all.
+pub fn native_build_script(threads: usize) -> String {
+    format!(
+        r#"cd /work/src || exit 0
+J={threads}; B=/work/cqbuild; mkdir -p "$B"
+say() {{ echo "[native build] $*" >&2; }}
+top=$(find . -maxdepth 3 -name CMakeLists.txt -not -path '*/third*party*' -not -path '*/3rd*' -not -path '*/test*' -not -path '*/example*'       -exec grep -lis 'project *(' {{}} + 2>/dev/null | awk -F/ '{{ print NF, $0 }}' | sort -n | head -n 1 | cut -d' ' -f2-)
+if [ -n "$top" ]; then
+  dir=$(dirname "$top"); say "cmake in $dir"
+  if cmake -S "$dir" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=OFF > "$B/configure.log" 2>&1; then
+    ninja -C "$B" -k 0 -j "$J" 2>&1 | tail -n 30 >&2
+  else
+    rm -rf "$B"; mkdir -p "$B"
+    cmake -S "$dir" -B "$B" -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=OFF > "$B/configure.log" 2>&1 || tail -n 30 "$B/configure.log" >&2
+    make -C "$B" -k -j "$J" 2>&1 | tail -n 30 >&2
+  fi
+elif [ -f meson.build ]; then
+  say "meson"; meson setup "$B" > /dev/null 2>&1 && ninja -C "$B" -k 0 -j "$J" 2>&1 | tail -n 30 >&2
+elif [ -f configure ] || [ -f configure.ac ] || [ -f configure.in ]; then
+  say "autotools"; [ -x configure ] || autoreconf -fi > /dev/null 2>&1
+  ./configure > "$B/configure.log" 2>&1 || tail -n 30 "$B/configure.log" >&2
+  make -k -j "$J" 2>&1 | tail -n 30 >&2
+elif [ -f Makefile ] || [ -f makefile ] || [ -f GNUmakefile ]; then
+  say "make"; make -k -j "$J" 2>&1 | tail -n 30 >&2
+else
+  say "no build system found"
+fi
+exit 0"#
+    )
+}
+
 /// Where the Java extractor keeps the jars it downloads for buildless extraction: in the shared
 /// dependency volume, so each jar is downloaded once for every scan on the host.
 const JAVA_DEPENDENCY_DIR_ENV: &str = "CODEQL_EXTRACTOR_JAVA_OPTION_BUILDLESS_DEPENDENCY_DIR";
@@ -277,7 +313,8 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
     // extracted without its dependencies. The manifests are taken shallowest first, and one a
     // workspace fetched already is not fetched again: every fetch takes cargo's package-cache
     // lock, which all the scans and builds on the host share.
-    let fetch_script = if request.language.buildless() {
+    let cpp = request.language == crate::language::Language::Cpp;
+    let fetch_script = if request.language.buildless() || cpp {
         // Extracted from source: nothing to download, no project code to run.
         format!("echo \"{FETCH_SUMMARY} manifests=0 failed=0\" >&2; true")
     } else if go {
@@ -365,15 +402,28 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
     } else {
         String::new()
     };
-    let extract_script = format!(
-        "export CARGO_NET_OFFLINE=true GOPROXY=off GOFLAGS='-mod=mod -buildvcs=false'; {java_env}\
-         exec {DIST_MOUNT}/codeql database create /work/db --language={language}{mode} --overwrite \
-         --threads={threads} --ram={ram} --source-root /src",
-        language = request.language.codeql(),
-        mode = if request.language.buildless() { " --build-mode=none" } else { "" },
-        threads = request.threads,
-        ram = request.ram_mb,
-    );
+    let extract_script = if cpp {
+        // C and C++ are extracted from the compilations CodeQL traces: the checkout is copied
+        // where a build may write, and built by its own build system, offline.
+        format!(
+            "cp -a /src /work/src || exit 1; cat > /work/cq-build.sh <<'SPECTOR_BUILD'\n{build}\nSPECTOR_BUILD\n\
+             exec {DIST_MOUNT}/codeql database create /work/db --language=cpp --overwrite \
+             --threads={threads} --ram={ram} --source-root /work/src --command 'sh /work/cq-build.sh'",
+            build = native_build_script(request.threads),
+            threads = request.threads,
+            ram = request.ram_mb,
+        )
+    } else {
+        format!(
+            "export CARGO_NET_OFFLINE=true GOPROXY=off GOFLAGS='-mod=mod -buildvcs=false'; {java_env}\
+             exec {DIST_MOUNT}/codeql database create /work/db --language={language}{mode} --overwrite \
+             --threads={threads} --ram={ram} --source-root /src",
+            language = request.language.codeql(),
+            mode = if request.language.buildless() { " --build-mode=none" } else { "" },
+            threads = request.threads,
+            ram = request.ram_mb,
+        )
+    };
     // How long each phase took, for deciding where a scan's time goes.
     eprintln!("[scan] fetch took {} s", phase.elapsed().as_secs());
     let phase = Instant::now();
@@ -454,6 +504,31 @@ fn fetch_note(stderr: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_native_checkout_is_built_by_its_own_build_system_and_never_fails_the_trace() {
+        let script = native_build_script(2);
+        let root = crate::util::temp_dir("spector-native-build").unwrap();
+        std::fs::write(root.join("build.sh"), &script).unwrap();
+        let parsed = std::process::Command::new("sh").arg("-n").arg(root.join("build.sh")).output().unwrap();
+        assert!(parsed.status.success(), "{}", String::from_utf8_lossy(&parsed.stderr));
+        // A Makefile project, where /work/src is the checkout: the script's paths moved to the temp dir.
+        let has = |tool: &str| std::process::Command::new("sh").arg("-c").arg(format!("command -v {tool}")).output().is_ok_and(|out| out.status.success());
+        if has("make") && has("cc") {
+            let work = root.join("work");
+            std::fs::create_dir_all(work.join("src")).unwrap();
+            std::fs::write(work.join("src/hello.c"), "int main(void) { return 0; }\n").unwrap();
+            std::fs::write(work.join("src/Makefile"), "hello: hello.c\n\tcc -o hello hello.c\n").unwrap();
+            let local = script.replace("/work", &work.to_string_lossy());
+            let ran = std::process::Command::new("sh").arg("-c").arg(&local).output().unwrap();
+            assert!(ran.status.success());
+            assert!(work.join("src/hello").is_file(), "{}", String::from_utf8_lossy(&ran.stderr));
+            // A unit that does not compile leaves the script's exit at 0.
+            std::fs::write(work.join("src/Makefile"), "all:\n\tfalse\n").unwrap();
+            assert!(std::process::Command::new("sh").arg("-c").arg(&local).output().unwrap().status.success());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_mount_is_read_only_and_refuses_a_path_docker_would_misread() {

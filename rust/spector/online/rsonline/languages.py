@@ -21,6 +21,8 @@ ENGINE: Dict[str, str] = {
     "Python": "python",
     "JavaScript": "javascript",
     "TypeScript": "javascript",
+    "C++": "cpp",
+    "C": "cpp",
 }
 
 #: The words searched first in each language: its usual web frameworks, whose programs serve
@@ -34,10 +36,13 @@ TERMS: Dict[str, Tuple[str, ...]] = {
     "Python": ("fastapi", "flask", "django"),
     "JavaScript": ("express", "fastify", "koa"),
     "TypeScript": ("express", "nestjs", "fastify"),
+    "C++": ("civetweb", "drogon", "crow", "pistache"),
+    "C": ("libmicrohttpd", "mongoose", "civetweb"),
 }
 
 _ALIASES: Dict[str, str] = {name.casefold(): name for name in ENGINE}
-_ALIASES.update({"csharp": "C#", "cs": "C#", "js": "JavaScript", "ts": "TypeScript", "golang": "Go", "py": "Python"})
+_ALIASES.update({"csharp": "C#", "cs": "C#", "js": "JavaScript", "ts": "TypeScript", "golang": "Go", "py": "Python",
+                 "cpp": "C++", "cxx": "C++", "c++": "C++"})
 
 
 def canonical(name: Optional[str]) -> Optional[str]:

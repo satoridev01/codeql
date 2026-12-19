@@ -34,7 +34,7 @@ fn extensions(language: Language) -> &'static [&'static str] {
         Language::Ruby => &["rb"],
         Language::CSharp => &["cs"],
         // Rust's routes are read by `signin::plan`; Go's have no convention.
-        Language::Rust | Language::Go => &[],
+        Language::Rust | Language::Go | Language::Cpp => &[],
     }
 }
 
@@ -631,7 +631,7 @@ fn handler_fields(handler: &str, sources: &[(String, String)], language: Languag
                 }
             }
         }
-        Language::Rust | Language::Go => {}
+        Language::Rust | Language::Go | Language::Cpp => {}
     }
     let mut fields: Vec<Field> = names.iter().map(|name| field(name, "String", false)).collect();
     for typed in typed {

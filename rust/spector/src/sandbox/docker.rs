@@ -638,8 +638,13 @@ impl DockerSandbox {
             args.extend(["--network".to_string(), "none".to_string()]);
         }
         let deps = format!("{}:/deps", cached(&format!("{PREFIX}deps-{stack}")));
-        // The plan's own settings, for its fetch and build commands too.
-        for (key, value) in self.target.launch.plan.iter().flat_map(|plan| plan.env.iter()) {
+        // The plan's own settings, for its fetch and build commands too; a native stack's
+        // sanitizer flags where the plan set none of its own.
+        let plan_env: Vec<(String, String)> = self.target.launch.plan.iter().flat_map(|plan| plan.env.clone()).collect();
+        for (key, value) in &plan_env {
+            args.extend(["-e".to_string(), format!("{key}={value}")]);
+        }
+        for (key, value) in stack_env(stack).iter().filter(|(key, _)| !plan_env.iter().any(|(known, _)| known == key)) {
             args.extend(["-e".to_string(), format!("{key}={value}")]);
         }
         // The build runs as a user without a passwd entry: a JVM takes `/root` for its home
@@ -942,6 +947,55 @@ RUN ln -sf /usr/share/dotnet/dotnet /usr/local/bin/dotnet
 ENV DOTNET_ROOT=/usr/share/dotnet DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
 "#;
 
+/// C and C++: the build systems and the libraries native programs most often link against, on
+/// the base image's compilers (gcc with its sanitizers, clang with compiler-rt's). Each package is
+/// installed on its own, so a name a release does not have leaves the others in.
+const CPP_DOCKERFILE: &str = r#"FROM BASE
+USER root
+RUN apt-get update -qq && for package in \
+      ninja-build meson autoconf automake libtool gettext bison flex gperf ccache libclang-rt-dev \
+      libboost-dev libboost-filesystem-dev libboost-thread-dev libboost-system-dev libboost-regex-dev \
+      libboost-date-time-dev libboost-locale-dev libboost-iostreams-dev libboost-program-options-dev \
+      libcurl4-openssl-dev libxml2-dev libxslt1-dev libexpat1-dev libpugixml-dev libjsoncpp-dev nlohmann-json3-dev \
+      libyaml-cpp-dev libcjson-dev libjansson-dev libpng-dev libjpeg-dev libtiff-dev libopenjp2-7-dev libcharls-dev \
+      libwebp-dev libgif-dev uuid-dev libicu-dev libpcre2-dev libreadline-dev libncurses-dev libsodium-dev \
+      libgcrypt20-dev libgnutls28-dev libmicrohttpd-dev libevent-dev libuv1-dev libwebsockets-dev libcivetweb-dev \
+      libfmt-dev libspdlog-dev libgtest-dev libgmock-dev liblua5.4-dev libmariadb-dev libwrap0-dev libdcmtk-dev \
+      libgdcm-dev libssh-dev libarchive-dev libmagic-dev; do \
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$package" >/dev/null 2>&1 \
+        || echo "not installed: $package"; \
+    done && rm -rf /var/lib/apt/lists/*
+"#;
+
+/// The C and C++ toolchain image, once per content of its Dockerfile.
+pub fn ensure_cpp_image() -> Result<String, StageError> {
+    let base = ensure_base_image()?;
+    let dockerfile = CPP_DOCKERFILE.replacen("BASE", &base, 1);
+    let digest = util::sha256_hex(dockerfile.as_bytes());
+    ensure_image(&format!("{PREFIX}cpp:{}", &digest[..12]), "cpp", &[("Dockerfile", &dockerfile)])
+}
+
+/// What a C or C++ program is built and run with: AddressSanitizer and UndefinedBehaviorSanitizer
+/// compiled in (a plan's own flags come first), their reports on standard error with the stack,
+/// the first error ending the program. A memory error at the planned sink is then a report whose
+/// stack names it: the oracle of a memory-safety finding.
+pub const SANITIZER_ENV: &[(&str, &str)] = &[
+    ("CFLAGS", "-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined"),
+    ("CXXFLAGS", "-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined"),
+    ("LDFLAGS", "-fsanitize=address,undefined"),
+    ("ASAN_OPTIONS", "detect_leaks=0:abort_on_error=0:halt_on_error=1:print_summary=1:print_legend=0:symbolize=1:detect_stack_use_after_return=1"),
+    ("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1:print_summary=1"),
+];
+
+/// The sanitizer settings of a stack: C and C++'s, none for another.
+pub fn stack_env(stack: &str) -> &'static [(&'static str, &'static str)] {
+    if stack == "cpp" || stack.starts_with("cpp-") {
+        SANITIZER_ENV
+    } else {
+        &[]
+    }
+}
+
 /// A build agent's stack, made a sandbox image: the stack's own image with what the sandbox
 /// needs in every program's container (curl to send requests, socat and openssl for the HTTPS
 /// marker, the marker itself, the unprivileged user and its directories).
@@ -962,6 +1016,14 @@ RUN (getent group 10001 >/dev/null || groupadd -g 10001 spector) \
 
 /// The image a build agent's plan runs in.
 pub fn ensure_stack_image(stack: &str, image: &str) -> Result<String, StageError> {
+    // C and C++: the toolchain image this adapter builds, not one to pull.
+    let built;
+    let image = if image == crate::build_agent::CPP_STACK_IMAGE {
+        built = ensure_cpp_image()?;
+        built.as_str()
+    } else {
+        image
+    };
     let base = ensure_base_image()?;
     let dockerfile = STACK_DOCKERFILE.replacen("BASE", &base, 1).replacen("STACK", image, 1);
     let digest = util::sha256_hex(dockerfile.as_bytes());
@@ -1094,6 +1156,8 @@ pub fn ensure_language_image(language: crate::language::Language) -> Result<Stri
     let base = ensure_base_image()?;
     match language {
         crate::language::Language::Rust => Ok(base),
+        // C and C++ are extracted from a build: the toolchain and the common libraries.
+        crate::language::Language::Cpp => ensure_cpp_image(),
         crate::language::Language::Go => {
             let dockerfile = GO_DOCKERFILE.replacen("BASE", &base, 1);
             let digest = util::sha256_hex(dockerfile.as_bytes());
@@ -1694,6 +1758,12 @@ impl DockerSandbox {
             args.push(tmpfs(directory, "64m", false));
         }
         let mut environment = base_env(APP_PORT, "0.0.0.0");
+        // A native program reports a memory error on standard error, with the stack.
+        if let Some(plan) = self.target.launch.plan.as_ref() {
+            for (key, value) in stack_env(&plan.stack).iter().filter(|(key, _)| key.ends_with("SAN_OPTIONS")) {
+                environment.push(((*key).to_string(), (*value).to_string()));
+            }
+        }
         for (key, value) in &self.target.env {
             if !environment.iter().any(|(known, _)| known == key) {
                 environment.push((key.clone(), value.clone()));

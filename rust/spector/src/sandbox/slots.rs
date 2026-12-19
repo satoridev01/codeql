@@ -120,7 +120,11 @@ impl Held {
 impl Slots {
     pub fn host() -> Slots {
         let low = std::env::var("SPECTOR_SLOT_PRIORITY").is_ok_and(|value| value.trim().eq_ignore_ascii_case("low"));
-        Slots::with_priority(host::dir().join("slots"), Sizes::from_env(), low)
+        if low {
+            Slots::with_priority(host::dir().join("slots"), Sizes::from_env(), true)
+        } else {
+            Slots::new(host::dir().join("slots"), Sizes::from_env())
+        }
     }
 
     pub fn new(root: PathBuf, sizes: Sizes) -> Slots {

@@ -57,6 +57,11 @@ pub enum Family {
     /// A value placed in a document query as an operator object (`{"$ne": …}`): match-all and
     /// match-none operators are answered differently.
     NoSql,
+    /// Memory a native program reads or writes out of bounds, frees twice or uses after freeing,
+    /// an integer that overflows, a format string from the request: built with AddressSanitizer
+    /// and UndefinedBehaviorSanitizer, the program reports the error with the stack that reached
+    /// it, and the report names the planned sink.
+    MemoryCorruption,
     /// A count, a size or a nesting depth from the request drives work the program does:
     /// a large one keeps it busy or ends it.
     Exhaustion,
@@ -347,6 +352,39 @@ pub const CATALOG: &[ClassInfo] = &[
         cvss_impact: "VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
     },
     ClassInfo {
+        rule: "cpp/overflow-buffer",
+        class: "memory-corruption",
+        cwe: "CWE-787",
+        severity: Severity::Critical,
+        name: "Memory corruption",
+        drive: Drive::Driven(Family::MemoryCorruption),
+        description: "A value an attacker controls makes the program read or write memory it does not own (past a buffer's end, after it was freed, twice freed), which can crash it or let the attacker run code in it.",
+        remediation: "Check every length and index taken from input against the buffer it addresses, and give each allocation one owner that frees it once.",
+        cvss_impact: "VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
+        rule: "cpp/tainted-format-string",
+        class: "format-string",
+        cwe: "CWE-134",
+        severity: Severity::Critical,
+        name: "Externally controlled format string",
+        drive: Drive::Driven(Family::MemoryCorruption),
+        description: "A value an attacker controls is used as a format string: its conversions read the stack and `%n` writes to memory, which can leak the program's memory or let the attacker run code in it.",
+        remediation: "Pass the value as an argument of a constant format string (`printf(\"%s\", value)`).",
+        cvss_impact: "VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
+        rule: "cpp/tainted-arithmetic",
+        class: "integer-overflow",
+        cwe: "CWE-190",
+        severity: Severity::High,
+        name: "Integer overflow from input",
+        drive: Drive::Driven(Family::MemoryCorruption),
+        description: "Arithmetic on a value an attacker controls overflows, so a size or an index the program computes wraps around and the memory it then addresses is not what it checked.",
+        remediation: "Check the operands against the type's range before the arithmetic, or use checked arithmetic.",
+        cvss_impact: "VC:L/VI:L/VA:H/SC:N/SI:N/SA:N",
+    },
+    ClassInfo {
         rule: "rust/access-invalid-pointer",
         class: "invalid-pointer-access",
         cwe: "CWE-825",
@@ -554,6 +592,23 @@ const RULE_ALIASES: &[(&str, &str)] = &[
     ("template-injection", "template-injection"),
     ("server-side-template-injection", "template-injection"),
     ("xxe", "xxe"),
+    // C and C++: an entity-expanding XML parser, and the memory errors a sanitizer reports.
+    ("external-entity-expansion", "xxe"),
+    ("unbounded-write", "memory-corruption"),
+    ("very-likely-overrunning-write", "memory-corruption"),
+    ("overrunning-write", "memory-corruption"),
+    ("overrunning-write-with-float", "memory-corruption"),
+    ("static-buffer-overflow", "memory-corruption"),
+    ("badly-bounded-write", "memory-corruption"),
+    ("use-after-free", "memory-corruption"),
+    ("double-free", "memory-corruption"),
+    ("invalid-pointer-deref", "memory-corruption"),
+    ("user-controlled-null-termination-tainted", "memory-corruption"),
+    ("overflow-destination", "memory-corruption"),
+    ("tainted-format-string-through-global", "format-string"),
+    ("uncontrolled-arithmetic", "integer-overflow"),
+    ("arithmetic-with-extreme-values", "integer-overflow"),
+    ("integer-overflow-tainted", "integer-overflow"),
     ("xml/insecure-dtd-handling", "xxe"),
     ("xpath-injection", "xpath-injection"),
     ("xml/xpath-injection", "xpath-injection"),
@@ -682,7 +737,8 @@ mod tests {
     #[test]
     fn every_rule_is_unique_and_well_formed() {
         for (index, info) in CATALOG.iter().enumerate() {
-            assert!(info.rule.starts_with("rust/"), "{}", info.rule);
+            // The catalog's rules are Rust's; a class only C and C++ report has its `cpp/` rule.
+            assert!(info.rule.starts_with("rust/") || info.rule.starts_with("cpp/"), "{}", info.rule);
             assert!(info.cwe.starts_with("CWE-"), "{}", info.cwe);
             assert!(CATALOG.iter().skip(index + 1).all(|other| other.rule != info.rule));
             assert!(CATALOG.iter().skip(index + 1).all(|other| other.class != info.class));
