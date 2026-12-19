@@ -615,6 +615,8 @@ pub fn shape_of(candidate: &Candidate, setup: &[crate::hint::Setup]) -> Option<c
         siblings: plan.siblings.iter().filter_map(|sibling| sibling.value.clone().map(|value| (sibling.name.clone(), value))).collect(),
         setup: setup.to_vec(),
         encoding: plan.encoding.clone(),
+        // The protocol's bytes before the value, learned for a program that reads its socket.
+        prefix: plan.prefix.clone().filter(|_| candidate.entry.kind == "socket"),
     };
     // Held to what a model's suggestion must be, as the book's will be when it is read.
     crate::hint::parse(&serde_json::to_string(&hint).ok()?)

@@ -387,8 +387,12 @@ fn candidate(
             Source { kind: "browser".to_string(), expr, name: Some(name), file: first.location.file.clone(), line: first.location.line, col: first.location.col }
         }
         None if managed_socket == Some(true)
-            || (registration.is_some_and(|first| socket_read(&sources.snippet(&first.location).unwrap_or_else(|| first.message.clone())))
-                && native_file(&sink_location.file)) =>
+            || (registration.is_some_and(|first| {
+                // CodeQL may mark only the buffer a read fills (`(char *)buf` of
+                // `::read(getSocket(), (char *)buf, nbyte)`): its line says which read it is.
+                let snippet = sources.snippet(&first.location).unwrap_or_else(|| first.message.clone());
+                socket_read(&snippet) || (!embedded_http_read(&snippet) && sources.line(&first.location).is_some_and(|line| socket_read(&line)))
+            }) && native_file(&sink_location.file)) =>
         {
             // A program reads a socket it accepted (a native one's `recv`, `recvfrom`,
             // `SSL_read`; Java's `getInputStream()` of an accepted `Socket`; Python's and Go's
@@ -639,8 +643,11 @@ fn candidate(
             // A native program's flow that is not a socket read: what it reads says which input it
             // is (an argument, the environment, a file, standard input), and a flow from a buffer's
             // allocation reads none (a write past it is CodeQL's claim, not an attacker's value).
-            let native = (model.is_none() && native_file(&sink_location.file))
-                .then(|| native_source(&registration.and_then(|step| sources.snippet(&step.location)).unwrap_or_default()));
+            let native = (model.is_none() && native_file(&sink_location.file)).then(|| {
+                let snippet = registration.and_then(|step| sources.snippet(&step.location)).unwrap_or_default();
+                let line = registration.and_then(|step| sources.line(&step.location)).unwrap_or_default();
+                native_source(&format!("{snippet} {line}"))
+            });
             let (kind, reason) = match model {
                 _ if native.is_some() => native.expect("checked"),
                 Some("commandargs") => ("cli", "the source is a command-line argument; the driver for command-line programs is not built yet"),
@@ -2171,6 +2178,15 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         let response = flow_candidates("tool/Client.java", client, &[("java/log-injection", (2, "connection.getInputStream()"), vec![(2, "connection.getInputStream()")])]).remove(0);
         assert_eq!(response.source.kind, "client");
         assert!(response.undrivable.is_some());
+    }
+
+    #[test]
+    fn a_native_read_marked_at_its_buffer_is_read_by_its_line() {
+        // DCMTK's transport: CodeQL marks the buffer `::read` fills, not the call.
+        let code = "ssize_t DcmTCPConnection::read(void *buf, size_t nbyte)\n{\n  return ::read(getSocket(), (char *)buf, nbyte);\n}\nvoid parse(char *p, size_t length) {\n  char *copy = (char *)malloc(length);\n}\n";
+        let flow = flow_candidates("dcmnet/libsrc/dcmtrans.cc", code, &[("cpp/uncontrolled-allocation-size", (6, "length"), vec![(3, "(char *)buf"), (6, "length")])]).remove(0);
+        assert_eq!(flow.entry.kind, "socket");
+        assert_eq!(flow.source.kind, "socket");
     }
 
     #[test]

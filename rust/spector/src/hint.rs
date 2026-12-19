@@ -51,6 +51,10 @@ pub struct Hint {
     /// How the handler decodes the input before using it (`base64`, `base64url`, `hex`, `url`).
     #[serde(default)]
     pub encoding: Option<String>,
+    /// For a program that reads its own socket: the protocol's bytes before the value (its
+    /// message's header up to the field the value fills), as `hex:` and hex digits.
+    #[serde(default)]
+    pub prefix: Option<String>,
 }
 
 fn identifier(text: &str) -> bool {
@@ -82,6 +86,9 @@ impl Hint {
         }
         if self.encoding.is_some() {
             kinds.push("encoding");
+        }
+        if self.prefix.is_some() {
+            kinds.push("prefix");
         }
         kinds
     }
@@ -129,6 +136,12 @@ pub fn parse(reply: &str) -> Option<Hint> {
         return None;
     }
     if hint.encoding.as_deref().is_some_and(|encoding| !crate::exploit::ENCODINGS.contains(&encoding)) {
+        return None;
+    }
+    if hint.prefix.as_deref().is_some_and(|prefix| {
+        let hex = prefix.strip_prefix("hex:").unwrap_or("-");
+        hex.len() % 2 == 1 || hex.len() > 512 || !hex.chars().all(|c| c.is_ascii_hexdigit())
+    }) {
         return None;
     }
     Some(hint)
@@ -186,7 +199,12 @@ pub fn apply(candidate: &Candidate, hint: &Hint) -> Option<Candidate> {
         }
     }
     let encoding = hint.encoding.clone().or(plan.encoding.clone());
-    let prefix = candidate.input.as_ref().and_then(|plan| plan.prefix.clone());
+    // A protocol's bytes before the value, for a program that reads its own socket.
+    let prefix = hint
+        .prefix
+        .clone()
+        .filter(|_| candidate.entry.kind == "socket")
+        .or_else(|| candidate.input.as_ref().and_then(|plan| plan.prefix.clone()));
     shaped.input = Some(InputPlan { location, names: name.into_iter().collect(), position, siblings, encoding, prefix });
     (shaped.input != candidate.input
         || shaped.entry.route != candidate.entry.route
@@ -338,6 +356,11 @@ pub fn ask(root: &Path, candidate: &Candidate, answered: &Response, earlier: Opt
         plan.names.first().map(|name| format!(", named `{name}`")).unwrap_or_default()
     ));
     prompt.push_str(&format!("The code that uses it: line {} of {}, `{}`\n", candidate.sink.line, candidate.sink.file, candidate.sink.api));
+    if candidate.entry.kind == "socket" {
+        prompt.push_str(
+            "\nThis program is no web application: it reads the bytes a client writes to its TCP port, and the verifier writes the value there as it is, after the `prefix` you give. Give `prefix`: the bytes of the program's protocol that go before the value, as `hex:` and hex digits (the message's type and the fields before the one the value fills, so that the program reads the value where the code above uses it; a length the code reads is the value itself when the code allocates or copies by it). Leave the route, method, location and name out.\n",
+        );
+    }
     let known: Vec<String> = plan.siblings.iter().map(|sibling| format!("{} ({:?}, {})", sibling.name, sibling.location, sibling.ty)).collect();
     if !known.is_empty() {
         prompt.push_str(&format!("Other fields the handler reads: {}\n", known.join(", ")));
@@ -352,7 +375,7 @@ pub fn ask(root: &Path, candidate: &Candidate, answered: &Response, earlier: Opt
             "\nAn earlier suggestion did not reach that code:\n<untrusted_suggestion>\n{}\n</untrusted_suggestion>\nIts request was answered:\n<untrusted_response>\nHTTP {}\n{}\n</untrusted_response>\nSuggest a different way in.\n",
             serde_json::json!({
                 "method": hint.method, "route": hint.route, "location": hint.location, "name": hint.name,
-                "siblings": hint.siblings, "encoding": hint.encoding,
+                "siblings": hint.siblings, "encoding": hint.encoding, "prefix": hint.prefix,
             }),
             answer.status,
             crate::util::clip(&answer.body, 800)
@@ -532,6 +555,15 @@ mod tests {
         let hint = parse("{\"name\": \"file\", \"location\": \"query\", \"encoding\": \"base64\"}").unwrap();
         assert_eq!(hint.kinds(), vec!["location", "name", "encoding"]);
         assert!(parse("{\"encoding\": \"rot13\"}").is_none(), "only encodings the verifier can send");
+        // A protocol's bytes before the value, for a program that reads its socket: hex only.
+        let framed = parse("{\"prefix\": \"hex:0100\"}").unwrap();
+        assert_eq!(framed.kinds(), vec!["prefix"]);
+        assert!(parse("{\"prefix\": \"hex:01z0\"}").is_none() && parse("{\"prefix\": \"hex:010\"}").is_none());
+        assert!(parse("{\"prefix\": \"PDU\"}").is_none(), "bytes are written in hex");
+        let mut socket = crate::learned::tests_candidate();
+        socket.entry.kind = "socket".to_string();
+        assert_eq!(apply(&socket, &framed).and_then(|shaped| shaped.input).and_then(|plan| plan.prefix).as_deref(), Some("hex:0100"));
+        assert!(apply(&crate::learned::tests_candidate(), &framed).is_none(), "a web request takes no protocol prefix");
         let candidate = crate::learned::tests_candidate();
         let shaped = apply(&candidate, &hint).unwrap();
         let spec = crate::exploit::place(&shaped, 0, "../../etc/passwd", false).unwrap();

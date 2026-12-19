@@ -1871,6 +1871,7 @@ fn run_group_steps(
                     siblings: Default::default(),
                     setup: Vec::new(),
                     encoding: None,
+                    prefix: None,
                 };
                 if let Some(shaped) = crate::hint::apply(candidate, &hint) {
                     progress.debug(format!("answered 415: trying the body as {other}"));
