@@ -354,9 +354,14 @@ fn planned_launch(
             // (when it is this program's); then the stack's convention; the model plans only
             // where none fits.
             let book = crate::learned::build_book();
+            // A plan is this program's when the directory it starts in belongs to it (the nearest
+            // manifest above it is the program's): Damn-Vulnerable-RESTaurant starts in `app/`,
+            // its program is the root's `pyproject.toml`.
             let same_program = |plan: &crate::build_agent::BuildPlan| {
                 let workdir = plan.workdir.trim_start_matches("./").trim_end_matches('/');
-                (workdir == "." && program.is_empty()) || workdir == program
+                let workdir = if workdir == "." { "" } else { workdir };
+                let owner = crate::conventions::program_of(root, language, &format!("{}{}spector-start", workdir, if workdir.is_empty() { "" } else { "/" }));
+                owner.as_deref() == Some(program) || workdir == program
             };
             let learned = crate::learned::learned_build(book.as_deref(), language.codeql(), repository, &crate::learned::manifests(root), files)
                 .filter(same_program);

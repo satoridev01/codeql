@@ -1128,6 +1128,9 @@ mod tests {
         write(&flat, "app/main.py", "from config import settings\nfrom fastapi import FastAPI\napp = FastAPI()\n");
         let started = plan(&flat, Language::Python, &["app/main.py".to_string()]).unwrap();
         assert_eq!(started.workdir, "app", "{started:?}");
+        // A plan that starts in `app/` is the root's program (its nearest manifest), so a learned
+        // plan of it is reused for the findings of that program.
+        assert_eq!(program_of(&flat, Language::Python, "app/spector-start").as_deref(), Some(""));
         assert!(started.start.contains("uvicorn main:app"), "{}", started.start);
         // A package imported by its package name starts at the project's directory.
         let packaged = crate::util::temp_dir("spector-conventions-packaged").unwrap();
