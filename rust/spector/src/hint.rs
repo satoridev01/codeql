@@ -399,10 +399,13 @@ pub fn ask(root: &Path, candidate: &Candidate, answered: &Response, earlier: Opt
         handler_text(root, candidate)
     ));
     let reply = fix::ask(&system_prompt(&candidate.sink.file), &prompt, options)?;
-    if candidate.entry.kind == "socket" {
-        return socket_prefix(&reply);
+    let hint = if candidate.entry.kind == "socket" { socket_prefix(&reply) } else { parse(&reply) };
+    if hint.is_none() {
+        // What the model answered, for the reason its shape was not taken (a prefix over the
+        // limit, a route of another shape): DCMTK's three were refused with nothing to say why.
+        eprintln!("[verify] a model's request shape was not usable: {}", crate::util::clip(&reply.replace('\n', " "), 600));
     }
-    parse(&reply)
+    hint
 }
 
 /// A model's protocol prefix for a program that reads its own socket: only its `prefix`, as
