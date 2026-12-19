@@ -144,6 +144,25 @@ pub fn remedy(plan: &BuildPlan, printed: &str) -> Option<BuildPlan> {
     (fixed.fetch != plan.fetch || fixed.build != plan.build).then_some(fixed)
 }
 
+/// A plan that starts a web archive with `java -jar` when it has no main class ("no main manifest
+/// attribute, in /app/dhis-2/dhis-web-server/target/dhis.war"): the archive is deployed in the
+/// stack's Tomcat instead, at its root (10.1 for a Jakarta EE or Spring 6 application, else 9),
+/// with a server base in the program's writable working copy; the plan's fetch and build stay.
+pub fn war_in_tomcat(plan: &BuildPlan, printed: &str) -> Option<BuildPlan> {
+    let at = printed.find("no main manifest attribute, in ")? + "no main manifest attribute, in ".len();
+    let archive: String = printed[at..].chars().take_while(|c| !c.is_whitespace() && *c != '|').collect();
+    if !archive.ends_with(".war") || archive.contains(['\'', '"', '`', '$', ';', '&']) {
+        return None;
+    }
+    let stack = if plan.stack.ends_with("-17") { "java-tomcat-17" } else { "java-tomcat" };
+    let start = format!(
+        "W='{archive}'; if jar tf \"$W\" 2>/dev/null | grep -qE 'WEB-INF/lib/(jakarta[.]|spring-[a-z-]+-6[.])'; then T=$TOMCAT10_HOME; else T=$TOMCAT9_HOME; fi; \
+         B=\"$PWD/.tomcat-base\"; rm -rf \"$B\"; mkdir -p \"$B/logs\" \"$B/temp\" \"$B/work\" \"$B/webapps\"; cp -r \"$T/conf\" \"$B/conf\"; \
+         cp \"$W\" \"$B/webapps/ROOT.war\"; CATALINA_BASE=\"$B\" exec sh \"$T/bin/catalina.sh\" run"
+    );
+    Some(BuildPlan { stack: stack.to_string(), start, ..plan.clone() })
+}
+
 /// The maven-dependency-plugin a plan's `copy` or `unpack` of a single artifact runs with when
 /// the project pins one too old for `-Dartifact`.
 const DEPENDENCY_PLUGIN: &str = "3.6.1";
@@ -395,6 +414,15 @@ mod tests {
         let newer = remedy(&platform, old).unwrap();
         assert!(newer.fetch[0].contains("org.apache.maven.plugins:maven-dependency-plugin:3.6.1:copy -Dartifact="), "{:?}", newer.fetch);
         assert!(remedy(&newer, old).is_none(), "already a version that takes it");
+        // DHIS2's web archive, started with `java -jar`: deployed in the stack's Tomcat.
+        let dhis = "the program exited before it listened: | no main manifest attribute, in /app/dhis-2/dhis-web-server/target/dhis.war | starting";
+        let war = war_in_tomcat(&plan, dhis).unwrap();
+        assert_eq!(war.stack, "java-tomcat");
+        assert!(war.start.contains("W='/app/dhis-2/dhis-web-server/target/dhis.war'") && war.start.contains("catalina.sh\" run"), "{}", war.start);
+        assert_eq!((war.fetch.clone(), war.build.clone()), (plan.fetch.clone(), plan.build.clone()));
+        assert!(war_in_tomcat(&plan, "no main manifest attribute, in /app/target/app.jar").is_none(), "a jar is no web archive");
+        let parsed = std::process::Command::new("sh").arg("-n").arg("-c").arg(&war.start).output().unwrap();
+        assert!(parsed.status.success(), "{}", String::from_utf8_lossy(&parsed.stderr));
     }
 
     #[test]

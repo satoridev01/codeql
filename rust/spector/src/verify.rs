@@ -1258,6 +1258,9 @@ fn run_group_steps(
         let mut started = sandbox.start("original");
         // The remedies tried for this candidate's start that did not start it, for its ledger.
         let mut start_tried: Vec<String> = Vec::new();
+        // A program still waiting for its installation was started again as it is; a web archive
+        // with no main class was deployed in Tomcat.
+        let (mut installer_as_is, mut war_deployed) = (false, false);
         loop {
             while let Err(StageError::Start(raw)) = &started {
                 // What a colored logger wrote, without its escape sequences: they cut paths.
@@ -1349,6 +1352,21 @@ fn run_group_steps(
                         continue;
                     }
                 }
+                if !war_deployed {
+                    if let Some(next) = current_plan.as_ref().and_then(|plan| crate::build_agent::war_in_tomcat(plan, message)) {
+                        war_deployed = true;
+                        start_tried.push("war-in-tomcat".to_string());
+                        eprintln!("[verify] start remedy: the web archive has no main class; deployed in Tomcat: {}", serde_json::to_string(&next).unwrap_or_default());
+                        if let Err(error) = sandbox.replan(&next).and_then(|_| sandbox.build("original")) {
+                            progress.debug(format!("start remedy: the plan with Tomcat did not build: {}", util::clip(error.message(), 400)));
+                            break;
+                        }
+                        notes.push("a web archive with no main class was deployed in Tomcat".to_string());
+                        current_plan = Some(next);
+                        started = sandbox.start("original");
+                        continue;
+                    }
+                }
                 let already: Vec<&str> = in_effect.env.keys().map(String::as_str).collect();
                 let Some((key, value)) = start_remedy_except(message, remedies, &provided, &already) else {
                     // What the built-in remedies do not recognize (a command line of its own, a
@@ -1390,6 +1408,15 @@ fn run_group_steps(
                         }
                     }
                     if current_plan.is_some() {
+                        // A program that still waits for its installation, planned again or not:
+                        // its installer is attacked as it is (the sandbox says why once).
+                        if message.contains("first-run installation") && !installer_as_is {
+                            installer_as_is = true;
+                            start_tried.push("installer-as-is".to_string());
+                            progress.debug("start remedy: the program still waits for its installation; attacking it as it is");
+                            started = sandbox.start("original");
+                            continue;
+                        }
                         // The start model reads a Rust program's entry point and settings code.
                         break;
                     }
