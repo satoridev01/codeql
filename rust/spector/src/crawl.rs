@@ -935,14 +935,23 @@ pub fn shapes(candidate: &Candidate, endpoints: &[Endpoint], limit: usize) -> Ve
         };
         names.sort_by_key(order);
         let mut shaped: Vec<(Candidate, String)> = Vec::new();
+        // A request that changes the program's state (a form posted) is sent only to an input
+        // the finding's own words name: Sisyphus/opencodepro's `POST /htmx/chaos/probability`,
+        // posted while looking for an XSS's route, turned on its fault injection, and the attacks
+        // that followed (two XSS the promoted revision verified) were answered with what it injected.
+        let changes_state = |shape: &Candidate| shape.entry.method.as_deref().is_some_and(|method| !matches!(method, "GET" | "HEAD"));
         if names.is_empty() {
-            shaped.extend(on_path(candidate, plan, endpoint).map(|shape| {
+            shaped.extend(on_path(candidate, plan, endpoint).filter(|shape| !changes_state(shape)).map(|shape| {
                 let name = plan.names.first().cloned().unwrap_or_default();
                 (shape, name)
             }));
         } else {
             for input in names.into_iter().take(MAX_NAMES) {
-                shaped.push((with_input(candidate, plan, endpoint, input), input.name.clone()));
+                let shape = with_input(candidate, plan, endpoint, input);
+                if changes_state(&shape) && order(&input) == 2 {
+                    continue;
+                }
+                shaped.push((shape, input.name.clone()));
             }
         }
         for (shape, input) in shaped {
@@ -1271,5 +1280,21 @@ mod tests {
         assert!(!shaped.iter().any(|shape| shape.input == "mode"), "a hidden field carries no value of the attack");
         let ping = shaped.iter().find(|shape| shape.candidate.entry.route.as_deref() == Some("/tools/ping")).unwrap();
         assert_eq!((ping.input.as_str(), ping.candidate.input.as_ref().unwrap().location), ("target", InputLocation::Query));
+    }
+
+    #[test]
+    fn a_form_that_changes_state_is_posted_only_in_an_input_the_finding_names() {
+        // Sisyphus (zerove/opencodepro): posting `probability` while looking for the route of an
+        // XSS turned on the program's fault injection.
+        let page = parse(
+            r#"<a href="/htmx/dag?sop_id=1">DAG</a><form method="post" action="/htmx/chaos/probability"><input name="probability"></form><form method="post" action="/htmx/sops/run"><input name="sop_id"></form>"#,
+            "/",
+        )
+        .endpoints;
+        let mut xss = finding("xss", "Html", "webui/src/htmx.rs", "render_sop");
+        xss.input.as_mut().unwrap().names = vec!["sop_id".into()];
+        let shaped = shapes(&xss, &page, 12);
+        assert!(!shaped.iter().any(|shape| shape.candidate.entry.route.as_deref() == Some("/htmx/chaos/probability")), "{:?}", shaped.iter().map(|shape| &shape.endpoint).collect::<Vec<_>>());
+        assert!(shaped.iter().any(|shape| shape.candidate.entry.route.as_deref() == Some("/htmx/sops/run")), "a form of the finding's own input is posted");
     }
 }
