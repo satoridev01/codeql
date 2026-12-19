@@ -21,6 +21,9 @@ export SPECTOR_DOWNLOADS=${SPECTOR_DOWNLOADS:-3}
 # The host's container slots: 18, of which 6 for the work a model drives (two of its sandboxes
 # at once: with 2, every model-planned build waited for one, up to 8 minutes).
 export SPECTOR_CONTAINERS=${SPECTOR_CONTAINERS:-18} SPECTOR_AI_CONTAINERS=${SPECTOR_AI_CONTAINERS:-6}
+# A target yields to the online pass: it takes only the lower two thirds of each container pool,
+# and waits its turn apart (a third of the online verification time waited for the targets).
+export SPECTOR_SLOT_PRIORITY=${SPECTOR_SLOT_PRIORITY:-low}
 unset GITHUB_TOKEN GH_TOKEN GITHUB_TOKENS
 cd "$D"
 # TARGET_SYNC=0 keeps a target's results out of Satori (benchmarks of training apps, whose

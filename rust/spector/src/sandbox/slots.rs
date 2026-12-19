@@ -19,6 +19,11 @@
 //! taken is let go before waiting, so no two units each hold part of what the other needs. Units
 //! take slots of a pool in turn (`turn.lock`): one that needs several is not passed over by the
 //! ones that need one.
+//!
+//! A unit of low priority (`SPECTOR_SLOT_PRIORITY=low`: the target passes beside the online one)
+//! takes only the lower slots of the container pools, a third of each kept for the others, and
+//! takes its turn apart (`turn-low.lock`): in one 8-hour online pass, a third of the verification
+//! time waited for slots the targets held, or for a target's turn.
 
 use std::fs::File;
 use std::path::PathBuf;
@@ -88,6 +93,8 @@ impl Sizes {
 pub struct Slots {
     root: PathBuf,
     sizes: Sizes,
+    /// A unit of low priority: the upper third of each container pool is not its own.
+    low: bool,
 }
 
 /// Slots taken: let go of when dropped.
@@ -112,20 +119,35 @@ impl Held {
 
 impl Slots {
     pub fn host() -> Slots {
-        Slots::new(host::dir().join("slots"), Sizes::from_env())
+        let low = std::env::var("SPECTOR_SLOT_PRIORITY").is_ok_and(|value| value.trim().eq_ignore_ascii_case("low"));
+        Slots::with_priority(host::dir().join("slots"), Sizes::from_env(), low)
     }
 
     pub fn new(root: PathBuf, sizes: Sizes) -> Slots {
-        Slots { root, sizes }
+        Slots { root, sizes, low: false }
+    }
+
+    pub fn with_priority(root: PathBuf, sizes: Sizes, low: bool) -> Slots {
+        Slots { root, sizes, low }
     }
 
     pub fn size(&self, pool: Pool) -> usize {
         self.sizes.of(pool)
     }
 
-    /// How many slots a unit of `weight` takes in `pool`: at least one, at most the pool.
+    /// The slots of `pool` this unit may take: all of them, or for a unit of low priority the
+    /// lower ones, a third of a container pool (at least one) kept for the others.
+    pub fn reach(&self, pool: Pool) -> usize {
+        let size = self.sizes.of(pool);
+        if !self.low || pool == Pool::Downloads || size < 2 {
+            return size;
+        }
+        size - (size / 3).max(1)
+    }
+
+    /// How many slots a unit of `weight` takes in `pool`: at least one, at most its reach.
     pub fn clamp(&self, pool: Pool, weight: usize) -> usize {
-        weight.clamp(1, self.sizes.of(pool))
+        weight.clamp(1, self.reach(pool))
     }
 
     /// Takes `weight` slots of `pool` (clamped) when that many are free, else none:
@@ -135,7 +157,7 @@ impl Slots {
         let directory = self.root.join(pool.name());
         let mut files = Vec::new();
         let mut busy = 0;
-        for slot in 0..self.sizes.of(pool) {
+        for slot in 0..self.reach(pool) {
             let file = host::open(&directory.join(format!("{slot}.lock")))?;
             if host::try_lock(&file)? {
                 files.push(file);
@@ -163,7 +185,8 @@ impl Slots {
     /// what is returned then holds none.
     pub fn acquire(&self, pool: Pool, weight: usize) -> Held {
         let mut wait = Wait { pool, size: self.sizes.of(pool), wanted: self.clamp(pool, weight), started: Instant::now(), told: None };
-        let turn = match host::open(&self.root.join(pool.name()).join("turn.lock")) {
+        let turn_name = if self.low && pool != Pool::Downloads { "turn-low.lock" } else { "turn.lock" };
+        let turn = match host::open(&self.root.join(pool.name()).join(turn_name)) {
             Ok(turn) => turn,
             Err(error) => return wait.unusable(error),
         };
@@ -277,6 +300,29 @@ mod tests {
         assert_eq!(Sizes::new(12, 2, 1), Sizes { deterministic: 10, ai: 2, downloads: 1 });
         assert_eq!(Sizes::new(12, 20, 0), Sizes { deterministic: 1, ai: 11, downloads: 1 });
         assert_eq!(Sizes::new(0, 0, 3), Sizes { deterministic: 1, ai: 1, downloads: 3 });
+    }
+
+    #[test]
+    fn a_unit_of_low_priority_leaves_a_third_of_the_pool_and_its_own_turn() {
+        let (slots, root) = slots(Sizes::new(18, 6, 3));
+        let low = Slots::with_priority(root.clone(), Sizes::new(18, 6, 3), true);
+        assert_eq!((low.reach(Pool::Deterministic), low.reach(Pool::Ai), low.reach(Pool::Downloads)), (8, 4, 3));
+        assert_eq!(slots.reach(Pool::Deterministic), 12);
+        // The targets take every slot they may: the online pass still gets its third.
+        let targets = low.try_acquire(Pool::Deterministic, 8).unwrap().unwrap();
+        assert_eq!(low.try_acquire(Pool::Deterministic, 1).unwrap().unwrap_err(), 8, "no slot left within its reach");
+        let online = slots.try_acquire(Pool::Deterministic, 4).unwrap().unwrap();
+        assert_eq!(online.count(), 4);
+        // A unit of low priority asking for more than its reach takes its reach.
+        assert_eq!(low.clamp(Pool::Ai, 6), 4);
+        // A low unit waiting for its turn does not hold the others' turn.
+        let low_turn = host::open(&root.join("deterministic").join("turn-low.lock")).unwrap();
+        assert!(host::try_lock(&low_turn).unwrap());
+        drop(online);
+        let again = slots.acquire(Pool::Deterministic, 2);
+        assert_eq!(again.count(), 2);
+        drop((targets, again, low_turn));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
