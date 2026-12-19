@@ -289,6 +289,27 @@ impl DockerSandbox {
         }
     }
 
+    /// Why a program that answers is not serving yet, when it waits for its first-run
+    /// installation: its root (`root`, the answer it gave) or a context an application server
+    /// deployed it at (OpenMRS at `/openmrs`, whose root is the server's 404) redirects to an
+    /// installation page.
+    fn installation_pending(&mut self, root: Option<&Response>) -> Option<String> {
+        let said = |path: &str, location: String| {
+            format!("the program waits for its first-run installation: it answers `{path}` with a redirect to its installation page `{location}`; plan its unattended installation")
+        };
+        if let Some(location) = root.and_then(|answer| crate::sandbox::installation_redirect(answer.status, answer.header("location"))) {
+            return Some(said("/", location));
+        }
+        for context in crate::sandbox::deployed_contexts(&self.logs()) {
+            let path = format!("{context}/");
+            let answer = self.send(&RequestSpec::get(&path));
+            if let Some(location) = crate::sandbox::installation_redirect(answer.status, answer.header("location")) {
+                return Some(said(&path, location));
+            }
+        }
+        None
+    }
+
     /// The program container's memory: a planned program's working copy (`/app`, a tmpfs of up
     /// to 3g) and the program share it, and HAPI FHIR's copy was killed at the 1g every program
     /// had; a program the adapter builds itself keeps the default.
@@ -2007,10 +2028,8 @@ impl DockerSandbox {
                 if answer.status != 404 {
                     // Serving, but only its installation: planned again, with the installation
                     // done unattended.
-                    if let Some(location) = crate::sandbox::installation_redirect(answer.status, answer.header("location")) {
-                        return Err(StageError::Start(format!(
-                            "the program waits for its first-run installation: it answers `/` with a redirect to its installation page `{location}`; plan its unattended installation"
-                        )));
+                    if let Some(waiting) = self.installation_pending(Some(&answer)) {
+                        return Err(StageError::Start(waiting));
                     }
                     return Ok(());
                 }
@@ -2026,6 +2045,9 @@ impl DockerSandbox {
                     break;
                 }
                 if listening.len() == 1 {
+                    if let Some(waiting) = self.installation_pending(None) {
+                        return Err(StageError::Start(waiting));
+                    }
                     return Ok(());
                 }
                 answering.get_or_insert((*port, self.tls));
@@ -2033,6 +2055,9 @@ impl DockerSandbox {
             if let Some((port, tls)) = answering.filter(|_| !deploying) {
                 self.port = Some(port);
                 self.tls = tls;
+                if let Some(waiting) = self.installation_pending(None) {
+                    return Err(StageError::Start(waiting));
+                }
                 return Ok(());
             }
             // A program driven over its own protocol (syslog, HL7's MLLP, DICOM, a native

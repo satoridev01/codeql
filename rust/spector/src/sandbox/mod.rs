@@ -559,6 +559,32 @@ pub fn installation_redirect(status: u16, location: Option<&str>) -> Option<Stri
     (matches!(status, 301 | 302 | 303 | 307 | 308) && installing).then(|| location.to_string())
 }
 
+/// The context paths an application server says it deployed applications at, other than the
+/// root: Tomcat's archives and directories by their name (`webapps/openmrs.war` at `/openmrs`,
+/// `ROOT` at `/`), WildFly's registered web contexts (`WFLYUT0021: Registered web context:
+/// '/openmrs'`). At most three.
+pub fn deployed_contexts(logs: &str) -> Vec<String> {
+    let mut contexts: Vec<String> = Vec::new();
+    for line in logs.lines() {
+        let named = if let Some(at) = line.find("Deploying web application archive [").or_else(|| line.find("Deploying web application directory [")) {
+            let rest = &line[at..];
+            let inside = rest.split_once('[').and_then(|(_, after)| after.split_once(']')).map(|(path, _)| path).unwrap_or_default();
+            let name = inside.rsplit(['/', '\\']).next().unwrap_or_default().trim_end_matches(".war");
+            (!name.is_empty() && name != "ROOT").then(|| format!("/{}", name.replace('#', "/")))
+        } else if let Some(at) = line.find("Registered web context: '") {
+            let rest = &line[at + "Registered web context: '".len()..];
+            rest.split('\'').next().filter(|context| context.starts_with('/') && *context != "/").map(str::to_string)
+        } else {
+            None
+        };
+        if let Some(context) = named.filter(|context| context.len() <= 80 && !contexts.contains(context)) {
+            contexts.push(context);
+        }
+    }
+    contexts.truncate(3);
+    contexts
+}
+
 /// Whether an application server's output says a deployment ended, deployed or not: what ends
 /// `still_deploying`, read from the end of the output when its start has scrolled out.
 pub fn deployment_ended(logs: &str) -> bool {
@@ -749,6 +775,10 @@ mod tests {
         assert!(installation_redirect(302, Some("/setup")).is_none(), "a first account's sign-up is the sign-in's");
         assert!(installation_redirect(302, Some("/login?next=/install")).is_none(), "only the path counts");
         assert!(installation_redirect(200, Some("/initialsetup")).is_none());
+        let tomcat = "INFO [main] org.apache.catalina.startup.HostConfig.deployWAR Deploying web application archive [/app/tomcat/webapps/openmrs.war]\nINFO [main] Deploying web application directory [/app/tomcat/webapps/ROOT]\n";
+        assert_eq!(deployed_contexts(tomcat), vec!["/openmrs".to_string()]);
+        assert_eq!(deployed_contexts("INFO [org.wildfly.extension.undertow] WFLYUT0021: Registered web context: '/dhis' for server 'default-server'\n"), vec!["/dhis".to_string()]);
+        assert!(deployed_contexts("WFLYUT0021: Registered web context: '/' for server").is_empty());
     }
 
     #[test]
