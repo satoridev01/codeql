@@ -140,7 +140,7 @@ pub fn parse(reply: &str) -> Option<Hint> {
     }
     if hint.prefix.as_deref().is_some_and(|prefix| {
         let hex = prefix.strip_prefix("hex:").unwrap_or("-");
-        hex.len() % 2 == 1 || hex.len() > 512 || !hex.chars().all(|c| c.is_ascii_hexdigit())
+        hex.len() % 2 == 1 || hex.len() > 4096 || !hex.chars().all(|c| c.is_ascii_hexdigit())
     }) {
         return None;
     }
@@ -358,8 +358,13 @@ pub fn ask(root: &Path, candidate: &Candidate, answered: &Response, earlier: Opt
     prompt.push_str(&format!("The code that uses it: line {} of {}, `{}`\n", candidate.sink.line, candidate.sink.file, candidate.sink.api));
     if candidate.entry.kind == "socket" {
         prompt.push_str(
-            "\nThis program is no web application: it reads the bytes a client writes to its TCP port, and the verifier writes the value there as it is, after the `prefix` you give. Give `prefix`: the bytes of the program's protocol that go before the value, as `hex:` and hex digits (the message's type and the fields before the one the value fills, so that the program reads the value where the code above uses it; a length the code reads is the value itself when the code allocates or copies by it). Leave the route, method, location and name out.\n",
+            "\nThis program is no web application: it reads the bytes a client writes to its TCP port, and the verifier writes the value there as it is, after the `prefix` you give. Give `prefix`: the bytes of the program's protocol that go before the value, as `hex:` and hex digits (at most 2048 bytes): the message's type and the fields before the one the value fills, so that the program reads the value where the code above uses it. Leave the route, method, location and name out.\n",
         );
+        if crate::exploit::family_of(candidate).is_ok_and(|family| family == crate::classes::Family::Allocation) {
+            prompt.push_str(
+                "The value is the size the code allocates by: the verifier writes it as 4 or 8 bytes, in the network's order, right after your prefix. So the prefix ends where that length field starts: it is every byte before the length field the code reads, and neither that field nor anything after it (for a message of a type byte, a reserved byte and a 4-byte length, the prefix is the type and the reserved byte, `hex:0100`; for a length inside a later item, the message's bytes up to that item's length field, with the earlier lengths covering what follows).\n",
+            );
+        }
     }
     let known: Vec<String> = plan.siblings.iter().map(|sibling| format!("{} ({:?}, {})", sibling.name, sibling.location, sibling.ty)).collect();
     if !known.is_empty() {
