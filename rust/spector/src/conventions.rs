@@ -781,7 +781,7 @@ pub fn route(root: &Path, file: &str, line: usize) -> Option<(String, String)> {
         "py" => python_route(root, file, &lines, index).or_else(|| route_files::django(root, file, &lines, index)),
         // A NestJS controller's handler, else a registration (Express, Koa, Hono, Fastify).
         "js" | "mjs" | "cjs" | "ts" | "mts" => route_files::nest(root, file, index).unwrap_or_else(|| express_route(root, file, &lines, index)),
-        "java" | "kt" => spring_route(root, &lines, index),
+        "java" | "kt" => spring_route(root, &lines, index).or_else(|| jaxrs_route(root, &lines, index)),
         "rb" => sinatra_route(&lines, index).or_else(|| route_files::rails(root, file, &lines, index)),
         "cs" => aspnet_route(root, file, &lines, index),
         _ => None,
@@ -918,6 +918,129 @@ fn spring_route(root: &Path, lines: &[&str], index: usize) -> Option<(String, St
         })
         .unwrap_or_default();
     Some((method.unwrap_or("GET").to_string(), join_route(&join_route(&context, &class_prefix), &path)))
+}
+
+/// The HTTP methods JAX-RS names as annotations of a resource method.
+const JAXRS_VERBS: &[&str] = &["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"];
+
+/// A JAX-RS resource method's route (Jakarta EE and Java EE: WildFly, Payara, TomEE, Jersey,
+/// RESTEasy, Quarkus): its verb annotation (`@GET`) and its `@Path` under the class's `@Path`,
+/// under the application's `@ApplicationPath` (or the JAX-RS servlet's mapping in `web.xml`),
+/// under the deployment's context root (`jboss-web.xml`). A template's regular expression
+/// (`{id: [0-9]+}`) is left out of the placeholder.
+fn jaxrs_route(root: &Path, lines: &[&str], index: usize) -> Option<(String, String)> {
+    let word_at = |at: usize| -> Option<String> {
+        let rest = lines[at].trim().strip_prefix('@')?;
+        let word: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.').collect();
+        Some(word.rsplit('.').next().unwrap_or_default().to_string())
+    };
+    let path_at = |at: usize| -> Option<Result<String, ()>> {
+        (word_at(at)? == "Path").then_some(())?;
+        let (text, _) = annotation(lines, at)?;
+        Some(annotation_path(annotation_arguments(&text), &["value"]).map(Option::unwrap_or_default))
+    };
+    // The method's verb: the nearest above the line.
+    let (verb_line, verb) = (0..=index).rev().take(120).find_map(|at| {
+        let word = word_at(at)?;
+        JAXRS_VERBS.iter().find(|verb| **verb == word).map(|verb| (at, *verb))
+    })?;
+    // Its `@Path`, among the annotations around the verb (above it, or below it before the
+    // signature).
+    let mut method_path = String::new();
+    let mut at = verb_line;
+    while at > 0 && lines[at - 1].trim_start().starts_with('@') {
+        at -= 1;
+    }
+    for line in at..lines.len().min(verb_line + 12) {
+        let trimmed = lines[line].trim_start();
+        if !trimmed.starts_with('@') && !trimmed.is_empty() && line > verb_line {
+            break;
+        }
+        if let Some(path) = path_at(line) {
+            method_path = path.ok()?;
+            break;
+        }
+    }
+    // The class's `@Path`.
+    let class = (0..verb_line).rev().find(|line| lines[*line].contains(" class ") || lines[*line].trim_start().starts_with("class "))?;
+    let class_path = annotations_above(lines, class, '@').into_iter().find_map(|(line, _)| path_at(line)).unwrap_or(Ok(String::new())).ok()?;
+    let (application, context) = jaxrs_prefixes(root);
+    let route = join_route(&join_route(&join_route(&context, &application), &class_path), &method_path);
+    Some((verb.to_string(), strip_template_patterns(&route)))
+}
+
+/// `{id: [0-9]+}` → `{id}`: the placeholder without the template's regular expression.
+fn strip_template_patterns(route: &str) -> String {
+    route
+        .split('/')
+        .map(|segment| match (segment.strip_prefix('{'), segment.contains(':')) {
+            (Some(inner), true) if segment.ends_with('}') => format!("{{{}}}", inner.split(':').next().unwrap_or_default().trim()),
+            _ => segment.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The prefixes every JAX-RS route of a repository takes: the application's path (an
+/// `Application` subclass's `@ApplicationPath`, else the JAX-RS servlet's mapping in `web.xml`)
+/// and the deployment's context root (`jboss-web.xml`'s `<context-root>`).
+fn jaxrs_prefixes(root: &Path) -> (String, String) {
+    static KNOWN: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, (String, String)>>> = std::sync::OnceLock::new();
+    let known = KNOWN.get_or_init(Default::default);
+    if let Some(found) = known.lock().ok().and_then(|known| known.get(root).cloned()) {
+        return found;
+    }
+    let mut application = String::new();
+    let mut context = String::new();
+    let mut pending = vec![(root.to_path_buf(), 0usize)];
+    let mut read = 0usize;
+    while let Some((directory, depth)) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if depth < 12 && !name.starts_with('.') && !["target", "node_modules", "build", "test", "tests"].contains(&name.as_str()) {
+                    pending.push((path, depth + 1));
+                }
+                continue;
+            }
+            if read > 4000 {
+                break;
+            }
+            if name.ends_with(".java") || name.ends_with(".kt") {
+                read += 1;
+                if application.is_empty() {
+                    let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                    if let Some(rest) = text.split("@ApplicationPath").nth(1) {
+                        application = first_literal(rest).unwrap_or_default();
+                    }
+                }
+            } else if name == "jboss-web.xml" && context.is_empty() {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                context = xml_value(&text, "context-root").unwrap_or_default();
+            } else if name == "web.xml" && application.is_empty() {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let jaxrs = ["javax.ws.rs.core.Application", "jakarta.ws.rs.core.Application", "jersey", "resteasy", "HttpServletDispatcher"];
+                if jaxrs.iter().any(|marker| text.contains(marker)) {
+                    if let Some(pattern) = xml_value(&text, "url-pattern") {
+                        application = pattern.trim_end_matches("/*").to_string();
+                    }
+                }
+            }
+        }
+    }
+    let found = (application, context);
+    if let Ok(mut known) = known.lock() {
+        known.insert(root.to_path_buf(), found.clone());
+    }
+    found
+}
+
+/// The text of the first `<name>…</name>` element.
+fn xml_value(text: &str, name: &str) -> Option<String> {
+    let start = text.find(&format!("<{name}>"))? + name.len() + 2;
+    let end = text[start..].find(&format!("</{name}>"))? + start;
+    Some(text[start..end].trim().to_string()).filter(|value| !value.is_empty())
 }
 
 fn sinatra_route(lines: &[&str], index: usize) -> Option<(String, String)> {
@@ -1065,6 +1188,23 @@ fn conventional_pattern(root: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_jaxrs_resource_method_is_routed_under_its_class_application_and_context() {
+        let root = crate::util::temp_dir("spector-jaxrs").unwrap();
+        let write = |path: &str, text: &str| {
+            std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            std::fs::write(root.join(path), text).unwrap();
+        };
+        write("src/main/java/org/example/RestApp.java", "@ApplicationPath(\"/rs\")\npublic class RestApp extends Application {}\n");
+        write("src/main/webapp/WEB-INF/jboss-web.xml", "<jboss-web>\n  <context-root>/archive</context-root>\n</jboss-web>\n");
+        let resource = "package org.example;\n\n@Path(\"/studies\")\n@RequestScoped\npublic class StudyResource {\n\n    @GET\n    @Path(\"/{study: [0-9.]+}/series\")\n    @Produces(\"application/json\")\n    public Response series(@PathParam(\"study\") String study, @QueryParam(\"q\") String q) {\n        return search(study, q);\n    }\n\n    @POST\n    public Response store(InputStream body) {\n        return save(body);\n    }\n}\n";
+        write("src/main/java/org/example/StudyResource.java", resource);
+        let file = "src/main/java/org/example/StudyResource.java";
+        assert_eq!(route(&root, file, 11), Some(("GET".to_string(), "/archive/rs/studies/{study}/series".to_string())));
+        assert_eq!(route(&root, file, 16), Some(("POST".to_string(), "/archive/rs/studies".to_string())), "a method without its own @Path");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn write(root: &Path, file: &str, text: &str) {
         let path = root.join(file);

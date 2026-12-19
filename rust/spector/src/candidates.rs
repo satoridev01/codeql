@@ -944,6 +944,12 @@ fn spring_parameter(annotation: &str) -> Option<(InputLocation, Option<String>)>
         "PathVariable" => InputLocation::Path,
         "RequestHeader" => InputLocation::Header,
         "CookieValue" => InputLocation::Cookie,
+        // JAX-RS (Jakarta EE, Java EE): the same places under their own names.
+        "QueryParam" => InputLocation::Query,
+        "PathParam" => InputLocation::Path,
+        "FormParam" => InputLocation::Form,
+        "HeaderParam" => InputLocation::Header,
+        "CookieParam" => InputLocation::Cookie,
         _ => return None,
     };
     let named = annotation[name.len()..]
@@ -2035,6 +2041,9 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         assert_eq!(spring_parameter("@RequestParam(\"q\") String "), Some((InputLocation::Query, Some("q".to_string()))));
         assert_eq!(spring_parameter("@PathVariable Long "), Some((InputLocation::Path, None)));
         assert_eq!(spring_parameter("@Valid "), None);
+        assert_eq!(spring_parameter("@QueryParam(\"patientId\") String "), Some((InputLocation::Query, Some("patientId".to_string()))));
+        assert_eq!(spring_parameter("@PathParam(\"study\") String "), Some((InputLocation::Path, Some("study".to_string()))));
+        assert_eq!(spring_parameter("@FormParam(\"file\") InputStream "), Some((InputLocation::Form, Some("file".to_string()))));
         // vulnerable-java-application: CodeQL's source starts at the annotation (column 44).
         let line = "  public ResponseEntity<String> testDomain(@RequestBody DomainTestRequest request) {";
         let at = line.find("@RequestBody").unwrap();
