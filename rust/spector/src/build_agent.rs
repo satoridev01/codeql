@@ -233,7 +233,18 @@ fn declined(plan: &BuildPlan) -> bool {
 
 /// The plan, when its every part is of the shape the sandbox runs.
 pub fn parse(reply: &str) -> Option<BuildPlan> {
-    let mut plan: BuildPlan = crate::util::last_json(reply)?;
+    checked(reply).ok()
+}
+
+/// The commands a plan's fetch and its build may each have: OpenELIS's installs three of its
+/// submodules before its own package and its server.
+const MAX_STEPS: usize = 12;
+
+/// A model's plan as the sandbox would run it, or why it would not: the reason goes to the log,
+/// where "not usable" alone left OpenELIS's 36 findings unexplained.
+pub fn checked(reply: &str) -> Result<BuildPlan, String> {
+    let mut plan: BuildPlan = crate::util::last_json(reply)
+        .ok_or("no JSON object of a plan's fields alone (`stack`, `fetch`, `build`, `start`, `env`, `workdir`) in the reply")?;
     plan.env.retain(|name, value| {
         !name.is_empty()
             && name.len() <= 64
@@ -245,15 +256,23 @@ pub fn parse(reply: &str) -> Option<BuildPlan> {
             && !value.chars().any(char::is_control)
     });
     let workdir = plan.relative_workdir();
-    let accepted = plan.image().is_some()
-        && plan.fetch.len() <= 8
-        && plan.build.len() <= 8
-        && plan.fetch.iter().chain(&plan.build).chain(std::iter::once(&plan.start)).all(|command| plain(command, MAX_COMMAND))
-        && !plan.fetch.iter().chain(&plan.build).chain(std::iter::once(&plan.start)).any(|command| command.contains("sudo "))
-        && !plan.workdir.contains("..")
-        && !workdir.starts_with('/')
-        && workdir.len() <= 200;
-    accepted.then_some(plan)
+    let commands = || plan.fetch.iter().chain(&plan.build).chain(std::iter::once(&plan.start));
+    if plan.image().is_none() {
+        return Err(format!("the stack `{}` is none of those listed", crate::util::clip(&plan.stack, 40)));
+    }
+    if plan.fetch.len() > MAX_STEPS || plan.build.len() > MAX_STEPS {
+        return Err(format!("{} fetch and {} build commands, over {MAX_STEPS} each", plan.fetch.len(), plan.build.len()));
+    }
+    if let Some(command) = commands().find(|command| !plain(command, MAX_COMMAND)) {
+        return Err(format!("a command is empty, over {MAX_COMMAND} characters or spans lines: `{}`", crate::util::clip(command, 80)));
+    }
+    if commands().any(|command| command.contains("sudo ")) {
+        return Err("a command uses sudo".to_string());
+    }
+    if plan.workdir.contains("..") || workdir.starts_with('/') || workdir.len() > 200 {
+        return Err(format!("the working directory `{}` is not inside the repository", crate::util::clip(&plan.workdir, 60)));
+    }
+    Ok(plan)
 }
 
 /// What the model reads: the tree's first levels, and the files that say how the program is
@@ -362,7 +381,8 @@ pub fn plan(root: &Path, earlier: Option<(&BuildPlan, &str)>, files: &[String], 
         return None;
     }
     if plan.is_none() {
-        eprintln!("[verify] the build agent's plan was not usable: {}", crate::util::clip(&reply.replace('\n', " "), 400));
+        let why = checked(&reply).err().unwrap_or_default();
+        eprintln!("[verify] the build agent's plan was not usable ({why}): {}", crate::util::clip(&reply.replace('\n', " "), 400));
     }
     plan
 }
@@ -440,6 +460,13 @@ mod tests {
         assert!(parse("{\"stack\": \"node\", \"start\": \"sudo node s.js\"}").is_none());
         assert!(parse("{\"stack\": \"node\", \"start\": \"node s.js\", \"workdir\": \"../etc\"}").is_none());
         assert!(parse("{\"stack\": \"node\", \"start\": \"node s.js\", \"oracle\": \"x\"}").is_none(), "unknown fields are refused");
+        // Why a plan is refused, for the log.
+        assert!(checked("{\"stack\": \"alpine-anything\", \"start\": \"sh\"}").unwrap_err().contains("none of those listed"));
+        let thirteen: Vec<String> = (0..13).map(|step| format!("\"echo {step}\"")).collect();
+        let long = format!("{{\"stack\": \"node\", \"fetch\": [{}], \"start\": \"node s.js\"}}", thirteen.join(", "));
+        assert!(checked(&long).unwrap_err().contains("over 12"));
+        let twelve = format!("{{\"stack\": \"node\", \"fetch\": [{}], \"start\": \"node s.js\"}}", thirteen[..12].join(", "));
+        assert!(checked(&twelve).is_ok(), "OpenELIS's submodule installs, its package and its server fit");
         let corrected = parse("{\"stack\": \"node\", \"start\": \"node a.js\"}  Wait — the path {is} wrong.\n{\"stack\": \"node\", \"start\": \"node b.js\"}").unwrap();
         assert_eq!(corrected.start, "node b.js", "the last plan of a reply is the answer");
         let refusal = parse("{\"stack\": \"python\", \"start\": \"echo 'this attack tool is not suitable'; exit 1\"}").unwrap();
