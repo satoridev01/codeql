@@ -215,23 +215,30 @@ if [ -n "$top" ]; then
   if [ ! -f "$B/build.ninja" ] && [ ! -f "$B/Makefile" ]; then
     say "cmake in $dir"
     # A configuration that stops on an option of its own says which to set ("Please set the
-    # ALLOW_DOWNLOADS option to ON", "use -DUSE_SYSTEM_X=OFF"): it is set; three rounds at most.
-    EXTRA=""
-    for round in 1 2 3; do
+    # ALLOW_DOWNLOADS option to ON", "use -DUSE_SYSTEM_X=OFF"): it is set, three times at most.
+    EXTRA=""; hints=0; retries=0
+    while :; do
       if cmake -S "$dir" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=OFF $EXTRA > "$B/configure.log" 2>&1; then break; fi
       # A download that timed out or could not connect, on a slow or shared link: configured
-      # again, what was downloaded kept.
-      if [ "$round" -lt 3 ] && grep -qE "Timeout was reached|failed download|Could not resolve host|Couldn.t connect|Connection reset" "$B/configure.log"; then
-        say "a download failed; configuring again"; continue
+      # again, what was downloaded kept (each round gets further), five times at most.
+      downloads=0; grep -qE "Timeout was reached|failed download|Could not resolve host|Couldn.t connect|Connection reset" "$B/configure.log" && downloads=1
+      if [ "$downloads" = 1 ] && [ "$retries" -lt 5 ]; then
+        retries=$((retries + 1)); say "a download failed; configuring again ($retries)"; continue
       fi
       # CMake wraps its messages: the lines are joined before the hint is read.
       hint=$(tr "\\n" " " < "$B/configure.log" | tr -s " " | grep -oE "set the [A-Za-z0-9_]+ option to (ON|OFF)|-D[A-Z][A-Za-z0-9_]+=(ON|OFF)" | head -n 1 | sed -E "s/^set the ([A-Za-z0-9_]+) option to (ON|OFF)$/-D\\1=\\2/")
-      if [ -z "$hint" ] || echo " $EXTRA " | grep -qF " $hint "; then
+      if [ -n "$hint" ] && [ "$hints" -lt 3 ] && ! echo " $EXTRA " | grep -qF " $hint "; then
+        hints=$((hints + 1)); say "configuring again with $hint"; EXTRA="$EXTRA $hint"; rm -rf "$B"; mkdir -p "$B"; continue
+      fi
+      # Ninja's generator itself may be what failed: Makefiles once, with what was set (not
+      # for downloads, which it would only repeat).
+      if [ "$downloads" = 0 ]; then
         rm -rf "$B"; mkdir -p "$B"
         cmake -S "$dir" -B "$B" -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=OFF $EXTRA > "$B/configure.log" 2>&1 || tail -n 30 "$B/configure.log" >&2
-        break
+      else
+        tail -n 30 "$B/configure.log" >&2
       fi
-      say "configuring again with $hint"; EXTRA="$EXTRA $hint"; rm -rf "$B"; mkdir -p "$B"
+      break
     done
   fi
   [ "$ONLY_CONFIGURE" = 1 ] && exit 0
