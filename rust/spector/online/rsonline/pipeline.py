@@ -726,7 +726,8 @@ class Pipeline:
     # -- static -----------------------------------------------------------------------
     def sarif_cache(self, job: Job) -> Optional[Path]:
         """Where CodeQL's log of a repository is kept for the next pass: one file per repository
-        revision and version of the query packs (the directory the `packs` link points to). A
+        revision, version of the query packs (the directory the `packs` link points to) and
+        revision of the adapter. A
         named repository is analyzed again on every revision of the adapter; a discovered one
         that a pass analyzed and did not verify before it ended is taken up again by the next
         (344 of 471 analyzed with drivable findings in one 8-hour pass), which then does not
@@ -736,7 +737,9 @@ class Pipeline:
         packs = os.path.basename(os.path.realpath(self.options.packs))
         if not packs:
             return None
-        key = hashlib.sha256(("%s\0%s\0%s" % (job.name.casefold(), job.revision, packs)).encode("utf-8")).hexdigest()[:20]
+        # The adapter's revision too: its embedded model rows (a framework's sources), its C and C++
+        # toolchain and native build change what CodeQL reports for the same checkout and packs.
+        key = hashlib.sha256(("%s\0%s\0%s\0%s" % (job.name.casefold(), job.revision, packs, self.build)).encode("utf-8")).hexdigest()[:20]
         directory = self.store.path("sarif-cache")
         directory.mkdir(parents=True, exist_ok=True)
         return directory / ("%s-%s.sarif" % (job.slug, key))
@@ -797,7 +800,12 @@ class Pipeline:
                             stop=self.hard_stop, on_stderr_line=self._progress_lines(job, waits), paused=waits.seconds)
         if cached is not None and not reused:
             partial = Path(str(cached) + ".partial")
-            if finished.ok and partial.is_file():
+            # An analysis of a native build that did not complete is not kept: a later toolchain
+            # may build what this one could not.
+            written = util.read_json(job.candidates_path) if finished.ok else None
+            incomplete_build = isinstance(written, dict) and any(
+                isinstance(note, str) and note.startswith("the native build did not complete") for note in written.get("notes") or [])
+            if finished.ok and partial.is_file() and not incomplete_build:
                 os.replace(str(partial), str(cached))
             elif partial.exists():
                 partial.unlink()
