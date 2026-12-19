@@ -451,23 +451,7 @@ fn candidate(
             let decorated = decorated.or_else(|| {
                 java.then(|| {
                     let line = sources.line(&step.location)?;
-                    let before = &line[..sarif::utf16_offset(&line, step.location.col)];
-                    // Every annotation of the parameter (`@Valid @RequestBody X request`), back to the
-                    // `(` or `,` that opens it, outside an annotation's own parentheses.
-                    let mut depth = 0i32;
-                    let mut start = 0;
-                    for (at, character) in before.char_indices().rev() {
-                        match character {
-                            ')' => depth += 1,
-                            '(' if depth > 0 => depth -= 1,
-                            '(' | ',' if depth == 0 => {
-                                start = at + 1;
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-                    let parameter = &before[start..];
+                    let parameter = parameter_at(&line, sarif::utf16_offset(&line, step.location.col));
                     parameter.match_indices('@').find_map(|(at, _)| spring_parameter(&parameter[at..]))
                 })
                 .flatten()
@@ -888,6 +872,41 @@ fn nest_parameter(decorator: &str) -> Option<(InputLocation, Option<String>)> {
         .filter(|name| !name.is_empty() && name.len() <= 60 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
         .map(str::to_string);
     Some((location, named))
+}
+
+/// The parameter of a method's declaration that `line`'s byte `at` falls in, with every
+/// annotation it carries (`@Valid @RequestBody X request`): back to the `(` or `,` that opens
+/// it and forward to the `,` or `)` that closes it, outside an annotation's own parentheses.
+/// CodeQL's source of a `@RequestBody DomainTestRequest request` starts at the annotation.
+fn parameter_at(line: &str, at: usize) -> &str {
+    let at = at.min(line.len());
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (index, character) in line[..at].char_indices().rev() {
+        match character {
+            ')' => depth += 1,
+            '(' if depth > 0 => depth -= 1,
+            '(' | ',' if depth == 0 => {
+                start = index + 1;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let mut depth = 0i32;
+    let mut end = line.len();
+    for (index, character) in line[at..].char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            ')' | ',' if depth == 0 => {
+                end = at + index;
+                break;
+            }
+            _ => {}
+        }
+    }
+    &line[start..end]
 }
 
 /// Where a Spring handler parameter's annotation puts its input, and the name it gives:
@@ -1993,6 +2012,14 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         assert_eq!(spring_parameter("@RequestParam(\"q\") String "), Some((InputLocation::Query, Some("q".to_string()))));
         assert_eq!(spring_parameter("@PathVariable Long "), Some((InputLocation::Path, None)));
         assert_eq!(spring_parameter("@Valid "), None);
+        // vulnerable-java-application: CodeQL's source starts at the annotation (column 44).
+        let line = "  public ResponseEntity<String> testDomain(@RequestBody DomainTestRequest request) {";
+        let at = line.find("@RequestBody").unwrap();
+        assert_eq!(parameter_at(line, at), "@RequestBody DomainTestRequest request");
+        assert_eq!(parameter_at(line, line.find("request)").unwrap()), "@RequestBody DomainTestRequest request");
+        let two = "f(@Valid @RequestBody(required = true) Body body, @RequestParam(\"q\") String q)";
+        assert_eq!(parameter_at(two, two.find("body,").unwrap()), "@Valid @RequestBody(required = true) Body body");
+        assert_eq!(parameter_at(two, two.rfind('q').unwrap()), " @RequestParam(\"q\") String q");
         assert_eq!(nest_parameter("@Param('id', ParseIntPipe)"), Some((InputLocation::Path, Some("id".to_string()))));
         assert_eq!(nest_parameter("@Body()"), Some((InputLocation::Json, None)));
         assert_eq!(nest_parameter("@Headers('x-token')"), Some((InputLocation::Header, Some("x-token".to_string()))));
