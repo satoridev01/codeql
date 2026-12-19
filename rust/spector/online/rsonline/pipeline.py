@@ -149,6 +149,8 @@ class Options:
     analyze_uncontactable: bool = False
     analyze_reported: bool = False
     verify_intentionally_vulnerable: bool = False
+    #: A model plans each program's build before a learned plan or a convention (`--plan-by-model`).
+    plan_by_model: bool = False
     packs: Optional[str] = None
     min_free_gb: float = 40.0
     run_minutes: Optional[float] = None
@@ -867,6 +869,8 @@ class Pipeline:
                 "--max-candidates", str(options.max_candidates), "--build-timeout", str(options.build_timeout),
                 "--start-timeout", str(options.start_timeout), "--format", "json", "--output", str(report),
                 "--min-severity", options.min_severity]
+        if options.plan_by_model:
+            argv.append("--plan-by-model")
         if options.verify_intentionally_vulnerable:
             # A training repository is one app per lab (pygoat's `dockerized_labs/*`): every lab
             # a finding is in is built, not the first three.

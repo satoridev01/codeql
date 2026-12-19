@@ -68,6 +68,8 @@ def parser() -> argparse.ArgumentParser:
     found.add_argument("--analyze-uncontactable", action="store_true", help="also analyze repositories whose maintainers publish no contact channel")
     found.add_argument("--analyze-reported", action="store_true", help="also analyze repositories Satori already holds an issue or advisory for")
     found.add_argument("--verify-intentionally-vulnerable", action="store_true", help="also analyze training applications and CTFs")
+    found.add_argument("--plan-by-model", action="store_true",
+                       help="a model plans each program's build first, before learned plans and conventions (a first pass)")
 
     lanes = p.add_argument_group("capacity")
     lanes.add_argument("--parallel-static", type=int, default=slots["static"], help="CodeQL scans at once (default %(default)s)")
@@ -160,6 +162,7 @@ def options_from(args: argparse.Namespace) -> Options:
         review_timeout=args.peer_review_timeout, satori_sync=args.satori_sync, satori_profile=args.satori_profile,
         satori_cli=args.satori_cli, analyze_uncontactable=args.analyze_uncontactable,
         analyze_reported=args.analyze_reported, verify_intentionally_vulnerable=args.verify_intentionally_vulnerable,
+        plan_by_model=args.plan_by_model,
         packs=str(Path(args.packs).expanduser().absolute()) if args.packs else None, min_free_gb=args.min_free_gb,
         run_minutes=args.run_minutes, drain_minutes=args.run_drain_minutes, skip_preflight=args.skip_preflight)
 

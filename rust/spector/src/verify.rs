@@ -47,6 +47,9 @@ pub struct VerifyOptions {
     pub max_candidates: usize,
     /// Programs of one repository planned, built and started, in their findings' rank.
     pub max_programs: usize,
+    /// A model plans each program's build first, before an earlier run's plan or a stack's
+    /// convention (`--plan-by-model`): a first pass over repositories no convention was made for.
+    pub plan_by_model: bool,
     /// Verify only these fingerprints (in this order of priority).
     pub only: Vec<String>,
     pub until_first: bool,
@@ -366,9 +369,11 @@ fn planned_launch(
                 let owner = crate::conventions::program_of(root, language, &format!("{}{}spector-start", workdir, if workdir.is_empty() { "" } else { "/" }));
                 owner.as_deref() == Some(program) || workdir == program
             };
+            let model_first = options.plan_by_model && options.fix.as_ref().is_some_and(|fix| fix.llm);
             let learned = crate::learned::learned_build(book.as_deref(), language.codeql(), repository, &crate::learned::manifests(root), files)
-                .filter(same_program);
-            let plan = match learned.or_else(|| crate::conventions::plan(root, language, files)) {
+                .filter(same_program)
+                .filter(|_| !model_first);
+            let plan = match learned.or_else(|| (!model_first).then(|| crate::conventions::plan(root, language, files)).flatten()) {
                 Some(plan) => {
                     let how = if plan.learned { "as an earlier run started this repository's program" } else { "by convention" };
                     eprintln!("[verify] planned {how}: {}", serde_json::to_string(&plan).unwrap_or_default());
@@ -3959,6 +3964,7 @@ mod tests {
             strict: true,
             max_candidates,
             max_programs: MAX_PROGRAMS,
+            plan_by_model: false,
             only: Vec::new(),
             until_first: false,
             fix: None,

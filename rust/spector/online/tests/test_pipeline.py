@@ -42,6 +42,9 @@ class VerifyArgvTest(unittest.TestCase):
         self.assertNotIn("--reserve-until", argv)
         self.assertIn("--max-candidates", argv)
         self.assertNotIn("--max-programs", argv)
+        self.assertNotIn("--plan-by-model", argv)
+        _, planned = self.argv("--plan-by-model")
+        self.assertIn("--plan-by-model", planned)
 
     def test_a_training_repository_builds_every_lab_its_findings_are_in(self):
         _, argv = self.argv("--verify-intentionally-vulnerable")

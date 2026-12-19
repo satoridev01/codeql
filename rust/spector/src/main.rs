@@ -202,6 +202,10 @@ struct VerifyArgs {
     /// are one each)
     #[arg(long, default_value_t = crate::verify::MAX_PROGRAMS)]
     max_programs: usize,
+    /// A model plans each program's build first, before an earlier run's plan or a stack's
+    /// convention (a first pass over repositories of stacks without conventions)
+    #[arg(long)]
+    plan_by_model: bool,
     /// Verify only this finding (repeatable; the order is the priority)
     #[arg(long = "verify-fingerprint")]
     fingerprints: Vec<String>,
@@ -459,6 +463,7 @@ fn verify_options(args: &VerifyArgs, strict: bool) -> VerifyOptions {
         strict,
         max_candidates: args.max_candidates.max(1),
         max_programs: args.max_programs.max(1),
+        plan_by_model: args.plan_by_model,
         only: args.fingerprints.clone(),
         until_first: args.verify_until_first,
         fix,
@@ -640,6 +645,7 @@ fn replay(args: ReplayArgs) -> Result<u8> {
         strict: true,
         max_candidates: 1,
         max_programs: crate::verify::MAX_PROGRAMS,
+        plan_by_model: false,
         only: vec![args.fingerprint.clone()],
         until_first: false,
         fix: store.as_ref().map(|store| fix::FixOptions {
