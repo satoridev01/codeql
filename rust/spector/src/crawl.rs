@@ -918,6 +918,25 @@ pub struct Shaped {
 /// the finding's own request is left out.
 pub fn shapes(candidate: &Candidate, endpoints: &[Endpoint], limit: usize) -> Vec<Shaped> {
     let Some(plan) = candidate.input.as_ref() else { return Vec::new() };
+    // The request's own path is read by whatever serves it (a logger of every request, a handler
+    // of a whole prefix): the root, then each page's own path, carries the value as a segment.
+    if plan.location == InputLocation::Path && plan.names.first().map(String::as_str) == Some(crate::exploit::REQUEST_PATH) {
+        let mut out: Vec<Shaped> = Vec::new();
+        let mut paths: Vec<String> = vec!["/".to_string()];
+        for endpoint in endpoints.iter().filter(|endpoint| endpoint.method.as_deref().is_none_or(|method| method == "GET")) {
+            if !paths.contains(&endpoint.path) {
+                paths.push(endpoint.path.clone());
+            }
+        }
+        for path in paths.into_iter().take(limit.min(MAX_ENDPOINTS + 1)) {
+            let mut shape = candidate.clone();
+            shape.entry.route = Some(path.clone());
+            shape.entry.method = Some("GET".to_string());
+            shape.entry.kind = "http".to_string();
+            out.push(Shaped { candidate: shape, endpoint: format!("GET {path}"), input: crate::exploit::REQUEST_PATH.to_string() });
+        }
+        return out;
+    }
     let wanted = wanted(candidate);
     let mut out: Vec<Shaped> = Vec::new();
     for index in rank(candidate, endpoints).into_iter().take(MAX_ENDPOINTS) {
@@ -1280,6 +1299,26 @@ mod tests {
         assert!(!shaped.iter().any(|shape| shape.input == "mode"), "a hidden field carries no value of the attack");
         let ping = shaped.iter().find(|shape| shape.candidate.entry.route.as_deref() == Some("/tools/ping")).unwrap();
         assert_eq!((ping.input.as_str(), ping.candidate.input.as_ref().unwrap().location), ("target", InputLocation::Query));
+    }
+
+    #[test]
+    fn the_requests_own_path_is_tried_at_the_root_and_at_every_page() {
+        // go-test-bench logs `r.URL.Path` in the handler of every route: any page's path carries it.
+        let endpoints = go_test_bench();
+        let mut logged = finding("log-injection", "log.Println", "pkg/servestd/servestd.go", "newHandler");
+        logged.input = Some(crate::model::InputPlan {
+            location: InputLocation::Path,
+            names: vec![crate::exploit::REQUEST_PATH.into()],
+            position: None,
+            siblings: Vec::new(),
+            encoding: None,
+            prefix: None,
+        });
+        let shaped = shapes(&logged, &endpoints, 12);
+        assert_eq!(shaped[0].candidate.entry.route.as_deref(), Some("/"));
+        assert!(shaped.len() > 1 && shaped.iter().all(|shape| shape.candidate.entry.method.as_deref() == Some("GET")));
+        let spec = crate::exploit::place(&shaped[1].candidate, 0, "spector\nFORGED", false).unwrap();
+        assert!(spec.path.ends_with("/spector%0AFORGED") && spec.path.len() > "/spector%0AFORGED".len(), "{}", spec.path);
     }
 
     #[test]

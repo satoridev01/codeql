@@ -529,6 +529,29 @@ fn candidate(
             } else {
                 input = Some(InputPlan { location, names: vec![guess.clone()], position: None, siblings: Vec::new(), encoding: None, prefix: None });
             }
+            // The request's own URL or path (`r.URL`, `c.Request.URL.Path`, `req.originalUrl`,
+            // `request.full_path`): the value is a segment of the path the request asks for, not
+            // an input of that name (it went as `?URL=`, and 583 log injections of a day with it).
+            // A whole URL (`r.URL`, `req.url`) keeps its value in the query, where an exact route
+            // still serves it, unless the flow reads its path (go-test-bench's
+            // `log.Println(v.Name, r.URL.Path)`).
+            let reads_path = |text: &str| [".Path", ".RawPath", ".EscapedPath", ".pathname", ".path_info"].iter().any(|read| text.contains(read));
+            let path_read = crate::exploit::request_path_only(&expr)
+                || sources.line(&step.location).is_some_and(|line| {
+                    let from = sarif::utf16_offset(&line, step.location.col);
+                    line.get(from..).is_some_and(|rest| rest.strip_prefix(expr.trim()).is_some_and(|after| reads_path(&after[..after.len().min(16)])))
+                })
+                || steps.iter().skip_while(|later| !std::ptr::eq(*later, step)).skip(1).take(3).any(|later| sources.snippet(&later.location).is_some_and(|text| reads_path(&text)));
+            if crate::exploit::request_url_source(&expr) && path_read {
+                input = Some(InputPlan {
+                    location: InputLocation::Path,
+                    names: vec![crate::exploit::REQUEST_PATH.to_string()],
+                    position: None,
+                    siblings: Vec::new(),
+                    encoding: None,
+                    prefix: None,
+                });
+            }
             // The name of a file uploaded in that field (`file.original_filename`, `f.filename`,
             // `req.file.originalname`, `IFormFile.FileName`, `getOriginalFilename()`): the value is
             // the file part's name in a multipart upload, not a field's value.
