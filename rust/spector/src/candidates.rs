@@ -1013,7 +1013,9 @@ fn accepted_socket_read(expr: &str, file: &str) -> Option<bool> {
 /// mongoose's `mg_…`, libmicrohttpd's `MHD_…`, libevent's `evhttp_…`, cpp-httplib's).
 fn embedded_http_read(expr: &str) -> bool {
     let compact: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
-    ["mg_", "MHD_", "evhttp_", "httplib", "get_param_value", "get_header_value"].iter().any(|marker| compact.contains(marker))
+    // civetweb's parsed request is read by its fields (`request->query_string`).
+    let fields = ["->local_uri", "->request_uri", "->query_string", "http_headers["];
+    ["mg_", "MHD_", "evhttp_", "httplib", "get_param_value", "get_header_value"].iter().chain(fields.iter()).any(|marker| compact.contains(marker))
 }
 
 /// Whether a file is C or C++ (not C#): a native program, whose inputs are its sockets, arguments,
@@ -2284,6 +2286,8 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         assert!(socket_read("read(conn->fd, pdu, length)"));
         assert!(!socket_read("mg_read(conn, body, sizeof(body))"), "civetweb's body is an HTTP request's");
         assert!(!socket_read("fread(buf, 1, n, file)"));
+        assert!(embedded_http_read("request->query_string") && embedded_http_read("request->http_headers[i].value"));
+        assert!(!socket_read("read(request->query_string, fd)"), "civetweb's parsed request is no socket");
         // A native program's other inputs, and a flow from an allocation, which reads none.
         assert_eq!(native_source("argv[1]").0, "cli");
         assert_eq!(native_source("getenv(\"HOME\")").0, "env");
