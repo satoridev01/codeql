@@ -33,6 +33,7 @@ printf '%q ' "$@" > "$T/args"
 [ -e "$T/halt" ] && exit 0
 {
   seen="$(cat "$BIN.rev" packs.rev 2>/dev/null | tr '\n' ' ')"
+  started_at=$(date +%s)
   echo "$(date -u +%FT%TZ) start $seen" >> "$T/passes.log"
   "$BIN" online --out "$T/state" --packs "$D/packs" --no-tui --recipe-book "$D/learned-recipes.json" \
     $SATORI_ARGS --analyze-uncontactable --analyze-reported \
@@ -45,7 +46,6 @@ printf '%q ' "$@" > "$T/args"
   if [ "$rc" -ne 0 ] && [ ! -e "$T/halt" ]; then sleep 600; exec "$D/target.sh" "$name" "$@"; fi
   # Again when a new revision is installed, and no sooner than MIN_GAP seconds after this pass
   # started (the benchmarks need not re-run for every hot swap; the online pass needs the disk).
-  started_at=$(date +%s)
   while [ ! -e "$T/halt" ] && { [ "$(cat "$BIN.rev" packs.rev 2>/dev/null | tr '\n' ' ')" = "$seen" ] || [ $(( $(date +%s) - started_at )) -lt "${MIN_GAP:-0}" ]; }; do sleep 300; done
 }
 [ -e "$T/halt" ] && exit 0
