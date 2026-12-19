@@ -168,6 +168,23 @@ pub fn go_launch_for(root: &Path, file: &str) -> Result<Launch, String> {
                 .contains(&part.to_ascii_lowercase().as_str())
         })
     };
+    // The main packages that import the finding's own package: the programs that run its code
+    // (go-test-bench's `cmd/std` imports `pkg/servestd`, `cmd/chi` does not).
+    let imported = own.as_deref().filter(|own| !own.is_empty()).map(|own| format!("\"{module_path}/{own}\""));
+    let importers: Vec<String> = mains
+        .iter()
+        .filter(|dir| {
+            imported.as_ref().is_some_and(|imported| {
+                std::fs::read_dir(module_root.join(dir.as_str()))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|entry| entry.file_name().to_string_lossy().ends_with(".go"))
+                    .any(|entry| std::fs::read_to_string(entry.path()).is_ok_and(|text| text.contains(imported.as_str())))
+            })
+        })
+        .cloned()
+        .collect();
     let rank = |dir: &String| -> (u8, usize) {
         let name = dir.rsplit('/').next().unwrap_or(dir).to_ascii_lowercase();
         let built = !dir.is_empty() && (recipe.contains(&format!("./{dir}")) || recipe.contains(&format!(" {dir} ")));
@@ -175,21 +192,23 @@ pub fn go_launch_for(root: &Path, file: &str) -> Result<Launch, String> {
             10
         } else if own.as_deref() == Some(dir.as_str()) {
             0
-        } else if built {
+        } else if importers.contains(dir) {
             1
-        } else if dir == &format!("cmd/{repository}") || dir == &format!("cmd/{module_base}") {
+        } else if built {
             2
-        } else if ["server", "api", "web", "app", "backend", "http", "service"].iter().any(|word| dir == &format!("cmd/{word}")) {
+        } else if dir == &format!("cmd/{repository}") || dir == &format!("cmd/{module_base}") {
             3
-        } else if dir.is_empty() || dir == "cmd" {
+        } else if ["server", "api", "web", "app", "backend", "http", "service"].iter().any(|word| dir == &format!("cmd/{word}")) {
             4
+        } else if dir.is_empty() || dir == "cmd" {
+            5
         } else if ["migrate", "seed", "setup", "gen", "tool", "tools", "cli", "ctl", "client", "worker", "cron", "bench", "loadtest", "example", "examples", "mcp", "openapi"]
             .iter()
             .any(|word| name == *word || name.starts_with("create-"))
         {
             9
         } else {
-            5
+            6
         };
         (score, dir.matches('/').count())
     };
@@ -431,6 +450,15 @@ mod tests {
         assert!(launch.has_lockfile);
         let own = go_launch_for(&root, "cmd/migrate/main.go").unwrap();
         assert_eq!(own.bin, "./cmd/migrate", "the finding's own main package comes first");
+        // go-test-bench: one server per framework, each importing its own package; a finding of
+        // `pkg/servestd` runs in `cmd/std`, not in the server ranked first by its name.
+        write("pkg/servestd/servestd.go", "package servestd\n");
+        write("pkg/servechi/servechi.go", "package servechi\n");
+        write("cmd/std/main.go", "package main\n\nimport \"github.com/acme/notes/pkg/servestd\"\n\nfunc main() { servestd.Setup() }\n");
+        write("cmd/chi/main.go", "package main\n\nimport \"github.com/acme/notes/pkg/servechi\"\n\nfunc main() { servechi.Setup() }\n");
+        assert_eq!(go_launch_for(&root, "pkg/servestd/servestd.go").unwrap().bin, "./cmd/std");
+        assert_eq!(go_launch_for(&root, "pkg/servechi/servechi.go").unwrap().bin, "./cmd/chi");
+        assert_eq!(go_launch_for(&root, "internal/files/files.go").unwrap().bin, "./cmd/notes", "a package no main imports: as before");
         assert!(go_launch_for(&root, "README.md").is_ok());
         let _ = std::fs::remove_dir_all(&root);
 
