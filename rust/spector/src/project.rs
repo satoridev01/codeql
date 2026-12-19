@@ -170,29 +170,40 @@ pub fn go_launch_for(root: &Path, file: &str) -> Result<Launch, String> {
     };
     // The main packages that import the finding's own package: the programs that run its code
     // (go-test-bench's `cmd/std` imports `pkg/servestd`, `cmd/chi` does not).
+    // Of several, the most specific: the one importing fewest of its sibling packages (a client
+    // that exercises every server, go-test-bench's `cmd/exercise`, imports them all).
     let imported = own.as_deref().filter(|own| !own.is_empty()).map(|own| format!("\"{module_path}/{own}\""));
-    let importers: Vec<String> = mains
-        .iter()
-        .filter(|dir| {
-            imported.as_ref().is_some_and(|imported| {
-                std::fs::read_dir(module_root.join(dir.as_str()))
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter(|entry| entry.file_name().to_string_lossy().ends_with(".go"))
-                    .any(|entry| std::fs::read_to_string(entry.path()).is_ok_and(|text| text.contains(imported.as_str())))
+    let siblings = own.as_deref().and_then(|own| own.rsplit_once('/')).map(|(parent, _)| format!("\"{module_path}/{parent}/"));
+    let program_text = |dir: &str| -> String {
+        std::fs::read_dir(module_root.join(dir))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.ends_with(".go") && !name.ends_with("_test.go")
             })
+            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let importers: Vec<(String, usize)> = mains
+        .iter()
+        .filter_map(|dir| {
+            let imported = imported.as_ref()?;
+            let text = program_text(dir);
+            text.contains(imported.as_str()).then(|| (dir.clone(), siblings.as_ref().map_or(0, |siblings| text.matches(siblings.as_str()).count())))
         })
-        .cloned()
         .collect();
-    let rank = |dir: &String| -> (u8, usize) {
+    let specificity = |dir: &String| importers.iter().find(|(known, _)| known == dir).map_or(0, |(_, count)| *count);
+    let rank = |dir: &String| -> (u8, usize, usize) {
         let name = dir.rsplit('/').next().unwrap_or(dir).to_ascii_lowercase();
         let built = !dir.is_empty() && (recipe.contains(&format!("./{dir}")) || recipe.contains(&format!(" {dir} ")));
         let score = if demonstrates(dir) {
             10
         } else if own.as_deref() == Some(dir.as_str()) {
             0
-        } else if importers.contains(dir) {
+        } else if importers.iter().any(|(known, _)| known == dir) {
             1
         } else if built {
             2
@@ -210,7 +221,7 @@ pub fn go_launch_for(root: &Path, file: &str) -> Result<Launch, String> {
         } else {
             6
         };
-        (score, dir.matches('/').count())
+        (score, specificity(dir), dir.matches('/').count())
     };
     let chosen = mains.iter().min_by_key(|dir| rank(dir)).cloned().unwrap_or_default();
     if demonstrates(&chosen) {
@@ -456,7 +467,12 @@ mod tests {
         write("pkg/servechi/servechi.go", "package servechi\n");
         write("cmd/std/main.go", "package main\n\nimport \"github.com/acme/notes/pkg/servestd\"\n\nfunc main() { servestd.Setup() }\n");
         write("cmd/chi/main.go", "package main\n\nimport \"github.com/acme/notes/pkg/servechi\"\n\nfunc main() { servechi.Setup() }\n");
-        assert_eq!(go_launch_for(&root, "pkg/servestd/servestd.go").unwrap().bin, "./cmd/std");
+        write(
+            "cmd/exercise/exercise.go",
+            "package main\n\nimport (\n\t\"github.com/acme/notes/pkg/servechi\"\n\t\"github.com/acme/notes/pkg/servestd\"\n)\n\nfunc main() {}\n",
+        );
+        write("cmd/std/std_test.go", "package main\n\nimport \"github.com/acme/notes/pkg/servechi\"\n");
+        assert_eq!(go_launch_for(&root, "pkg/servestd/servestd.go").unwrap().bin, "./cmd/std", "not the client that imports every server");
         assert_eq!(go_launch_for(&root, "pkg/servechi/servechi.go").unwrap().bin, "./cmd/chi");
         assert_eq!(go_launch_for(&root, "internal/files/files.go").unwrap().bin, "./cmd/notes", "a package no main imports: as before");
         assert!(go_launch_for(&root, "README.md").is_ok());
