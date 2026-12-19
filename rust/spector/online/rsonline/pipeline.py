@@ -677,6 +677,12 @@ class Pipeline:
                 return False
         job.screened = screen.screen(destination, languages.engine(job.language))
         reason = screen.skip_reason(job.screened)
+        if reason == "library" and job.name.casefold() in self.named:
+            # A repository named on purpose that starts no program of its own (a module or plugin
+            # of a platform that hosts it: OpenMRS's modules, a Plone add-on) is analyzed all the
+            # same: its findings are reported, and a plan may start the platform with it.
+            self.log("info", "%s starts no program of its own; analyzed because it was named" % job.name)
+            reason = None
         if reason:
             self.skip(job, "clone", reason)
             return False
