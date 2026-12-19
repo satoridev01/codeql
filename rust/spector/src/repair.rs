@@ -14,6 +14,35 @@ pub enum Problem {
     Missing(String),
     Variant { expected: Vec<String>, column: Option<usize> },
     Type { expected: String, column: Option<usize> },
+    /// The handler reads a JSON object as its body, and none came (FastAPI's `missing` or
+    /// `model_attributes_type` at `loc: ["body"]`): the fields go in a JSON body.
+    BodyObject,
+}
+
+/// What pydantic's validation errors (FastAPI's `{"detail": [{"type", "loc", "msg"}]}`) say is
+/// wrong: a body that is not the JSON object the handler reads, a field missing from it, from
+/// the query or from the form.
+fn pydantic_problems(answer: &str) -> Vec<Problem> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(answer.trim()) else { return Vec::new() };
+    let Some(details) = value.get("detail").and_then(serde_json::Value::as_array) else { return Vec::new() };
+    let mut found = Vec::new();
+    for detail in details {
+        let kind = detail.get("type").and_then(serde_json::Value::as_str).unwrap_or_default();
+        let loc: Vec<String> = detail
+            .get("loc")
+            .and_then(serde_json::Value::as_array)
+            .map(|parts| parts.iter().map(|part| part.as_str().map(str::to_string).unwrap_or_else(|| part.to_string())).collect())
+            .unwrap_or_default();
+        let problem = match (kind, loc.as_slice()) {
+            ("missing" | "model_attributes_type" | "dict_type" | "model_type" | "json_invalid", [place]) if place == "body" => Some(Problem::BodyObject),
+            ("missing", [place, name, ..]) if matches!(place.as_str(), "body" | "query" | "form") => Some(Problem::Missing(name.clone())),
+            _ => None,
+        };
+        if let Some(problem) = problem.filter(|problem| !found.contains(problem)) {
+            found.push(problem);
+        }
+    }
+    found
 }
 
 /// The names between backticks in `text`.
@@ -26,9 +55,10 @@ fn column_of(text: &str) -> Option<usize> {
     rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
 }
 
-/// What a serde message (in an axum rejection or any other answer) says is wrong.
+/// What a serde message (in an axum rejection or any other answer), or pydantic's validation
+/// errors, say is wrong.
 pub fn problems(answer: &str) -> Vec<Problem> {
-    let mut found = Vec::new();
+    let mut found = pydantic_problems(answer);
     for line in answer.lines() {
         if let Some(rest) = line.split("missing field `").nth(1) {
             if let Some(name) = rest.split('`').next().filter(|name| !name.is_empty()) {
@@ -165,6 +195,17 @@ pub fn repair(candidate: &Candidate, sent: Option<&str>, answer: &str) -> Option
     let mut changed = false;
     for problem in problems(answer) {
         match problem {
+            Problem::BodyObject => {
+                // The input and the other fields move to the JSON body the handler reads (a
+                // pydantic model), as a 415 moves them for a body of another media type.
+                if plan.location != InputLocation::Json {
+                    plan.location = InputLocation::Json;
+                    for sibling in plan.siblings.iter_mut().filter(|sibling| matches!(sibling.location, InputLocation::Query | InputLocation::Form)) {
+                        sibling.location = InputLocation::Json;
+                    }
+                    changed = true;
+                }
+            }
             Problem::Missing(name) => {
                 if name != input && !plan.siblings.iter().any(|sibling| sibling.name == name) {
                     plan.siblings.push(Sibling { location, name, ty: "String".to_string(), value: None });
@@ -218,6 +259,32 @@ pub fn repair(candidate: &Candidate, sent: Option<&str>, answer: &str) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pydantics_errors_say_the_body_is_a_json_object_and_which_fields_it_lacks() {
+        let missing_body = r#"{"detail":[{"type":"missing","loc":["body"],"msg":"Field required","input":null}]}"#;
+        assert_eq!(problems(missing_body), vec![Problem::BodyObject]);
+        let not_object = r#"{"detail":[{"type":"model_attributes_type","loc":["body"],"msg":"Input should be a valid dictionary or object to extract fields from","input":"x"}]}"#;
+        assert_eq!(problems(not_object), vec![Problem::BodyObject]);
+        let field = r#"{"detail":[{"type":"missing","loc":["body","project_id"],"msg":"Field required"},{"type":"missing","loc":["query","page"],"msg":"Field required"}]}"#;
+        assert_eq!(problems(field), vec![Problem::Missing("project_id".into()), Problem::Missing("page".into())]);
+        assert!(problems(r#"{"detail":[{"type":"int_parsing","loc":["path","order_id"]}]}"#).is_empty(), "a type the input must be is no repair");
+
+        // FastAPI's `def upload(req: Upload)`: the value went in the query, the model wants a body.
+        let mut candidate = crate::learned::tests_candidate();
+        candidate.input = Some(crate::model::InputPlan {
+            location: InputLocation::Query,
+            names: vec!["path".into()],
+            position: None,
+            siblings: vec![Sibling { location: InputLocation::Query, name: "mode".into(), ty: "String".into(), value: Some("fast".into()) }],
+            encoding: None,
+            prefix: None,
+        });
+        let repaired = repair(&candidate, None, missing_body).expect("moved to a JSON body");
+        let plan = repaired.input.unwrap();
+        assert_eq!((plan.location, plan.siblings[0].location, plan.names.clone()), (InputLocation::Json, InputLocation::Json, vec!["path".to_string()]));
+        assert!(repair(&crate::learned::tests_candidate(), None, "{}").is_none());
+    }
 
     #[test]
     fn a_refusal_of_the_inputs_type_asks_for_no_prefix() {
