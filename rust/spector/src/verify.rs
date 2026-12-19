@@ -1941,6 +1941,13 @@ fn run_group_steps(
                     }
                 }
             }
+            // A harmless value the validator lets through while it refused every attack
+            // (vulnerable-java-application's `127.0.0.1` is a domain to its `Matcher.find()`, the
+            // payloads are not): the attacks' refusal says what it asks for.
+            let from_attack = prefix_from.is_none() && rounds == 0 && session.refused.is_some();
+            if from_attack {
+                prefix_from = session.refused.clone();
+            }
             // A validator of the attacked input itself (`module source must be a git URL`): a value
             // of the shape it asks for goes first, when a harmless request with it is no longer
             // refused the same way.
@@ -1952,7 +1959,7 @@ fn run_group_steps(
                     }
                     let passes = exploit::harmless_request(&shaped, &session.auth).is_some_and(|spec| {
                         let answer = session.sandbox.send(&spec);
-                        !(matches!(answer.status, 400 | 422) && answer.body == refused.body)
+                        !(matches!(answer.status, 400 | 422) && (from_attack || answer.body == refused.body))
                     });
                     if passes {
                         progress.debug(format!("answered {}: the input's validator accepts a value that starts with `{prefix}`; trying again", refused.status));
