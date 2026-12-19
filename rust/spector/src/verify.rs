@@ -3248,7 +3248,30 @@ impl Drop for RemoveOnDrop {
     }
 }
 
+/// What a permissive cross-origin policy exposes when its proof showed no
+/// `Access-Control-Allow-Credentials: true`: only what a request without the user's credentials
+/// can read (a review held PadamSandhu/Smart-Contract's finding, whose description spoke of a
+/// signed-in user's answers its evidence did not show).
+const CORS_WITHOUT_CREDENTIALS: &str = "The cross-origin policy allows any origin: it echoes the request's `Origin` in `Access-Control-Allow-Origin`, without `Access-Control-Allow-Credentials`, so any web site a user visits can read what the application answers a request that carries none of the user's credentials (what a deployment on a private network serves, for one).";
+
+/// A verified finding's description and severity as its proof bears them out: a cross-origin
+/// policy that reflects any origin without credentials exposes no signed-in user's answers, so
+/// it is said so, at low severity.
+fn as_proven(mut candidate: Candidate, exploitation: &Exploitation) -> Candidate {
+    let without_credentials = candidate.class == "cors-misconfiguration"
+        && exploitation.is_verified()
+        && exploitation.poc.as_ref().is_some_and(|poc| poc.evidence.contains("(without credentials)"));
+    if without_credentials {
+        if let Some(info) = classes::by_class(&candidate.class) {
+            candidate.description = candidate.description.replacen(info.description, CORS_WITHOUT_CREDENTIALS, 1);
+        }
+        candidate.severity = crate::model::Severity::Low;
+    }
+    candidate
+}
+
 fn finding(root: &Path, candidate: Candidate, exploitation: Exploitation, fix: Option<Fix>) -> Finding {
+    let candidate = as_proven(candidate, &exploitation);
     let resource = format!("{}:{}", candidate.sink.file, candidate.sink.line);
     let affected = excerpt(root, &candidate);
     let cvss_vector = exploitation.is_verified().then(|| classes::cvss_vector(&candidate.class, exploitation.privileges.as_deref())).flatten();
@@ -3283,6 +3306,23 @@ pub fn read_candidates(path: &Path) -> Result<CandidateFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cors_policy_proven_without_credentials_says_so_at_low_severity() {
+        let info = classes::by_class("cors-misconfiguration").unwrap();
+        let mut candidate = crate::learned::tests_candidate();
+        candidate.class = "cors-misconfiguration".into();
+        candidate.severity = crate::model::Severity::Medium;
+        candidate.description = format!("{}\n\nCodeQL: CORS Origin allows broad access.", info.description);
+        let mut exploitation = Exploitation::not_reproduced(1);
+        exploitation.outcome = "verified".into();
+        exploitation.poc = Some(crate::model::Poc { evidence: "A request from the origin `https://x.example` was answered `Access-Control-Allow-Origin: https://x.example` (without credentials).".into(), ..Default::default() });
+        let proven = as_proven(candidate.clone(), &exploitation);
+        assert_eq!(proven.severity, crate::model::Severity::Low);
+        assert!(proven.description.starts_with(CORS_WITHOUT_CREDENTIALS) && proven.description.ends_with("CodeQL: CORS Origin allows broad access."), "{}", proven.description);
+        exploitation.poc.as_mut().unwrap().evidence = "answered with `Access-Control-Allow-Credentials: true`: any site can read the answers as the signed-in user".into();
+        assert_eq!(as_proven(candidate, &exploitation).severity, crate::model::Severity::Medium, "with credentials, as reported");
+    }
 
     #[test]
     fn a_verification_made_with_a_session_names_what_opened_it_whichever_retry_verified() {
