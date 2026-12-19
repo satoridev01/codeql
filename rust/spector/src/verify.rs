@@ -430,27 +430,44 @@ fn next_plan(
 /// Python servers a start runs by name (`python -m uvicorn`, `gunicorn app:app`).
 const PYTHON_SERVERS: &[&str] = &["uvicorn", "gunicorn", "hypercorn", "daphne", "waitress", "granian", "flask"];
 
+/// Database drivers a program's SQLAlchemy or ORM imports for the URL it is given, and the
+/// package that installs each without a compiler.
+const PYTHON_DRIVERS: &[(&str, &str)] = &[
+    ("psycopg", "psycopg[binary]"),
+    ("psycopg2", "psycopg2-binary"),
+    ("asyncpg", "asyncpg"),
+    ("pymysql", "pymysql"),
+    ("aiomysql", "aiomysql"),
+    ("aiosqlite", "aiosqlite"),
+];
+
 /// The plan again with the server its start runs installed, when the start failed because the
 /// environment lacks it (`No module named uvicorn`: a requirements file or a `uv sync` without
 /// it): installed with the start's own interpreter, where the start runs. `None` otherwise.
 fn with_missing_server(plan: &crate::build_agent::BuildPlan, printed: &str) -> Option<crate::build_agent::BuildPlan> {
-    let missing = printed.split("No module named ").skip(1).find_map(|rest| {
-        let name: String = rest.trim_start_matches(['\'', '"']).chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-        PYTHON_SERVERS.contains(&name.as_str()).then_some(name)
-    })?;
+    let named: Vec<String> = printed
+        .split("No module named ")
+        .skip(1)
+        .map(|rest| rest.trim_start_matches(['\'', '"']).chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect())
+        .collect();
     let words: Vec<&str> = plan.start.split_whitespace().collect();
-    let runs_it = words.iter().enumerate().any(|(at, word)| {
-        *word == missing || word.ends_with(&format!("/{missing}")) || (at > 0 && words[at - 1] == "-m" && *word == missing)
-    });
-    if !runs_it {
-        return None;
-    }
+    // A server the start runs by name, or a database driver the program imports for its URL.
+    let package = named.iter().find_map(|name| {
+        if PYTHON_SERVERS.contains(&name.as_str()) {
+            let runs_it = words.iter().enumerate().any(|(at, word)| {
+                word == name || word.ends_with(&format!("/{name}")) || (at > 0 && words[at - 1] == "-m" && word == name)
+            });
+            runs_it.then(|| name.clone())
+        } else {
+            PYTHON_DRIVERS.iter().find(|(module, _)| module == name).map(|(_, package)| (*package).to_string())
+        }
+    })?;
     let interpreter = words.iter().find(|word| {
         let name = word.rsplit('/').next().unwrap_or_default();
         name == "python" || name == "python3" || (name.starts_with("python3.") && name[8..].chars().all(|c| c.is_ascii_digit()))
     })?;
     let into = if plan.workdir.is_empty() || plan.workdir == "." { String::new() } else { format!("cd {} && ", util::shell_quote(&plan.workdir)) };
-    let install = format!("{into}{interpreter} -m pip install -q {missing}");
+    let install = format!("{into}{interpreter} -m pip install -q {}", util::shell_quote(&package));
     if plan.fetch.contains(&install) {
         return None;
     }
@@ -3738,6 +3755,8 @@ mod tests {
         assert_eq!(next.fetch.last().unwrap(), "cd platform/api && .venv/bin/python -m pip install -q uvicorn");
         assert!(with_missing_server(&next, "/app/.venv/bin/python: No module named uvicorn").is_none(), "tried once");
         assert!(with_missing_server(&plan, "ModuleNotFoundError: No module named 'sqlalchemy'").is_none(), "not a server: the model replans");
+        let driver = with_missing_server(&plan, "  File \"/app/.venv/lib/python3.12/site-packages/sqlalchemy/dialects/postgresql/psycopg.py\"\n    import psycopg\nModuleNotFoundError: No module named 'psycopg'").unwrap();
+        assert_eq!(driver.fetch.last().unwrap(), "cd platform/api && .venv/bin/python -m pip install -q 'psycopg[binary]'");
         let gunicorn = crate::build_agent::BuildPlan { start: "gunicorn app:app".into(), ..plan.clone() };
         assert!(with_missing_server(&gunicorn, "No module named gunicorn").is_none(), "no interpreter to install it with");
     }
