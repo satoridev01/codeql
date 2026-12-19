@@ -445,6 +445,33 @@ fn candidate(
                     nest_parameter(&before[before.trim_end().rfind('@')?..]).or_else(|| nest_parameter(&expr))
                 })
                 .flatten();
+            // A Spring handler's parameter: its annotation says where the input goes
+            // (`@RequestBody DomainTestRequest request` is the JSON body, its field read later).
+            let java = [".java", ".kt"].iter().any(|extension| step.location.file.ends_with(extension));
+            let decorated = decorated.or_else(|| {
+                java.then(|| {
+                    let line = sources.line(&step.location)?;
+                    let before = &line[..sarif::utf16_offset(&line, step.location.col)];
+                    // Every annotation of the parameter (`@Valid @RequestBody X request`), back to the
+                    // `(` or `,` that opens it, outside an annotation's own parentheses.
+                    let mut depth = 0i32;
+                    let mut start = 0;
+                    for (at, character) in before.char_indices().rev() {
+                        match character {
+                            ')' => depth += 1,
+                            '(' if depth > 0 => depth -= 1,
+                            '(' | ',' if depth == 0 => {
+                                start = at + 1;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let parameter = &before[start..];
+                    parameter.match_indices('@').find_map(|(at, _)| spring_parameter(&parameter[at..]))
+                })
+                .flatten()
+            });
             if let Some((decorated, named)) = decorated {
                 location = decorated;
                 whole = named.is_none();
@@ -860,6 +887,30 @@ fn nest_parameter(decorator: &str) -> Option<(InputLocation, Option<String>)> {
         .and_then(|rest| rest.strip_suffix(['\'', '"', '`']))
         .filter(|name| !name.is_empty() && name.len() <= 60 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
         .map(str::to_string);
+    Some((location, named))
+}
+
+/// Where a Spring handler parameter's annotation puts its input, and the name it gives:
+/// `@RequestBody` the JSON body (its fields read later), `@RequestParam("q")` the query,
+/// `@PathVariable` the path, `@RequestHeader` a header, `@CookieValue` a cookie.
+fn spring_parameter(annotation: &str) -> Option<(InputLocation, Option<String>)> {
+    let annotation = annotation.trim().strip_prefix('@')?;
+    let name: String = annotation.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+    let location = match name.as_str() {
+        "RequestBody" => return Some((InputLocation::Json, None)),
+        "RequestParam" => InputLocation::Query,
+        "PathVariable" => InputLocation::Path,
+        "RequestHeader" => InputLocation::Header,
+        "CookieValue" => InputLocation::Cookie,
+        _ => return None,
+    };
+    let named = annotation[name.len()..]
+        .trim_start()
+        .strip_prefix('(')
+        .and_then(|args| {
+            let literal = args.split('"').nth(1)?;
+            (!literal.is_empty() && literal.len() <= 60 && literal.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))).then(|| literal.to_string())
+        });
     Some((location, named))
 }
 
@@ -1938,6 +1989,10 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
     #[test]
     fn a_nestjs_parameter_decorator_places_the_input() {
         assert_eq!(nest_parameter("@Query('file') "), Some((InputLocation::Query, Some("file".to_string()))));
+        assert_eq!(spring_parameter("@RequestBody DomainTestRequest "), Some((InputLocation::Json, None)));
+        assert_eq!(spring_parameter("@RequestParam(\"q\") String "), Some((InputLocation::Query, Some("q".to_string()))));
+        assert_eq!(spring_parameter("@PathVariable Long "), Some((InputLocation::Path, None)));
+        assert_eq!(spring_parameter("@Valid "), None);
         assert_eq!(nest_parameter("@Param('id', ParseIntPipe)"), Some((InputLocation::Path, Some("id".to_string()))));
         assert_eq!(nest_parameter("@Body()"), Some((InputLocation::Json, None)));
         assert_eq!(nest_parameter("@Headers('x-token')"), Some((InputLocation::Header, Some("x-token".to_string()))));
