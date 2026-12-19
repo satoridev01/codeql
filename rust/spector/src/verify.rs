@@ -796,6 +796,10 @@ fn run_group_steps(
                     | crate::classes::Family::Exposure
                     // The sanitizer's report names the sink in its stack: that binds it.
                     | crate::classes::Family::MemoryCorruption)
+            ) || (
+                // So does a native program's allocation it could not make.
+                matches!(exploit::family_of(&file.candidates[*index]), Ok(crate::classes::Family::Allocation))
+                    && matches!(crate::language::Language::of_file(&file.candidates[*index].sink.file), "C" | "C++")
             );
             match instrumented.failed.iter().find(|(id, _)| id == fingerprint).filter(|_| !keyed) {
                 Some((_, reason)) => {
@@ -2171,8 +2175,14 @@ fn run_group_steps(
                     }
                     let hint = crate::hint::ask(root, candidate, &answered, earlier.as_ref().map(|(hint, answer)| (hint, answer)), model);
                     hints += 1;
-                    let Some(hint) = hint else { break };
-                    let Some(shaped) = crate::hint::apply(candidate, &hint) else { break };
+                    let Some(hint) = hint else {
+                        progress.debug("a model's request shape was none the verifier accepts");
+                        break;
+                    };
+                    let Some(shaped) = crate::hint::apply(candidate, &hint) else {
+                        progress.debug("a model's request shape changed nothing of the request");
+                        break;
+                    };
                     let kinds = hint.kinds();
                     session.setup = hint.setup.iter().map(crate::hint::Setup::request).collect();
                     session.run_setup();
@@ -2182,6 +2192,7 @@ fn run_group_steps(
                         shaped.entry.method.as_deref().unwrap_or("ANY"),
                         shaped.entry.route.as_deref().unwrap_or("?"),
                         hint.encoding.as_deref().map(|encoding| format!(", the value encoded as {encoding}")).unwrap_or_default()
+                            + &hint.prefix.as_deref().map(|prefix| format!(", after the protocol's bytes {prefix}")).unwrap_or_default()
                     ));
                     let slot = if round == 0 { &rescued } else { &rescued_again };
                     let _ = slot.set(shaped);
