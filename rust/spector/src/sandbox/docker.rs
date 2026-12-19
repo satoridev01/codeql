@@ -107,6 +107,10 @@ pub struct DockerSandbox {
     page_browser_started: bool,
     /// The program is driven over its own protocol: a listening port is ready (`set_raw_entry`).
     raw_entry: bool,
+    /// A start already failed because the program waits for its first-run installation: once is
+    /// enough to have it planned again; a program that still waits is then attacked as it is
+    /// (its installer is an attack surface too: OpenMRS's verified SSRF is its).
+    installation_reported: bool,
     /// The files container runs (`files_exec`).
     files_started: bool,
     /// How many times the application container moved to a new name (`app_name`).
@@ -267,6 +271,7 @@ impl DockerSandbox {
             browser_started: false,
             page_browser_started: false,
             raw_entry: false,
+            installation_reported: false,
             files_started: false,
             app_generation: 0,
             stale_apps: Vec::new(),
@@ -294,20 +299,25 @@ impl DockerSandbox {
     /// deployed it at (OpenMRS at `/openmrs`, whose root is the server's 404) redirects to an
     /// installation page.
     fn installation_pending(&mut self, root: Option<&Response>) -> Option<String> {
+        if self.installation_reported {
+            return None;
+        }
         let said = |path: &str, location: String| {
             format!("the program waits for its first-run installation: it answers `{path}` with a redirect to its installation page `{location}`; plan its unattended installation")
         };
-        if let Some(location) = root.and_then(|answer| crate::sandbox::installation_redirect(answer.status, answer.header("location"))) {
-            return Some(said("/", location));
-        }
-        for context in crate::sandbox::deployed_contexts(&self.logs()) {
-            let path = format!("{context}/");
-            let answer = self.send(&RequestSpec::get(&path));
-            if let Some(location) = crate::sandbox::installation_redirect(answer.status, answer.header("location")) {
-                return Some(said(&path, location));
+        let mut pending = root.and_then(|answer| crate::sandbox::installation_redirect(answer.status, answer.header("location"))).map(|location| said("/", location));
+        if pending.is_none() {
+            for context in crate::sandbox::deployed_contexts(&self.logs()) {
+                let path = format!("{context}/");
+                let answer = self.send(&RequestSpec::get(&path));
+                if let Some(location) = crate::sandbox::installation_redirect(answer.status, answer.header("location")) {
+                    pending = Some(said(&path, location));
+                    break;
+                }
             }
         }
-        None
+        self.installation_reported = pending.is_some();
+        pending
     }
 
     /// The program container's memory: a planned program's working copy (`/app`, a tmpfs of up
@@ -2315,6 +2325,7 @@ mod tests {
             browser_started: false,
             page_browser_started: false,
             raw_entry: false,
+            installation_reported: false,
             files_started: false,
             app_generation: 0,
             stale_apps: Vec::new(),
@@ -2325,6 +2336,15 @@ mod tests {
             model_fix: false,
             slot_wait: Duration::ZERO,
         }
+    }
+
+    #[test]
+    fn a_program_waiting_for_its_installation_fails_its_start_once_then_is_attacked_as_it_is() {
+        let mut waiting = sandbox(None);
+        let redirect = Response { status: 302, headers: vec![("Location".to_string(), "/initialsetup".to_string())], ..Response::default() };
+        let said = waiting.installation_pending(Some(&redirect)).expect("the first start says why");
+        assert!(said.contains("first-run installation") && said.contains("/initialsetup"), "{said}");
+        assert_eq!(waiting.installation_pending(Some(&redirect)), None, "planned again once; then its installer is attacked");
     }
 
     #[test]
