@@ -1,0 +1,32 @@
+# Request inputs of Zope and Plone views that codeql/python-all 7.2.11 does not model as remote
+# sources: a view's `self.request` (and its `form` and `cookies`) in the methods the publisher
+# and the REST API call, in views, pages, viewlets, z3c forms and plone.restapi services. Any
+# program built on them (Plone, SENAITE, Zope applications).
+#
+# Checked with CodeQL 2.27.7 on views that pass `self.request.get(...)`, `self.request.form.get(...)`,
+# `self.request.form[...]` and a REST service's `self.request.form.get(...)` to `os.system`: all
+# reported with these rows, none without. Tryton's RPC methods are not modeled here: they are
+# classmethods, which a data extension's `Subclass.Member[...]` does not reach.
+extensions:
+  - addsTo:
+      pack: codeql/python-all
+      extensible: sourceModel
+    data:
+      - ["Products.Five.browser.BrowserView!", "Subclass.Member[__call__,__init__,update,render,publishTraverse,browserDefault,index,handle,process,reply,run,__getitem__].Parameter[self].Member[request]", "remote"]
+      - ["Products.Five.browser.BrowserView!", "Subclass.Member[__call__,__init__,update,render,publishTraverse,browserDefault,index,handle,process,reply,run,__getitem__].Parameter[self].Member[request].Member[form]", "remote"]
+      - ["Products.Five.browser.BrowserView!", "Subclass.Member[__call__,__init__,update,render,publishTraverse,browserDefault,index,handle,process,reply,run,__getitem__].Parameter[self].Member[request].Member[cookies]", "remote"]
+      - ["zope.publisher.browser.BrowserView!", "Subclass.Member[__call__,__init__,update,render,publishTraverse,browserDefault,index,handle,process,reply,run,__getitem__].Parameter[self].Member[request]", "remote"]
+      - ["zope.publisher.browser.BrowserView!", "Subclass.Member[__call__,__init__,update,render,publishTraverse,browserDefault,index,handle,process,reply,run,__getitem__].Parameter[self].Member[request].Member[form]", "remote"]
+      - ["zope.publisher.browser.BrowserView!", "Subclass.Member[__call__,__init__,update,render,publishTraverse,browserDefault,index,handle,process,reply,run,__getitem__].Parameter[self].Member[request].Member[cookies]", "remote"]
+      - ["zope.publisher.browser.BrowserPage!", "Subclass.Member[__call__,__init__,update,render,publishTraverse,browserDefault,index,handle,process,reply,run,__getitem__].Parameter[self].Member[request]", "remote"]
+      - ["zope.publisher.browser.BrowserPage!", "Subclass.Member[__call__,__init__,update,render,publishTraverse,browserDefault,index,handle,process,reply,run,__getitem__].Parameter[self].Member[request].Member[form]", "remote"]
+      - ["zope.publisher.browser.BrowserPage!", "Subclass.Member[__call__,__init__,update,render,publishTraverse,browserDefault,index,handle,process,reply,run,__getitem__].Parameter[self].Member[request].Member[cookies]", "remote"]
+      - ["plone.app.layout.viewlets.ViewletBase!", "Subclass.Member[__call__,__init__,update,render,publishTraverse,browserDefault,index,handle,process,reply,run,__getitem__].Parameter[self].Member[request]", "remote"]
+      - ["plone.app.layout.viewlets.ViewletBase!", "Subclass.Member[__call__,__init__,update,render,publishTraverse,browserDefault,index,handle,process,reply,run,__getitem__].Parameter[self].Member[request].Member[form]", "remote"]
+      - ["plone.app.layout.viewlets.ViewletBase!", "Subclass.Member[__call__,__init__,update,render,publishTraverse,browserDefault,index,handle,process,reply,run,__getitem__].Parameter[self].Member[request].Member[cookies]", "remote"]
+      - ["z3c.form.form.Form!", "Subclass.Member[__call__,__init__,update,render,publishTraverse,browserDefault,index,handle,process,reply,run,__getitem__].Parameter[self].Member[request]", "remote"]
+      - ["z3c.form.form.Form!", "Subclass.Member[__call__,__init__,update,render,publishTraverse,browserDefault,index,handle,process,reply,run,__getitem__].Parameter[self].Member[request].Member[form]", "remote"]
+      - ["z3c.form.form.Form!", "Subclass.Member[__call__,__init__,update,render,publishTraverse,browserDefault,index,handle,process,reply,run,__getitem__].Parameter[self].Member[request].Member[cookies]", "remote"]
+      - ["plone.restapi.services.Service!", "Subclass.Member[__call__,__init__,update,render,publishTraverse,browserDefault,index,handle,process,reply,run,__getitem__].Parameter[self].Member[request]", "remote"]
+      - ["plone.restapi.services.Service!", "Subclass.Member[__call__,__init__,update,render,publishTraverse,browserDefault,index,handle,process,reply,run,__getitem__].Parameter[self].Member[request].Member[form]", "remote"]
+      - ["plone.restapi.services.Service!", "Subclass.Member[__call__,__init__,update,render,publishTraverse,browserDefault,index,handle,process,reply,run,__getitem__].Parameter[self].Member[request].Member[cookies]", "remote"]

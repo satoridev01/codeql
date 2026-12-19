@@ -79,6 +79,14 @@ const JAVA_MODELS_PACK: &[(&str, &str)] = &[
 
 const JAVA_MODELS_PACK_NAME: &str = "satori/java-spector-models";
 
+/// Python model rows the library lacks: Zope's and Plone's request in their views and services.
+const PYTHON_MODELS_PACK: &[(&str, &str)] = &[
+    ("qlpack.yml", include_str!("../ql/python-models/qlpack.yml")),
+    ("zope-plone.model.yml", include_str!("../ql/python-models/zope-plone.model.yml")),
+];
+
+const PYTHON_MODELS_PACK_NAME: &str = "satori/python-spector-models";
+
 /// Where the database is built and queried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanRuntime {
@@ -323,6 +331,7 @@ impl CodeQl {
                 crate::language::Language::Rust => arguments.extend(["--model-packs".to_string(), MODELS_PACK_NAME.to_string()]),
                 crate::language::Language::Go => arguments.extend(["--model-packs".to_string(), GO_MODELS_PACK_NAME.to_string()]),
                 crate::language::Language::Java => arguments.extend(["--model-packs".to_string(), JAVA_MODELS_PACK_NAME.to_string()]),
+                crate::language::Language::Python => arguments.extend(["--model-packs".to_string(), PYTHON_MODELS_PACK_NAME.to_string()]),
                 _ => {}
             }
         }
@@ -421,7 +430,7 @@ fn which(program: &Path) -> std::io::Result<PathBuf> {
 /// compilation cache.
 fn write_packs() -> Result<PathBuf> {
     let mut digest_input = String::new();
-    for (name, text) in FACTS_PACK.iter().chain(MODELS_PACK).chain(GO_FACTS_PACK).chain(GO_MODELS_PACK).chain(JAVA_MODELS_PACK) {
+    for (name, text) in FACTS_PACK.iter().chain(MODELS_PACK).chain(GO_FACTS_PACK).chain(GO_MODELS_PACK).chain(JAVA_MODELS_PACK).chain(PYTHON_MODELS_PACK) {
         digest_input.push_str(name);
         digest_input.push('\0');
         digest_input.push_str(text);
@@ -429,7 +438,7 @@ fn write_packs() -> Result<PathBuf> {
     }
     let digest = util::sha256_hex(digest_input.as_bytes());
     let root = util::cache_dir().join("packs").join(&digest[..16]);
-    for (directory, files) in [("facts", FACTS_PACK), ("models", MODELS_PACK), ("go-facts", GO_FACTS_PACK), ("go-models", GO_MODELS_PACK), ("java-models", JAVA_MODELS_PACK)] {
+    for (directory, files) in [("facts", FACTS_PACK), ("models", MODELS_PACK), ("go-facts", GO_FACTS_PACK), ("go-models", GO_MODELS_PACK), ("java-models", JAVA_MODELS_PACK), ("python-models", PYTHON_MODELS_PACK)] {
         let target = root.join(directory);
         std::fs::create_dir_all(&target).with_context(|| format!("creating {}", target.display()))?;
         for (name, text) in files {
