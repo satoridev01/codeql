@@ -1908,6 +1908,8 @@ fn run_group_steps(
             let mut rounds = 0;
             // The answer to a harmless value that no field repair addresses: a validator's.
             let mut prefix_from: Option<crate::driver::Response> = None;
+            // A refusal of the attacked input's type (`order_id: int`): no payload is one.
+            let mut typed: Option<String> = None;
             for _ in 0..4 {
                 let Some(spec) = exploit::harmless_request(&shaped, &session.auth) else { break };
                 let answer = session.sandbox.send(&spec);
@@ -1924,6 +1926,13 @@ fn run_group_steps(
                             // What the program said instead: the next repair to learn.
                             let said: String = answer.body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
                             progress.debug(format!("answered {} with nothing to repair: {said}", answer.status));
+                            let input = session.candidate.input.as_ref().and_then(|plan| plan.names.first().cloned()).unwrap_or_default();
+                            if let Some(kind) = crate::repair::type_refusal(&answer.body).filter(|_| !input.is_empty() && answer.body.contains(&input)) {
+                                typed = Some(format!(
+                                    "the program accepts only {kind} for `{input}` (answered {}: {said}); no request can carry a payload through the reported source",
+                                    answer.status
+                                ));
+                            }
                             prefix_from = Some(answer);
                         }
                         break;
@@ -1959,6 +1968,10 @@ fn run_group_steps(
                         }
                     }
                 }
+            }
+            if let Some(reason) = typed.filter(|_| exploitation.outcome == "not-reproduced") {
+                progress.debug(reason.clone());
+                exploitation.reason = Some(reason);
             }
             if rounds > 0 {
                 progress.debug(format!("answered 400/422: other fields repaired in {rounds} round(s) from the framework's message"));

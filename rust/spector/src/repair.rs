@@ -94,6 +94,19 @@ fn type_for(expected: &str) -> Option<&'static str> {
 /// A value of the shape a validator's message asks of the attacked input, to write before the
 /// verifier's own: what `must start with "X"` names, or a git URL, a URL or an e-mail address.
 pub fn validator_prefix(answer: &str) -> Option<String> {
+    // A type no value can be shaped into is no validator's shape.
+    if type_refusal(answer).is_some() {
+        return None;
+    }
+    // Links the message carries (pydantic's `"url":"https://errors.pydantic.dev/..."`) ask for
+    // no URL.
+    let answer: String = answer
+        .split_whitespace()
+        .flat_map(|word| word.split(',').map(|part| part.to_string()).collect::<Vec<_>>())
+        .filter(|part| !part.contains("://"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let answer = answer.as_str();
     let lower = answer.to_ascii_lowercase();
     for phrase in ["must start with", "must begin with", "should start with", "has to start with"] {
         if let Some(position) = lower.find(phrase) {
@@ -114,6 +127,24 @@ pub fn validator_prefix(answer: &str) -> Option<String> {
         Some("https://example.com/".to_string())
     } else if asks(&["e-mail", "email"]) {
         Some("spector@example.com".to_string())
+    } else {
+        None
+    }
+}
+
+/// The type a framework's refusal says the input must be, when no payload can be one: pydantic's
+/// `int_parsing` (`Input should be a valid integer`), Spring's failed conversion to `int`.
+pub fn type_refusal(answer: &str) -> Option<&'static str> {
+    let lower = answer.to_ascii_lowercase();
+    let says = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    if says(&["int_parsing", "valid integer", "must be an integer", "is not an integer", "to required type 'int'", "to required type 'long'", "to required type 'java.lang.integer'", "to required type 'java.lang.long'"]) {
+        Some("an integer")
+    } else if says(&["float_parsing", "decimal_parsing", "valid number", "must be a number", "is not a number", "numberformatexception"]) {
+        Some("a number")
+    } else if says(&["bool_parsing", "valid boolean", "must be a boolean"]) {
+        Some("a boolean")
+    } else if says(&["uuid_parsing", "valid uuid", "must be a uuid"]) {
+        Some("a UUID")
     } else {
         None
     }
@@ -183,6 +214,19 @@ pub fn repair(candidate: &Candidate, sent: Option<&str>, answer: &str) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_of_the_inputs_type_asks_for_no_prefix() {
+        // Damn-Vulnerable-RESTaurant's `order_id: int`: pydantic's link is no URL to send.
+        let pydantic = r#"{"detail":[{"type":"int_parsing","loc":["path","order_id"],"msg":"Input should be a valid integer, unable to parse string as an integer","input":"spector26b912","url":"https://errors.pydantic.dev/2.5/v/int_parsing"}]}"#;
+        assert_eq!(type_refusal(pydantic), Some("an integer"));
+        assert_eq!(validator_prefix(pydantic), None);
+        let link_only = r#"{"detail":[{"type":"value_error","msg":"Value error, invalid name","url":"https://errors.pydantic.dev/2.5/v/value_error"}]}"#;
+        assert_eq!(validator_prefix(link_only), None, "a link in the message is not a URL asked for");
+        assert_eq!(validator_prefix(r#"{"error":"source must be a valid URL"}"#).as_deref(), Some("https://example.com/"));
+        assert_eq!(type_refusal("Failed to convert value of type 'java.lang.String' to required type 'long'"), Some("an integer"));
+        assert_eq!(type_refusal(r#"{"error":"name is required"}"#), None);
+    }
 
     #[test]
     fn a_validators_message_says_what_the_value_must_look_like() {
