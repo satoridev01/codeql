@@ -973,8 +973,93 @@ fn aspnet_route(root: &Path, file: &str, lines: &[&str], index: usize) -> Option
         }
     }
     .replace("[controller]", &controller);
+    if prefix.is_empty() && path.is_empty() {
+        // No route on the action or its class: conventional routing, the pattern the program maps
+        // (`{controller=Home}/{action=Index}/{id?}`) filled with the controller's and the action's
+        // names (`HomeController.SqlInjection` is `/Home/SqlInjection`).
+        let action = action_name(lines, at)?;
+        let pattern = conventional_pattern(root)?;
+        let mut segments: Vec<String> = Vec::new();
+        for segment in pattern.split('/').filter(|segment| !segment.is_empty()) {
+            let inner = segment.trim_start_matches('{').trim_end_matches('}');
+            if !segment.starts_with('{') {
+                segments.push(segment.to_string());
+            } else if inner.starts_with("controller") {
+                segments.push(controller.clone());
+            } else if inner.starts_with("action") {
+                segments.push(action.clone());
+            } else if inner.ends_with('?') || inner.contains('=') {
+                // An optional or defaulted parameter (`{id?}`): left out.
+                continue;
+            } else {
+                // A required parameter of its own (`{area}`): not one the action names.
+                return None;
+            }
+        }
+        return Some((method.to_string(), format!("/{}", segments.join("/"))));
+    }
     let full = if path.starts_with('/') { path } else { join_route(&prefix, &path) };
     Some((method.to_string(), join_route("", &full)))
+}
+
+/// The name of the action below an attribute on line `at`: `[ActionName("x")]` above it, else
+/// the method's own name (`public IActionResult SqlInjection(`).
+fn action_name(lines: &[&str], at: usize) -> Option<String> {
+    for line in lines.iter().skip(at).take(12) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("[ActionName(") {
+            return first_literal(rest);
+        }
+        if trimmed.starts_with("public ") && trimmed.contains('(') {
+            let before = trimmed.split('(').next()?;
+            let name = before.split_whitespace().last()?;
+            return (!name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')).then(|| name.to_string());
+        }
+    }
+    None
+}
+
+/// The conventional route pattern a program maps (`app.MapControllerRoute(name: "default",
+/// pattern: "{controller=Home}/{action=Index}/{id?}")`, `routes.MapRoute(...)`), or the default
+/// one of `MapDefaultControllerRoute()`.
+fn conventional_pattern(root: &Path) -> Option<String> {
+    let mut pending = vec![(root.to_path_buf(), 0usize)];
+    let mut read = 0;
+    while let Some((directory, depth)) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if depth < 4 && !name.starts_with('.') && !SKIPPED.contains(&name.as_str()) && !not_the_program(&name) {
+                    pending.push((path, depth + 1));
+                }
+                continue;
+            }
+            if !name.ends_with(".cs") || read >= 400 {
+                continue;
+            }
+            read += 1;
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            if text.contains("MapDefaultControllerRoute") {
+                return Some("{controller=Home}/{action=Index}/{id?}".to_string());
+            }
+            for marker in ["MapControllerRoute(", "MapRoute("] {
+                let Some(at) = text.find(marker) else { continue };
+                let call: String = text[at..].chars().take(400).collect();
+                let call = call.split(");").next().unwrap_or_default();
+                // `pattern: "..."` / `template: "..."`, else the second literal (name, pattern).
+                let named = ["pattern:", "template:", "url:"].iter().find_map(|key| call.split(key).nth(1).and_then(first_literal));
+                let found = named.or_else(|| {
+                    let literals: Vec<String> = call.split('"').skip(1).step_by(2).map(str::to_string).collect();
+                    literals.get(1).cloned()
+                });
+                if let Some(pattern) = found.filter(|pattern| pattern.contains("{controller")) {
+                    return Some(pattern);
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1167,6 +1252,15 @@ mod tests {
         assert_eq!(stack_of(&[("Web.csproj", "<Project Sdk=\"Microsoft.NET.Sdk.Web\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>")], Language::CSharp, "Program.cs"), "dotnet-8.0");
         assert_eq!(stack_of(&[("pom.xml", "<project><properties><java.version>17</java.version></properties></project>")], Language::Java, "src/A.java"), "java-maven", "21 builds a release 17");
         assert_eq!(stack_of(&[("pom.xml", "<project><properties><java.version>25</java.version></properties></project>")], Language::Java, "src/A.java"), "java-maven-25");
+
+        // ASP.NET's conventional routing: an action without a route of its own or of its class is
+        // the program's pattern filled with the controller's and the action's names (AspGoat).
+        let mvc = crate::util::temp_dir("spector-conventions-mvc").unwrap();
+        write(&mvc, "Program.cs", "var app = builder.Build();\napp.MapControllerRoute(\n    name: \"default\",\n    pattern: \"{controller=Account}/{action=Login}/{id?}\");\napp.Run();\n");
+        write(&mvc, "Controllers/HomeController.cs", "public class HomeController : Controller\n{\n    [HttpGet]\n    public IActionResult SqlInjection(string id)\n    {\n        var cmd = new SqlCommand(\"SELECT \" + id);\n        return View();\n    }\n\n    [HttpPost]\n    [ActionName(\"Ping\")]\n    public IActionResult RunPing(string domain)\n    {\n        return View();\n    }\n}\n");
+        assert_eq!(route(&mvc, "Controllers/HomeController.cs", 6), Some(("GET".to_string(), "/Home/SqlInjection".to_string())));
+        assert_eq!(route(&mvc, "Controllers/HomeController.cs", 13), Some(("POST".to_string(), "/Home/Ping".to_string())));
+        let _ = std::fs::remove_dir_all(mvc);
 
         let rb_root = crate::util::temp_dir("spector-conventions-rb").unwrap();
         write(&rb_root, "Gemfile", "gem 'sinatra'\n");
