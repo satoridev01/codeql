@@ -97,9 +97,25 @@ PROGRAMS: Dict[str, "re.Pattern[str]"] = {
     "ruby": re.compile(r"\bRails\.application\b|<\s*Sinatra::Base\b|^\s*require\s+['\"]sinatra['\"]|\bRack::Builder\b|"
                        r"\bRoda\b|\bHanami::App\b", re.M),
     "csharp": re.compile(r"\bWebApplication\.Create(?:Slim)?Builder\b|\bCreateHostBuilder\b|\bUseStartup<|\bstatic\s+(?:async\s+\w+\s+|void\s+)Main\s*\("),
+    # C and C++: a program's entry point.
+    "cpp": re.compile(r"^\s*(?:int|void)\s+w?main\s*\(", re.M),
 }
 
 DIALECTS: Dict[str, Dialect] = {
+    # C and C++: what a native program serves requests with (sockets, the common HTTP libraries)
+    # and the APIs the sanitizers and the oracles prove (memory, commands, files, SQL).
+    "cpp": Dialect(
+        (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"),
+        _COMMON_SKIPPED | {"3rdparty", "thirdparty", "external", "extern", "deps", "contrib", "Resources"},
+        {
+            "memory": re.compile(r"\b(?:memcpy|memmove|strcpy|strncpy|strcat|strncat|sprintf|vsprintf|gets|sscanf|alloca)\s*\("),
+            "command": re.compile(r"\b(?:system|popen|execl|execlp|execle|execv|execvp|execve)\s*\("),
+            "path": re.compile(r"\b(?:fopen|open|unlink|remove|rename|mkdir|opendir)\s*\(|\bstd::(?:ifstream|ofstream|fstream)\b"),
+            "sql": re.compile(r"\b(?:sqlite3_exec|sqlite3_prepare(?:_v2)?|mysql_query|mysql_real_query|PQexec)\s*\("),
+        },
+        re.compile(r"\b(?:accept|recv|recvfrom|listen)\s*\(|\bmg_\w+\s*\(|\bMHD_\w+\s*\(|\bevhttp_\w+\s*\(|"
+                   r"\b(?:boost::)?asio::|\bhttplib::|\bcrow::|\bdrogon::|\bPistache::|\bcivetweb\b"),
+    ),
     "go": Dialect(
         (".go",), _COMMON_SKIPPED,
         {
@@ -317,7 +333,7 @@ def handler_bodies(text: str) -> List[str]:
 
 def screen(root: Path, language: str = "rust") -> Screen:
     """What the tree of `root` shows, read in `language` (the adapter's name, or GitHub's)."""
-    key = {"c#": "csharp", "typescript": "javascript"}.get(language.lower(), language.lower())
+    key = {"c#": "csharp", "typescript": "javascript", "c++": "cpp", "c": "cpp"}.get(language.lower(), language.lower())
     dialect = DIALECTS.get(key)
     if dialect is not None:
         return _screen_dialect(root, dialect, PROGRAMS[key], go_modules=key == "go")

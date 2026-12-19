@@ -124,6 +124,15 @@ class Screens(unittest.TestCase):
                                                                   "    return Files.readString(Paths.get(n));\n  }\n}\n"}), "java")
         self.assertEqual(spring.direct, ("path",))
         self.assertGreater(spring.score, 0)
+        # C and C++: a server's handler reading the request into a buffer it copies (any native
+        # HTTP or socket server); a tree of headers and no `main` is a library.
+        native = screen.screen(self.tree({"CMakeLists.txt": "project(srv CXX)\n",
+                                          "src/server.cpp": "int main(int argc, char** argv) {\n  return serve();\n}\n"
+                                                            "static int handler(struct mg_connection* c) {\n  char buf[64];\n  int n = mg_read(c, buf, 4096);\n"
+                                                            "  memcpy(buf, buf + 1, n);\n  return 0;\n}\n"}), "C++")
+        self.assertEqual((native.direct, screen.skip_reason(native)), (("memory",), None))
+        headers = screen.screen(self.tree({"include/codec.h": "int decode(const char* in, char* out);\n", "src/codec.c": "int decode(const char* in, char* out) { strcpy(out, in); return 0; }\n"}), "C")
+        self.assertEqual(screen.skip_reason(headers), "library")
 
     def test_code_that_serves_no_request_has_no_program_to_drive(self):
         library = screen.screen(self.tree({"index.js": "module.exports = (p) => require('fs').readFileSync(p);\n"}), "javascript")

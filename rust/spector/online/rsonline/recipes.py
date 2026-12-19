@@ -851,7 +851,8 @@ PRIOR_RATE = 0.05
 PRIOR_WEIGHT = 10.0
 #: The screen's families and the classes they stand for.
 FAMILY_CLASSES = {"path": "path-traversal", "command": "command-injection", "sql": "sql-injection", "ssrf": "ssrf",
-                  "xss": "xss", "allocation": "uncontrolled-allocation", "log": "log-injection"}
+                  "xss": "xss", "allocation": "uncontrolled-allocation", "log": "log-injection",
+                  "memory": "memory-corruption"}
 
 
 def class_yields(events: Sequence[Mapping[str, Any]]) -> Dict[str, float]:
