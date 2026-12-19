@@ -623,6 +623,24 @@ impl DockerSandbox {
         Err(StageError::Build(format!("the plan's build failed:\n{}", crate::sandbox::build_failure(&built.combined(), built.code))))
     }
 
+    /// Writes `body` (its bytes, or `hex:` bytes) to the program's port from inside its container
+    /// and reads what it answers until it closes or goes quiet: a native server's own protocol.
+    fn send_raw(&mut self, port: u16, body: &str) -> Response {
+        let bytes = match body.strip_prefix("hex:") {
+            Some(hex) => (0..hex.len() / 2).filter_map(|at| u8::from_str_radix(&hex[at * 2..at * 2 + 2], 16).ok()).collect::<Vec<u8>>(),
+            None => body.as_bytes().to_vec(),
+        };
+        let target = format!("TCP:127.0.0.1:{port}");
+        let output = self.exec(&["socat", "-t", "3", "-T", "10", "-", &target], Some(&bytes), Duration::from_secs(30));
+        let answered = output.ok() || !output.stdout.is_empty();
+        Response {
+            status: if answered { 200 } else { 0 },
+            body: String::from_utf8_lossy(&output.stdout).into_owned(),
+            error: (!answered).then(|| format!("the program did not answer on its port: {}", util::clip(&output.combined(), 200))),
+            ..Response::default()
+        }
+    }
+
     /// Runs a plan's commands at the repository's root in a build container of its stack.
     fn planned(&mut self, stack: &str, script: &str, network: bool, timeout: Duration) -> Output {
         let proxy = download_proxy(network);
@@ -1470,6 +1488,9 @@ impl Sandbox for DockerSandbox {
         let Some(port) = self.port else {
             return Response { error: Some("the program is not running".to_string()), ..Response::default() };
         };
+        if spec.method == "RAW" {
+            return self.send_raw(port, spec.body.as_deref().unwrap_or_default());
+        }
         let mut args = vec!["curl".to_string()];
         if self.tls {
             args.push("-k".to_string());

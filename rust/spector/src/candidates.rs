@@ -377,6 +377,19 @@ fn candidate(
             input = Some(InputPlan { location, names: vec![name.clone()], position: None, siblings: Vec::new(), encoding: None, prefix: None });
             Source { kind: "browser".to_string(), expr, name: Some(name), file: first.location.file.clone(), line: first.location.line, col: first.location.col }
         }
+        None if registration.is_some_and(|first| socket_read(&sources.snippet(&first.location).unwrap_or_else(|| first.message.clone())))
+            && crate::language::Language::of_file(&sink_location.file).starts_with('C') =>
+        {
+            // A native program reads its own socket (`recv`, `recvfrom`, `SSL_read`): not a web
+            // request, the bytes it is sent. The program is started as it listens, and the value
+            // is written to its port as it is (a model may give the protocol's message to put
+            // before it).
+            let first = registration.expect("checked above");
+            let expr = sources.snippet(&first.location).unwrap_or_else(|| first.message.clone());
+            entry = Entry { kind: "socket".to_string(), method: Some("RAW".to_string()), route: Some(String::new()), ..Entry::default() };
+            input = Some(InputPlan { location: InputLocation::Body, names: Vec::new(), position: None, siblings: Vec::new(), encoding: None, prefix: None });
+            Source { kind: "socket".to_string(), expr, name: None, file: first.location.file.clone(), line: first.location.line, col: first.location.col }
+        }
         None if !sink_location.file.ends_with(".rs") && registration.is_some() => {
             // Another language, whose entry points the adapter does not recover from the source:
             // the request is left to a model reading the handler before the attack (its route,
@@ -913,6 +926,19 @@ fn nest_parameter(decorator: &str) -> Option<(InputLocation, Option<String>)> {
         .filter(|name| !name.is_empty() && name.len() <= 60 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
         .map(str::to_string);
     Some((location, named))
+}
+
+/// Whether a source expression reads a socket directly (`recv`, `recvfrom`, `recvmsg`,
+/// `SSL_read`, `BIO_read`, `read` on a connection): a native server's own protocol, not a web
+/// request an embedded HTTP server parsed (those are `mg_read`, `MHD_…`, `evhttp_…`).
+pub fn socket_read(expr: &str) -> bool {
+    let compact: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+    let http = ["mg_", "MHD_", "evhttp_", "httplib", "get_param_value", "get_header_value"];
+    if http.iter().any(|marker| compact.contains(marker)) {
+        return false;
+    }
+    ["recv(", "recvfrom(", "recvmsg(", "SSL_read(", "BIO_read(", "::recv(", "read_some(", "async_read("].iter().any(|read| compact.contains(read))
+        || (compact.contains("read(") && ["sock", "conn", "fd", "client", "peer"].iter().any(|word| compact.to_ascii_lowercase().contains(word)))
 }
 
 /// Where a page's script reads a value of its own URL from: `location.search` (and
@@ -2095,6 +2121,12 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
         assert_eq!(browser_source("req.url"), None, "a server's request is no page's URL");
         assert_eq!(browser_source("window.name"), None);
         assert_eq!(url_parameter_read("const uid = params.get('StudyInstanceUIDs');").as_deref(), Some("StudyInstanceUIDs"));
+        // A native server's own socket, not an embedded HTTP server's request.
+        assert!(socket_read("n = recv(sock, buffer, sizeof(buffer), 0)"));
+        assert!(socket_read("SSL_read(ssl, buf, len)"));
+        assert!(socket_read("read(conn->fd, pdu, length)"));
+        assert!(!socket_read("mg_read(conn, body, sizeof(body))"), "civetweb's body is an HTTP request's");
+        assert!(!socket_read("fread(buf, 1, n, file)"));
         assert_eq!(spring_parameter("@QueryParam(\"patientId\") String "), Some((InputLocation::Query, Some("patientId".to_string()))));
         assert_eq!(spring_parameter("@PathParam(\"study\") String "), Some((InputLocation::Path, Some("study".to_string()))));
         assert_eq!(spring_parameter("@FormParam(\"file\") InputStream "), Some((InputLocation::Form, Some("file".to_string()))));
