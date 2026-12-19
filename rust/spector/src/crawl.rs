@@ -1044,6 +1044,21 @@ fn with_input(candidate: &Candidate, plan: &InputPlan, endpoint: &Endpoint, inpu
 /// the finding plans it otherwise (a path input, which the endpoint's path has no place for, in
 /// the query). `None` when the input has no name to send it under.
 fn on_path(candidate: &Candidate, plan: &InputPlan, endpoint: &Endpoint) -> Option<Candidate> {
+    // A route parameter (Express's `/clock/:face`): a page of the route (`/clock/bgclock`) has
+    // the value in its last segment, which the finding's value takes; pages of the route that
+    // differ only there make the one shape.
+    if plan.location == InputLocation::Path {
+        let trimmed = endpoint.path.trim_end_matches('/');
+        if let (Some(name), Some((prefix, last))) = (plan.names.first(), trimmed.rsplit_once('/')) {
+            if !prefix.is_empty() && !last.is_empty() && endpoint.method.as_deref().is_none_or(|method| method == "GET") {
+                let mut shaped = routed(candidate, "GET", &format!("{prefix}/{{{name}}}"));
+                let mut moved = plan.clone();
+                moved.position = Some(0);
+                shaped.input = Some(moved);
+                return Some(shaped);
+            }
+        }
+    }
     let location = if plan.location == InputLocation::Path { InputLocation::Query } else { plan.location };
     if plan.names.is_empty() && location != InputLocation::Body {
         return None;
@@ -1252,6 +1267,20 @@ mod tests {
         candidate.entry = crate::model::Entry { kind: "request".into(), ..Default::default() };
         candidate.input = Some(InputPlan { location: InputLocation::Query, names: vec!["input".into()], position: None, siblings: Vec::new(), encoding: None, prefix: None });
         candidate
+    }
+
+    #[test]
+    fn a_route_parameter_takes_the_last_segment_of_the_routes_pages() {
+        let mut clock = finding("log-injection", "console.log", "lib/server/clocks.js", "clock");
+        clock.source.expr = "req.params.face".into();
+        clock.input = Some(InputPlan { location: InputLocation::Path, names: vec!["face".into()], position: None, siblings: Vec::new(), encoding: None, prefix: None });
+        let page = parse(r#"<a href="/clock/bgclock">BG clock</a><a href="/clock/clock-color">Color clock</a>"#, "/").endpoints;
+        let shaped = shapes(&clock, &page, 12);
+        let routes: Vec<&str> = shaped.iter().filter_map(|shape| shape.candidate.entry.route.as_deref()).collect();
+        assert!(routes.contains(&"/clock/{face}"), "{routes:?}");
+        assert_eq!(routes.iter().filter(|route| **route == "/clock/{face}").count(), 1, "the route's pages make one shape");
+        let placed = shaped.iter().find(|shape| shape.candidate.entry.route.as_deref() == Some("/clock/{face}")).unwrap();
+        assert_eq!(placed.candidate.input.as_ref().map(|plan| plan.location), Some(InputLocation::Path));
     }
 
     #[test]
