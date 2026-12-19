@@ -127,6 +127,10 @@ pub fn validator_prefix(answer: &str) -> Option<String> {
         Some("https://example.com/".to_string())
     } else if asks(&["e-mail", "email"]) {
         Some("spector@example.com".to_string())
+    } else if asks(&["domain", "hostname", "host name"]) {
+        // A validator that finds a domain in the value (`Matcher.find()`, an unanchored
+        // pattern) lets what follows it through: vulnerable-java-application's `ping`.
+        Some("example.com".to_string())
     } else {
         None
     }
@@ -226,6 +230,7 @@ mod tests {
         assert_eq!(validator_prefix(r#"{"error":"source must be a valid URL"}"#).as_deref(), Some("https://example.com/"));
         assert_eq!(type_refusal("Failed to convert value of type 'java.lang.String' to required type 'long'"), Some("an integer"));
         assert_eq!(type_refusal(r#"{"error":"name is required"}"#), None);
+        assert_eq!(validator_prefix("Invalid domain name: spector26b912 - don't try to hack us!").as_deref(), Some("example.com"));
     }
 
     #[test]
