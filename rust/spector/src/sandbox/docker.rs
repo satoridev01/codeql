@@ -982,7 +982,10 @@ RUN apt-get update -qq && for package in \
       libwebp-dev libgif-dev uuid-dev libicu-dev libpcre2-dev libreadline-dev libncurses-dev libsodium-dev \
       libgcrypt20-dev libgnutls28-dev libmicrohttpd-dev libevent-dev libuv1-dev libwebsockets-dev libcivetweb-dev \
       libfmt-dev libspdlog-dev libgtest-dev libgmock-dev liblua5.4-dev libmariadb-dev libwrap0-dev libdcmtk-dev \
-      libgdcm-dev libssh-dev libarchive-dev libmagic-dev; do \
+      libgdcm-dev libssh-dev libarchive-dev libmagic-dev libminizip-dev liblz4-dev libyaml-dev libgflags-dev \
+      libgoogle-glog-dev libprotobuf-dev protobuf-compiler libunwind-dev libcap-dev libpcap-dev libgmp-dev \
+      libfreetype-dev libfontconfig-dev libtinyxml2-dev libzip-dev libbrotli-dev libnghttp2-dev libldap-dev \
+      libkrb5-dev libpam0g-dev libsasl2-dev libmosquitto-dev libzmq3-dev libmbedtls-dev; do \
       DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$package" >/dev/null 2>&1 \
         || echo "not installed: $package"; \
     done && rm -rf /var/lib/apt/lists/*

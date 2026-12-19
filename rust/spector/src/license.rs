@@ -91,6 +91,8 @@ pub fn detect(root: &Path) -> Finding {
         .filter(|name| {
             let upper = name.to_ascii_uppercase();
             upper.starts_with("LICENSE") || upper.starts_with("LICENCE") || upper.starts_with("COPYING") || upper.starts_with("UNLICENSE")
+                // DCMTK's `COPYRIGHT`, GDCM's `Copyright.txt`: the license's text under another name.
+                || upper.starts_with("COPYRIGHT")
                 // `MIT-LICENSE`, `APACHE-LICENSE.txt`
                 || upper.ends_with("-LICENSE") || upper.contains("-LICENSE.") || upper.ends_with("-LICENCE")
         })
@@ -129,6 +131,14 @@ pub fn refusal(finding: &Finding) -> String {
 mod tests {
     use super::*;
     use crate::util;
+
+    #[test]
+    fn a_license_text_named_copyright_is_read() {
+        let root = crate::util::temp_dir("spector-license-copyright").unwrap();
+        std::fs::write(root.join("Copyright.txt"), "Program: GDCM\n\nRedistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:\n").unwrap();
+        assert!(matches!(detect(&root), Finding::Open { .. }), "{:?}", detect(&root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn evaluates_spdx_expressions() {

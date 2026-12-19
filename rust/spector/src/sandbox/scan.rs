@@ -224,6 +224,19 @@ exit 0"#
     )
 }
 
+/// What stopped a native build, from its output: the first lines of a CMake or Meson error, a
+/// configure check that failed, a compiler's fatal error (a header not found), at most 400
+/// characters; `None` when it said none.
+pub fn native_build_note(output: &str) -> Option<String> {
+    let markers = ["CMake Error", "Configuring incomplete", "Could NOT find", "Please install", "ERROR: Dependency", "configure: error:", "fatal error:", "No targets specified"];
+    let lines: Vec<&str> = output.lines().filter(|line| markers.iter().any(|marker| line.contains(marker))).take(4).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let said: String = lines.iter().map(|line| line.trim()).collect::<Vec<_>>().join(" | ");
+    Some(format!("the native build did not complete, so CodeQL saw only what compiled: {}", crate::util::clip(&said, 400)))
+}
+
 /// Where the Java extractor keeps the jars it downloads for buildless extraction: in the shared
 /// dependency volume, so each jar is downloaded once for every scan on the host.
 const JAVA_DEPENDENCY_DIR_ENV: &str = "CODEQL_EXTRACTOR_JAVA_OPTION_BUILDLESS_DEPENDENCY_DIR";
@@ -437,6 +450,13 @@ pub fn scan(request: &Request) -> Result<(String, Vec<String>), String> {
         args: &[],
         timeout: remaining(120),
     });
+    if cpp {
+        // A native build that did not configure or compile still leaves a database (of what
+        // compiled, maybe nothing): what stopped it is said, the library it wanted among it.
+        if let Some(note) = native_build_note(&extracted.combined()) {
+            notes.push(note);
+        }
+    }
     if !extracted.ok() {
         let why = if extracted.timed_out { " within the time limit" } else { "" };
         return Err(format!(
@@ -527,6 +547,10 @@ mod tests {
             std::fs::write(work.join("src/Makefile"), "all:\n\tfalse\n").unwrap();
             assert!(std::process::Command::new("sh").arg("-c").arg(&local).output().unwrap().status.success());
         }
+        let said = "-- Looking for C++ include minizip/zip.h - not found\nCMake Error at OrthancFramework/Resources/CMake/MinizipConfiguration.cmake:49 (message):\n  Please install the libminizip-dev package\n-- Configuring incomplete, errors occurred!\n";
+        let note = native_build_note(said).unwrap();
+        assert!(note.contains("Please install the libminizip-dev package") && note.contains("CMake Error"), "{note}");
+        assert!(native_build_note("[100%] Built target app\n").is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 
