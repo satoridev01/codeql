@@ -65,7 +65,7 @@ RUN apt-get update -qq \
 /// Renders the page on standard input and prints the document as the scripts left it.
 const BROWSER_SCRIPT: &str = "cat > /tmp/page.html && exec timeout 45 chromium --headless --no-sandbox --disable-gpu \
     --disable-dev-shm-usage --no-first-run --no-default-browser-check --disable-extensions --disable-sync \
-    --user-data-dir=/tmp/profile --virtual-time-budget=3000 --dump-dom file:///tmp/page.html 2>/dev/null";
+    --user-data-dir=/tmp/profile --virtual-time-budget=3000 --dump-dom file:///tmp/page.html 2>/tmp/chromium.err";
 pub(super) const USER: &str = "10001:10001";
 /// What the name of every container, image, network and volume of the adapter starts with.
 pub(super) const PREFIX: &str = "codeql-";
@@ -1602,7 +1602,13 @@ impl Sandbox for DockerSandbox {
         }
         let rendered = docker(&["exec", "-i", &name, "sh", "-c", BROWSER_SCRIPT], Some(html.as_bytes()), Duration::from_secs(90));
         if rendered.stdout.is_empty() {
-            return Err(format!("the browser rendered nothing: {}", util::clip(&rendered.combined(), 300)));
+            // What the browser said, then a fresh browser for the next page: one that hung until
+            // its timeout left the next renders empty at once (zerove/opencodepro).
+            let said = docker(&["exec", &name, "sh", "-c", "grep -v -i dbus /tmp/chromium.err | tail -c 400"], None, QUICK).out();
+            let _ = docker(&["rm", "-f", "-v", &name], None, QUICK);
+            self.browser_started = false;
+            let exit = if rendered.combined().trim().is_empty() { String::new() } else { format!("{}; ", util::clip(&rendered.combined(), 200)) };
+            return Err(format!("the browser rendered nothing: {exit}{}", util::clip(said.trim(), 300)));
         }
         Ok(rendered.out())
     }
