@@ -129,8 +129,24 @@ pub fn remedy(plan: &BuildPlan, printed: &str) -> Option<BuildPlan> {
             *command = command.replace("mvnw ", &format!("mvnw {skip} ")).replace("mvn ", &format!("mvn {skip} "));
         }
     }
+    // A project that pins an old maven-dependency-plugin (2.4 in Bahmni's), whose `copy` and
+    // `unpack` do not take `-Dartifact` ("The parameters 'artifactItems' … are missing or
+    // invalid"): those goals are run with a version that does.
+    if printed.contains("maven-dependency-plugin:2.") && printed.contains("'artifactItems'") {
+        for command in fixed.fetch.iter_mut().chain(fixed.build.iter_mut()).filter(|command| maven(command) && command.contains("-Dartifact=")) {
+            for goal in ["copy", "unpack"] {
+                *command = command
+                    .replace(&format!("org.apache.maven.plugins:maven-dependency-plugin:{goal}"), &format!("org.apache.maven.plugins:maven-dependency-plugin:{DEPENDENCY_PLUGIN}:{goal}"))
+                    .replace(&format!(" dependency:{goal} "), &format!(" org.apache.maven.plugins:maven-dependency-plugin:{DEPENDENCY_PLUGIN}:{goal} "));
+            }
+        }
+    }
     (fixed.fetch != plan.fetch || fixed.build != plan.build).then_some(fixed)
 }
+
+/// The maven-dependency-plugin a plan's `copy` or `unpack` of a single artifact runs with when
+/// the project pins one too old for `-Dartifact`.
+const DEPENDENCY_PLUGIN: &str = "3.6.1";
 
 fn here() -> String {
     ".".to_string()
@@ -369,6 +385,16 @@ mod tests {
         assert!(skipped.fetch[0].contains("mvn -Dexec.skip=true -B") && skipped.build[0].contains("mvn -Dexec.skip=true -B"), "{:?}", skipped);
         assert!(remedy(&skipped, bundler).is_none(), "already skipped");
         assert!(remedy(&plan, "[ERROR] COMPILATION ERROR").is_none());
+        // Bahmni's pinned maven-dependency-plugin 2.4 takes no `-Dartifact`.
+        let platform = BuildPlan {
+            fetch: vec!["mvn -B -q org.apache.maven.plugins:maven-dependency-plugin:copy -Dartifact=org.openmrs.web:openmrs-webapp:2.8.10:war -DoutputDirectory=platform".to_string()],
+            build: Vec::new(),
+            ..plan.clone()
+        };
+        let old = "[ERROR] Failed to execute goal org.apache.maven.plugins:maven-dependency-plugin:2.4:copy (default-cli) on project bahmni: The parameters 'artifactItems' for goal org.apache.maven.plugins:maven-dependency-plugin:2.4:copy are missing or invalid";
+        let newer = remedy(&platform, old).unwrap();
+        assert!(newer.fetch[0].contains("org.apache.maven.plugins:maven-dependency-plugin:3.6.1:copy -Dartifact="), "{:?}", newer.fetch);
+        assert!(remedy(&newer, old).is_none(), "already a version that takes it");
     }
 
     #[test]
