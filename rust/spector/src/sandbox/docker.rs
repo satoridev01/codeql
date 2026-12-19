@@ -289,6 +289,17 @@ impl DockerSandbox {
         }
     }
 
+    /// The program container's memory: a planned program's working copy (`/app`, a tmpfs of up
+    /// to 3g) and the program share it, and HAPI FHIR's copy was killed at the 1g every program
+    /// had; a program the adapter builds itself keeps the default.
+    fn program_memory(&self) -> &str {
+        if self.target.launch.plan.is_some() {
+            &self.options.planned_memory
+        } else {
+            &self.options.memory
+        }
+    }
+
     /// The containers of the sandbox that work at once: the program, every service, and the
     /// browser when an oracle renders a page. The marker (a callback listener) and the files
     /// container stay idle beside them and take no slot, so two programs with a database each
@@ -1821,6 +1832,8 @@ impl DockerSandbox {
         let tmpfs = |path: &str, size: &str, exec: bool| {
             format!("{path}:rw,nosuid,{}size={size},uid=10001,gid=10001,mode=0755", if exec { "exec," } else { "" })
         };
+        let memory = self.program_memory().to_string();
+        let memory = memory.as_str();
         args.extend(
             [
                 "--network", &self.name("net"), "--network-alias", "app", "--read-only",
@@ -1833,13 +1846,14 @@ impl DockerSandbox {
                 "-v", &format!("{}:/spector-bin:ro", self.name("bin")),
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                 "--pids-limit", &self.options.pids.to_string(),
-                "--memory", &self.options.memory, "--memory-swap", &self.options.memory,
+                "--memory", memory, "--memory-swap", memory,
                 "--cpus", &self.options.cpus, "--user", USER, "--init", "--workdir", "/app",
                 "--log-driver", "json-file", "--log-opt", "max-size=5m", "--log-opt", "max-file=1",
                 "-e", "HOME=/tmp", "-e", &format!("{SINK_LOG_ENV}=/spector-sink/hits"),
                 // The JVM takes its home from the user database, where the sandbox's user has
                 // no entry: a program that keeps its data under it (`~/.OpenMRS`) gets `/tmp`.
-                "-e", "JAVA_TOOL_OPTIONS=-Duser.home=/tmp",
+                // Its heap may take 40% of the container's memory, which also holds `/app`.
+                "-e", "JAVA_TOOL_OPTIONS=-Duser.home=/tmp -XX:MaxRAMPercentage=40",
             ]
             .iter()
             .map(|arg| (*arg).to_string()),
@@ -2231,6 +2245,24 @@ mod tests {
             model_fix: false,
             slot_wait: Duration::ZERO,
         }
+    }
+
+    #[test]
+    fn a_planned_program_has_room_for_its_working_copy() {
+        assert_eq!(sandbox(None).program_memory(), "1g");
+        let plan = crate::build_agent::BuildPlan {
+            stack: "java-maven-21".to_string(),
+            fetch: Vec::new(),
+            build: Vec::new(),
+            start: "java -jar target/app.war".to_string(),
+            env: Default::default(),
+            workdir: ".".to_string(),
+            by_convention: false,
+            learned: false,
+        };
+        let planned = sandbox(Some(plan));
+        assert_eq!(planned.program_memory(), planned.options.planned_memory);
+        assert_ne!(planned.program_memory(), "1g");
     }
 
     #[test]

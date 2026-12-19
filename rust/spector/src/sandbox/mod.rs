@@ -26,6 +26,10 @@ pub struct Options {
     /// Limits of the running program.
     pub cpus: String,
     pub memory: String,
+    /// The memory of a program a plan builds and starts (a Java application server, a Node
+    /// monorepo): its working copy of the repository and the build's output live in its memory
+    /// (`/app` is a tmpfs) beside the program. `SPECTOR_PROGRAM_MEMORY`, 6g by default.
+    pub planned_memory: String,
     pub pids: u32,
     /// Limits of the compilation.
     pub build_jobs: usize,
@@ -76,6 +80,7 @@ impl Default for Options {
         Options {
             cpus: "2".to_string(),
             memory: "1g".to_string(),
+            planned_memory: env_memory("SPECTOR_PROGRAM_MEMORY").unwrap_or_else(|| "6g".to_string()),
             pids: 256,
             build_jobs: env_number::<usize>("SPECTOR_BUILD_JOBS").filter(|jobs| (1..=64).contains(jobs)).unwrap_or(parallelism.clamp(1, 8)),
             build_memory: env_memory("SPECTOR_BUILD_MEMORY").unwrap_or_else(|| "8g".to_string()),
