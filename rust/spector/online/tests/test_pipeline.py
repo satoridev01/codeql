@@ -52,6 +52,27 @@ class VerifyArgvTest(unittest.TestCase):
 
 
 
+class CatalogTest(unittest.TestCase):
+    def test_every_class_the_adapter_drives_is_one_the_pass_drives(self):
+        # The adapter's catalog (`src/classes.rs`) is where an oracle is mapped to a class: a
+        # class it drives that the pass does not know would be skipped before verification.
+        import re
+        catalog = (Path(__file__).resolve().parents[2] / "src" / "classes.rs").read_text(encoding="utf-8")
+        driven = set()
+        for entry in catalog.split("ClassInfo {")[1:]:
+            name = re.search(r'class: "([a-z0-9-]+)"', entry)
+            if name and "Drive::Driven(" in entry.split("description:")[0]:
+                driven.add(name.group(1))
+        self.assertTrue(driven, "the catalog was read")
+        self.assertEqual(sorted(driven - pipeline_module.DRIVEN_CLASSES), [])
+
+    def test_a_page_and_a_native_socket_are_driven(self):
+        page = {"class": "xss", "severity": "high", "entry": {"kind": "browser", "route": "/"}}
+        socket = {"class": "memory-corruption", "severity": "critical", "entry": {"kind": "socket", "route": ""}}
+        self.assertIsNone(pipeline_module.is_drivable(page, "medium"))
+        self.assertIsNone(pipeline_module.is_drivable(socket, "medium"))
+
+
 class VerifyQueueTest(unittest.TestCase):
     def pipeline(self, *arguments):
         out = tempfile.mkdtemp()
