@@ -1957,6 +1957,13 @@ impl DockerSandbox {
                 }
                 let Some(answer) = reply else { continue };
                 if answer.status != 404 {
+                    // Serving, but only its installation: planned again, with the installation
+                    // done unattended.
+                    if let Some(location) = crate::sandbox::installation_redirect(answer.status, answer.header("location")) {
+                        return Err(StageError::Start(format!(
+                            "the program waits for its first-run installation: it answers `/` with a redirect to its installation page `{location}`; plan its unattended installation"
+                        )));
+                    }
                     return Ok(());
                 }
                 // A 404 from an application server that is still deploying the application is

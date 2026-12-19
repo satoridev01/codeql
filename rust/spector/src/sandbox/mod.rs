@@ -548,6 +548,17 @@ pub fn still_deploying(logs: &str) -> bool {
     wildfly_booting || wildfly_deploying || tomcat_deploying
 }
 
+/// Where a program that waits for its first-run installation sends every request: a redirect
+/// to its installation page (OpenMRS's `initialsetup`, an `install`, `installer` or
+/// `installation` path), which no handler behind it is reached past until the program is
+/// installed. Not a first account's sign-up (`/setup`, `/onboarding`), which the sign-in drives.
+pub fn installation_redirect(status: u16, location: Option<&str>) -> Option<String> {
+    let location = location?;
+    let path = location.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+    let installing = path.split('/').any(|segment| segment.contains("install") || segment == "initialsetup");
+    (matches!(status, 301 | 302 | 303 | 307 | 308) && installing).then(|| location.to_string())
+}
+
 /// Whether an application server's output says a deployment ended, deployed or not: what ends
 /// `still_deploying`, read from the end of the output when its start has scrolled out.
 pub fn deployment_ended(logs: &str) -> bool {
@@ -733,6 +744,11 @@ mod tests {
         assert!(!still_deploying("Listening on :8080\n"));
         assert!(!deployment_ended("liquibase: ChangeSet ran successfully\n"));
         assert!(deployment_ended("WFLYSRV0025: WildFly started in 61234ms\n"));
+        assert_eq!(installation_redirect(302, Some("http://app:8080/initialsetup")).as_deref(), Some("http://app:8080/initialsetup"));
+        assert!(installation_redirect(302, Some("/wp-admin/install.php")).is_some());
+        assert!(installation_redirect(302, Some("/setup")).is_none(), "a first account's sign-up is the sign-in's");
+        assert!(installation_redirect(302, Some("/login?next=/install")).is_none(), "only the path counts");
+        assert!(installation_redirect(200, Some("/initialsetup")).is_none());
     }
 
     #[test]
