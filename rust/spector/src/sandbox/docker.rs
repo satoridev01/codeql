@@ -289,11 +289,13 @@ impl DockerSandbox {
         }
     }
 
-    /// The most containers the sandbox runs at once: the marker, the program, the files
-    /// container, every service, and the browser when an oracle renders a page. A build container
-    /// runs before the program, so it does not add.
+    /// The containers of the sandbox that work at once: the program, every service, and the
+    /// browser when an oracle renders a page. The marker (a callback listener) and the files
+    /// container stay idle beside them and take no slot, so two programs with a database each
+    /// fit in a unit of low priority's reach of the AI pool. A build container runs in the
+    /// program's slot, before it.
     fn slot_weight(&self) -> usize {
-        3 + self.target.services.len() + usize::from(self.target.renders_html)
+        1 + self.target.services.len() + usize::from(self.target.renders_html)
     }
 
     /// Holds the host's container slots for this sandbox before its first container, in the pool
@@ -2199,6 +2201,19 @@ mod tests {
             model_fix: false,
             slot_wait: Duration::ZERO,
         }
+    }
+
+    #[test]
+    fn a_sandbox_weighs_the_containers_that_work_not_its_idle_helpers() {
+        let mut alone = sandbox(None);
+        assert_eq!(alone.slot_weight(), 1, "the program alone");
+        alone.target.services.push(crate::sandbox::services::Service::Postgres);
+        alone.target.renders_html = true;
+        assert_eq!(alone.slot_weight(), 3, "with its database and the browser");
+        // Two programs with a database each fit in a unit of low priority's reach of the AI pool.
+        let reach = crate::sandbox::slots::Slots::with_priority(std::env::temp_dir(), crate::sandbox::slots::Sizes::new(18, 6, 3), true)
+            .reach(crate::sandbox::slots::Pool::Ai);
+        assert!(2 * (1 + 1) <= reach, "reach {reach}");
     }
 
     /// The value of the last `-e NAME=…` of a `docker run` (the one Docker keeps).
