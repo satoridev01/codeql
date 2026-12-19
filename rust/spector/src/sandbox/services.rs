@@ -206,13 +206,35 @@ impl Service {
                 ("PG_PASSWORD", PASSWORD.to_string()),
                 ("PG_DB", DATABASE.to_string()),
                 ("PG_DATABASE", DATABASE.to_string()),
-                ("POSTGRES_HOST", alias),
-                ("POSTGRES_PORT", port),
+                ("POSTGRES_HOST", alias.clone()),
+                // The FastAPI full-stack template's spelling (Damn-Vulnerable-RESTaurant's too).
+                ("POSTGRES_SERVER", alias.clone()),
+                ("POSTGRES_PORT", port.clone()),
                 ("POSTGRES_USER", USER.to_string()),
                 ("POSTGRES_PASSWORD", PASSWORD.to_string()),
                 ("POSTGRES_DB", DATABASE.to_string()),
+                // The generic spellings, for the first relational service.
+                ("DB_HOST", alias),
+                ("DB_PORT", port),
+                ("DB_USER", USER.to_string()),
+                ("DB_PASSWORD", PASSWORD.to_string()),
+                ("DB_NAME", DATABASE.to_string()),
             ],
-            Service::Mysql => vec![("DATABASE_URL", self.url()), ("MYSQL_URL", self.url())],
+            Service::Mysql => vec![
+                ("DATABASE_URL", self.url()),
+                ("MYSQL_URL", self.url()),
+                ("MYSQL_HOST", alias.clone()),
+                ("MYSQL_PORT", port.clone()),
+                ("MYSQL_USER", USER.to_string()),
+                ("MYSQL_PASSWORD", PASSWORD.to_string()),
+                ("MYSQL_DATABASE", DATABASE.to_string()),
+                ("MYSQL_DB", DATABASE.to_string()),
+                ("DB_HOST", alias),
+                ("DB_PORT", port),
+                ("DB_USER", USER.to_string()),
+                ("DB_PASSWORD", PASSWORD.to_string()),
+                ("DB_NAME", DATABASE.to_string()),
+            ],
             Service::Redis => vec![("REDIS_URL", self.url()), ("REDIS_HOST", alias), ("REDIS_PORT", port)],
             Service::Mongo => vec![("MONGODB_URI", self.url()), ("MONGODB_URL", self.url()), ("MONGO_URI", self.url()), ("MONGO_URL", self.url())],
         }
@@ -392,8 +414,14 @@ pub fn apply(services: &[Service], environment: &mut Vec<(String, String)>) {
             }
         }
     }
+    // A generic spelling (`DB_HOST`) two services both set is the first one's.
+    let mut written: Vec<&str> = Vec::new();
     for service in services {
         for (key, value) in service.variables() {
+            if written.contains(&key) {
+                continue;
+            }
+            written.push(key);
             match environment.iter_mut().find(|(known, _)| known == key) {
                 // A provided service's own settings are the sandbox's, whatever the project's
                 // example or a build agent's plan set them to (`PG_HOST=127.0.0.1`). A
@@ -544,6 +572,11 @@ mysql = "25"
         assert_eq!(value("JWT_SECRET").as_deref(), Some("codeql-placeholder"));
         assert_eq!(environment.iter().filter(|(key, _)| key == "DATABASE_URL").count(), 1);
 
+        assert_eq!(value("POSTGRES_SERVER").as_deref(), Some("spector-postgres"), "the FastAPI template's spelling");
+        let mut both = vec![("DB_HOST".to_string(), "localhost".to_string())];
+        apply(&[Service::Postgres, Service::Mysql], &mut both);
+        assert_eq!(both.iter().find(|(key, _)| key == "DB_HOST").map(|(_, value)| value.as_str()), Some("spector-postgres"), "the first relational service's");
+        assert!(both.iter().any(|(key, value)| key == "MYSQL_HOST" && value == "spector-mysql"));
         let mut only_mysql = Vec::new();
         apply(&[Service::Mysql], &mut only_mysql);
         assert!(only_mysql.iter().any(|(key, value)| key == "DATABASE_URL" && value.starts_with("mysql://")));
