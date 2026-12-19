@@ -105,6 +105,8 @@ pub struct DockerSandbox {
     browser_started: bool,
     /// The browser on the sandbox's network that opens the program's pages was started.
     page_browser_started: bool,
+    /// The program is driven over its own protocol: a listening port is ready (`set_raw_entry`).
+    raw_entry: bool,
     /// The files container runs (`files_exec`).
     files_started: bool,
     /// How many times the application container moved to a new name (`app_name`).
@@ -264,6 +266,7 @@ impl DockerSandbox {
             writable: Vec::new(),
             browser_started: false,
             page_browser_started: false,
+            raw_entry: false,
             files_started: false,
             app_generation: 0,
             stale_apps: Vec::new(),
@@ -1451,6 +1454,10 @@ impl Sandbox for DockerSandbox {
         self.target.env.clone()
     }
 
+    fn set_raw_entry(&mut self, raw: bool) {
+        self.raw_entry = raw;
+    }
+
     fn set_env(&mut self, key: &str, value: &str) {
         self.target.env.retain(|(known, _)| known != key);
         self.target.env.push((key.to_string(), value.to_string()));
@@ -1936,6 +1943,13 @@ impl DockerSandbox {
                 self.tls = tls;
                 return Ok(());
             }
+            // A program driven over its own protocol (syslog, HL7's MLLP, DICOM, a native
+            // server's): the port it listens on, the one it was asked to use first.
+            if self.raw_entry && !listening.is_empty() {
+                self.port = listening.first().copied();
+                self.tls = false;
+                return Ok(());
+            }
             self.port = None;
             self.tls = false;
             if Instant::now() >= deadline {
@@ -2174,6 +2188,7 @@ mod tests {
             writable: Vec::new(),
             browser_started: false,
             page_browser_started: false,
+            raw_entry: false,
             files_started: false,
             app_generation: 0,
             stale_apps: Vec::new(),

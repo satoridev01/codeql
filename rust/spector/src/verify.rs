@@ -1227,7 +1227,8 @@ fn run_group_steps(
         let candidate_started = Instant::now();
         progress.event("candidate_started", Some(&candidate.fingerprint), None, None);
         // Each candidate gets a fresh program, so one exploit's side effects never reach
-        // another's verdict.
+        // another's verdict; one driven over its own protocol is ready once it listens.
+        sandbox.set_raw_entry(candidate.entry.kind == "socket");
         let mut started = sandbox.start("original");
         // The remedies tried for this candidate's start that did not start it, for its ledger.
         let mut start_tried: Vec<String> = Vec::new();

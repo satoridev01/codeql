@@ -275,6 +275,15 @@ fn candidate(
     let mut entry = Entry::unknown();
     let mut alternatives = Vec::new();
     let mut input = None;
+    // A managed program's own socket (Java's, Python's, Go's): whether the flow reads one it
+    // accepted (driven over its port) or one it opened itself (a client's, never driven).
+    let managed_socket = registration
+        .filter(|first| !native_file(&first.location.file))
+        .and_then(|first| {
+            let expr = sources.snippet(&first.location).unwrap_or_else(|| first.message.clone());
+            let text = sources.text(&first.location.file)?.to_string();
+            accepted_socket_read(&expr, &text)
+        });
     let mut source = match &param_step {
         Some((step, site)) => {
             let routes = routes_for(project, site, registration);
@@ -377,11 +386,13 @@ fn candidate(
             input = Some(InputPlan { location, names: vec![name.clone()], position: None, siblings: Vec::new(), encoding: None, prefix: None });
             Source { kind: "browser".to_string(), expr, name: Some(name), file: first.location.file.clone(), line: first.location.line, col: first.location.col }
         }
-        None if registration.is_some_and(|first| socket_read(&sources.snippet(&first.location).unwrap_or_else(|| first.message.clone())))
-            && native_file(&sink_location.file) =>
+        None if managed_socket == Some(true)
+            || (registration.is_some_and(|first| socket_read(&sources.snippet(&first.location).unwrap_or_else(|| first.message.clone())))
+                && native_file(&sink_location.file)) =>
         {
-            // A native program reads its own socket (`recv`, `recvfrom`, `SSL_read`): not a web
-            // request, the bytes it is sent. The program is started as it listens, and the value
+            // A program reads a socket it accepted (a native one's `recv`, `recvfrom`,
+            // `SSL_read`; Java's `getInputStream()` of an accepted `Socket`; Python's and Go's
+            // reads of an accepted connection): not a web request, the bytes it is sent. The program is started as it listens, and the value
             // is written to its port as it is (a model may give the protocol's message to put
             // before it).
             let first = registration.expect("checked above");
@@ -389,6 +400,21 @@ fn candidate(
             entry = Entry { kind: "socket".to_string(), method: Some("RAW".to_string()), route: Some(String::new()), ..Entry::default() };
             input = Some(InputPlan { location: InputLocation::Body, names: Vec::new(), position: None, siblings: Vec::new(), encoding: None, prefix: None });
             Source { kind: "socket".to_string(), expr, name: None, file: first.location.file.clone(), line: first.location.line, col: first.location.col }
+        }
+        None if managed_socket == Some(false) => {
+            let first = registration.expect("a socket read is a step");
+            undrivable = Some(
+                "the source is the answer to a connection the program opens itself (an HTTP client's response, a socket it connected), which no request to the program carries"
+                    .to_string(),
+            );
+            Source {
+                kind: "client".to_string(),
+                expr: sources.snippet(&first.location).unwrap_or_else(|| first.message.clone()),
+                name: None,
+                file: first.location.file.clone(),
+                line: first.location.line,
+                col: first.location.col,
+            }
         }
         None if !sink_location.file.ends_with(".rs")
             && registration.is_some_and(|first| {
@@ -937,6 +963,50 @@ fn nest_parameter(decorator: &str) -> Option<(InputLocation, Option<String>)> {
         .filter(|name| !name.is_empty() && name.len() <= 60 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
         .map(str::to_string);
     Some((location, named))
+}
+
+/// Whether a managed program's source reads a socket it accepted (`Some(true)`: the bytes a
+/// client writes to its port) or one it opened itself (`Some(false)`: an `HttpURLConnection`'s
+/// response, a `Socket` it connected, a dialed connection), from the read (Java's and Kotlin's
+/// `x.getInputStream()`, Python's `x.recv(…)`, Go's `x.Read(…)`) and what its file says of `x`;
+/// `None` when the source is no socket read, or the file does not say which.
+fn accepted_socket_read(expr: &str, file: &str) -> Option<bool> {
+    let compact: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+    let at = [".getInputStream()", ".recv(", ".recvfrom(", ".recv_into(", ".Read("].iter().find_map(|read| compact.find(read))?;
+    let receiver = compact[..at].rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().filter(|name| !name.is_empty())?;
+    // A web framework's request (a servlet's `request.getInputStream()`) is no socket; Python's
+    // `self.request.recv(…)` is socketserver's accepted one.
+    if compact[at..].starts_with(".getInputStream()") && ["request", "req", "httpRequest", "servletRequest", "exchange", "ctx", "context"].contains(&receiver) {
+        return None;
+    }
+    let assigned = |calls: &[&str]| {
+        file.lines().any(|line| {
+            let line: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            line.find(&format!("{receiver}=")).or_else(|| line.find(&format!("{receiver}:=")))
+                .or_else(|| line.find(&format!("{receiver},err:=")))
+                .or_else(|| line.find(&format!("{receiver},_:=")))
+                .is_some_and(|at| calls.iter().any(|call| line[at..].contains(call)))
+        })
+    };
+    let declared_as = |types: &[&str]| {
+        file.lines().any(|line| types.iter().any(|ty| {
+            line.match_indices(ty).any(|(at, _)| {
+                let before_ok = at == 0 || !line[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+                let rest = line[at + ty.len()..].trim_start();
+                before_ok && rest.strip_prefix(receiver).is_some_and(|after| !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+            })
+        }))
+    };
+    let opened = declared_as(&["URLConnection ", "HttpURLConnection ", "HttpsURLConnection "])
+        || assigned(&["openConnection(", "newSocket(", "net.Dial", "tls.Dial", "create_connection("])
+        || file.contains(&format!("{receiver}.connect("));
+    if opened {
+        return Some(false);
+    }
+    let accepted = assigned(&["accept(", "Accept("])
+        || (declared_as(&["Socket ", "SSLSocket "]) || !compact.contains(".getInputStream()"))
+            && ["onAccept", "ServerSocket", ".accept(", ".Accept(", "socketserver", "net.Listen("].iter().any(|marker| file.contains(marker));
+    accepted.then_some(true)
 }
 
 /// Whether a native source reads a request an embedded HTTP server parsed (civetweb's and
@@ -2071,6 +2141,34 @@ async fn named(Query(page): Query<Page>) { let _ = std::fs::read(format!("pages/
 
     fn input_of(candidate: &Candidate) -> Option<(InputLocation, Vec<String>)> {
         candidate.input.as_ref().map(|plan| (plan.location, plan.names.clone()))
+    }
+
+    #[test]
+    fn a_socket_a_managed_program_accepted_is_driven_over_its_port_and_one_it_opened_is_not() {
+        let syslog = "import java.net.Socket;\nclass Handler {\n    public void onAccept(Connection conn, Socket s) {\n        new Thread(new Receiver(conn, s)).start();\n    }\n    private static class Receiver implements Runnable {\n        private final Socket s;\n        public void run() {\n            InputStream in = s.getInputStream();\n            LOG.info(\"message: {}\", read(in));\n        }\n    }\n}\n";
+        assert_eq!(accepted_socket_read("s.getInputStream()", syslog), Some(true));
+        let client = "HttpURLConnection connection = (HttpURLConnection) url.openConnection();\nInputStream is = connection.getInputStream();\n";
+        assert_eq!(accepted_socket_read("connection.getInputStream()", client), Some(false));
+        let servlet = "void doPost(HttpServletRequest request) {\n  InputStream in = request.getInputStream();\n}\n";
+        assert_eq!(accepted_socket_read("request.getInputStream()", servlet), None);
+        let python_server = "import socketserver\nclass H(socketserver.BaseRequestHandler):\n    def handle(self):\n        data = self.request.recv(1024)\n";
+        assert_eq!(accepted_socket_read("self.request.recv(1024)", python_server), Some(true), "socketserver's accepted socket");
+        let python_accept = "conn, addr = server.accept()\ndata = conn.recv(1024)\n";
+        assert_eq!(accepted_socket_read("conn.recv(1024)", python_accept), Some(true));
+        let python_client = "sock = socket.create_connection((host, port))\nreply = sock.recv(4096)\n";
+        assert_eq!(accepted_socket_read("sock.recv(4096)", python_client), Some(false));
+        let go = "ln, _ := net.Listen(\"tcp\", addr)\nconn, err := ln.Accept()\nn, _ := conn.Read(buf)\n";
+        assert_eq!(accepted_socket_read("conn.Read(buf)", go), Some(true));
+        assert_eq!(accepted_socket_read("in.read()", syslog), None, "no socket read");
+        // End to end: the syslog receiver's flow is a socket entry, not a request with a
+        // `getInputStream` query parameter.
+        let flow = flow_candidates("net/Handler.java", syslog, &[("java/log-injection", (10, "read(in)"), vec![(9, "s.getInputStream()"), (10, "read(in)")])]).remove(0);
+        assert_eq!(flow.entry.kind, "socket");
+        assert_eq!(flow.source.kind, "socket");
+        assert!(flow.undrivable.is_none(), "{:?}", flow.undrivable);
+        let response = flow_candidates("tool/Client.java", client, &[("java/log-injection", (2, "connection.getInputStream()"), vec![(2, "connection.getInputStream()")])]).remove(0);
+        assert_eq!(response.source.kind, "client");
+        assert!(response.undrivable.is_some());
     }
 
     #[test]

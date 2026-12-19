@@ -174,6 +174,11 @@ pub trait Sandbox {
     /// returns once it accepts HTTP. Any earlier instance is stopped first.
     fn start(&mut self, variant: &str) -> Result<(), StageError>;
 
+    /// Whether the program is driven over its own protocol on a TCP port (a candidate whose
+    /// input is the bytes written to its socket), from the next start on: a port it listens on
+    /// is then ready without answering HTTP.
+    fn set_raw_entry(&mut self, _raw: bool) {}
+
     /// Adds or replaces an environment variable for the next start.
     fn set_env(&mut self, key: &str, value: &str);
 
