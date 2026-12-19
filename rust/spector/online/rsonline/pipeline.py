@@ -78,6 +78,9 @@ PRIORITY_HISTORY = 400
 CLONE_EXPLORE_EVERY = 10
 
 
+# Programs of a training repository (many labs) built in one verification; three otherwise.
+TRAINING_PROGRAMS = 12
+
 @dataclass
 class Options:
     scanner: str
@@ -829,6 +832,10 @@ class Pipeline:
                 "--max-candidates", str(options.max_candidates), "--build-timeout", str(options.build_timeout),
                 "--start-timeout", str(options.start_timeout), "--format", "json", "--output", str(report),
                 "--min-severity", options.min_severity]
+        if options.verify_intentionally_vulnerable:
+            # A training repository is one app per lab (pygoat's `dockerized_labs/*`): every lab
+            # a finding is in is built, not the first three.
+            argv += ["--max-programs", str(TRAINING_PROGRAMS)]
         if options.fix:
             argv += ["--fix", "--fix-attempts", str(options.fix_attempts), "--fix-timeout", str(options.fix_timeout),
                      "--fix-model", options.fix_model,

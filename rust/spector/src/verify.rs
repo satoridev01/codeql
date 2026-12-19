@@ -45,6 +45,8 @@ pub struct VerifyOptions {
     pub strict: bool,
     /// Candidates driven per repository; the rest are reported as skipped for budget.
     pub max_candidates: usize,
+    /// Programs of one repository planned, built and started, in their findings' rank.
+    pub max_programs: usize,
     /// Verify only these fingerprints (in this order of priority).
     pub only: Vec<String>,
     pub until_first: bool,
@@ -231,9 +233,10 @@ fn verify_with(
                     crate::language::Language::Rust => workspace.launch_for(root, &candidate.sink.file),
                     other => {
                         let program = program_of(candidate);
-                        if programs.iter().position(|known| *known == program).is_some_and(|at| at >= MAX_PROGRAMS) {
+                        if programs.iter().position(|known| *known == program).is_some_and(|at| at >= options.max_programs) {
                             return Err(format!(
-                                "not attempted: the repository's first {MAX_PROGRAMS} programs (by their findings' rank) were built, and this finding is in another (`{}`)",
+                                "not attempted: the repository's first {} programs (by their findings' rank) were built, and this finding is in another (`{}`)",
+                                options.max_programs,
                                 if program.is_empty() { "." } else { program.as_str() }
                             ));
                         }
@@ -400,8 +403,9 @@ fn planned_launch(
     planned
 }
 
-/// The most programs of one repository planned, built and started in a verification.
-const MAX_PROGRAMS: usize = 3;
+/// The most programs of one repository planned, built and started in a verification, unless
+/// told otherwise (`--max-programs`).
+pub const MAX_PROGRAMS: usize = 3;
 
 /// The plan to build and start the program with after `plan` did not, having printed `printed`:
 /// a learned plan falls through to what the program would have had without the book (its
@@ -3954,6 +3958,7 @@ mod tests {
             runtime: Runtime::Docker,
             strict: true,
             max_candidates,
+            max_programs: MAX_PROGRAMS,
             only: Vec::new(),
             until_first: false,
             fix: None,

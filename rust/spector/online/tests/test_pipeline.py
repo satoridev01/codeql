@@ -38,6 +38,11 @@ class VerifyArgvTest(unittest.TestCase):
         self.assertFalse(options.reserve)
         self.assertNotIn("--reserve-until", argv)
         self.assertIn("--max-candidates", argv)
+        self.assertNotIn("--max-programs", argv)
+
+    def test_a_training_repository_builds_every_lab_its_findings_are_in(self):
+        _, argv = self.argv("--verify-intentionally-vulnerable")
+        self.assertEqual(argv[argv.index("--max-programs") + 1], str(pipeline_module.TRAINING_PROGRAMS))
 
 
 if __name__ == "__main__":

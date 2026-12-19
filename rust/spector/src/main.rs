@@ -198,6 +198,10 @@ struct VerifyArgs {
     /// Candidates driven per repository
     #[arg(long, default_value_t = 5)]
     max_candidates: usize,
+    /// Programs of one repository planned, built and started (a training repository's labs
+    /// are one each)
+    #[arg(long, default_value_t = crate::verify::MAX_PROGRAMS)]
+    max_programs: usize,
     /// Verify only this finding (repeatable; the order is the priority)
     #[arg(long = "verify-fingerprint")]
     fingerprints: Vec<String>,
@@ -454,6 +458,7 @@ fn verify_options(args: &VerifyArgs, strict: bool) -> VerifyOptions {
         runtime,
         strict,
         max_candidates: args.max_candidates.max(1),
+        max_programs: args.max_programs.max(1),
         only: args.fingerprints.clone(),
         until_first: args.verify_until_first,
         fix,
@@ -634,6 +639,7 @@ fn replay(args: ReplayArgs) -> Result<u8> {
         },
         strict: true,
         max_candidates: 1,
+        max_programs: crate::verify::MAX_PROGRAMS,
         only: vec![args.fingerprint.clone()],
         until_first: false,
         fix: store.as_ref().map(|store| fix::FixOptions {
