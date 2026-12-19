@@ -215,10 +215,15 @@ if [ -n "$top" ]; then
   if [ ! -f "$B/build.ninja" ] && [ ! -f "$B/Makefile" ]; then
     say "cmake in $dir"
     # A configuration that stops on an option of its own says which to set ("Please set the
-    # ALLOW_DOWNLOADS option to ON", "use -DUSE_SYSTEM_X=OFF"): it is set, at most three times.
+    # ALLOW_DOWNLOADS option to ON", "use -DUSE_SYSTEM_X=OFF"): it is set; three rounds at most.
     EXTRA=""
     for round in 1 2 3; do
       if cmake -S "$dir" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=OFF $EXTRA > "$B/configure.log" 2>&1; then break; fi
+      # A download that timed out or could not connect, on a slow or shared link: configured
+      # again, what was downloaded kept.
+      if [ "$round" -lt 3 ] && grep -qE "Timeout was reached|failed download|Could not resolve host|Couldn.t connect|Connection reset" "$B/configure.log"; then
+        say "a download failed; configuring again"; continue
+      fi
       # CMake wraps its messages: the lines are joined before the hint is read.
       hint=$(tr "\\n" " " < "$B/configure.log" | tr -s " " | grep -oE "set the [A-Za-z0-9_]+ option to (ON|OFF)|-D[A-Z][A-Za-z0-9_]+=(ON|OFF)" | head -n 1 | sed -E "s/^set the ([A-Za-z0-9_]+) option to (ON|OFF)$/-D\\1=\\2/")
       if [ -z "$hint" ] || echo " $EXTRA " | grep -qF " $hint "; then
@@ -584,6 +589,28 @@ mod tests {
             // A unit that does not compile leaves the script's exit at 0.
             std::fs::write(work.join("src/Makefile"), "all:\n\tfalse\n").unwrap();
             assert!(std::process::Command::new("sh").arg("-c").arg(&local).output().unwrap().status.success());
+        }
+        // A CMake project that refuses an option until it is set, as its message says (wrapped
+        // over two lines), configured in the fetch step's phase.
+        if has("cmake") && has("ninja") && has("cc") {
+            let work = root.join("cmake-work");
+            std::fs::create_dir_all(work.join("src")).unwrap();
+            std::fs::write(work.join("src/hello.c"), "int main(void) { return 0; }\n").unwrap();
+            std::fs::write(
+                work.join("src/CMakeLists.txt"),
+                "cmake_minimum_required(VERSION 3.10)\nproject(hello C)\noption(ALLOW_DOWNLOADS \"x\" OFF)\nif (NOT ALLOW_DOWNLOADS)\n  message(FATAL_ERROR \"CMake is not allowed to download from Internet.  Please set the\n  ALLOW_DOWNLOADS option to ON\")\nendif()\nadd_executable(hello hello.c)\n",
+            )
+            .unwrap();
+            let configure = native_build_script(2, NativePhase::Configure).replace("/work", &work.to_string_lossy());
+            let ran = std::process::Command::new("sh").arg("-c").arg(&configure).output().unwrap();
+            assert!(ran.status.success());
+            let said = String::from_utf8_lossy(&ran.stderr);
+            assert!(said.contains("configuring again with -DALLOW_DOWNLOADS=ON"), "{said}");
+            assert!(work.join("cqbuild/build.ninja").is_file(), "{said}");
+            assert!(!work.join("cqbuild/hello").exists(), "the configure phase compiles nothing");
+            let compile = native_build_script(2, NativePhase::Compile).replace("/work", &work.to_string_lossy());
+            assert!(std::process::Command::new("sh").arg("-c").arg(&compile).output().unwrap().status.success());
+            assert!(work.join("cqbuild/hello").is_file(), "the compile phase builds what was configured");
         }
         let said = "-- Looking for C++ include minizip/zip.h - not found\nCMake Error at OrthancFramework/Resources/CMake/MinizipConfiguration.cmake:49 (message):\n  Please install the libminizip-dev package\n-- Configuring incomplete, errors occurred!\n";
         let note = native_build_note(said).unwrap();
