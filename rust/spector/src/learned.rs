@@ -638,7 +638,13 @@ type ShapeRank = (bool, bool, std::cmp::Reverse<usize>, u64);
 /// then of the same class, the nearest, the one verified most often. For another input of the
 /// handler, only the route, the method, the other fields and the setup apply: where that input
 /// goes and how it is encoded are its own.
-pub fn learned_request(book: Option<&str>, repository: Option<&str>, candidate: &Candidate) -> Option<crate::hint::Hint> {
+///
+/// Without both functions' names, lines near each other are not enough: two handlers of a
+/// controller are often a few lines apart (vulnerable-java-application's `testDomain` and
+/// `testWebsite`, 15 lines). With the checkout at `root`, a shape whose line has a route its
+/// framework declares, another than the one declared at the finding's line, is another
+/// handler's.
+pub fn learned_request(book: Option<&str>, repository: Option<&str>, candidate: &Candidate, root: Option<&std::path::Path>) -> Option<crate::hint::Hint> {
     let repository = repository.map(str::to_lowercase).filter(|name| !name.is_empty())?;
     let book = book.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())?;
     let requests = book.get("requests").and_then(serde_json::Value::as_object)?;
@@ -655,7 +661,16 @@ pub fn learned_request(book: Option<&str>, repository: Option<&str>, candidate: 
         let function = entry.get("function").and_then(serde_json::Value::as_str);
         let same_handler = match (function, candidate.function.as_deref()) {
             (Some(learned), Some(own)) => learned == own,
-            _ => distance <= SAME_HANDLER_LINES,
+            _ => {
+                distance <= SAME_HANDLER_LINES
+                    && root.is_none_or(|root| {
+                        let declared = |at: usize| crate::conventions::route(root, &candidate.source.file, at);
+                        match (declared(first), declared(line)) {
+                            (Some(learned), Some(own)) => learned == own,
+                            _ => true,
+                        }
+                    })
+            }
         };
         if !same_handler {
             continue;
@@ -1159,25 +1174,50 @@ mod tests {
         next.entry.kind = "request".into();
         // Another revision: the handler moved a few lines; the shape of the same input first.
         next.source.line = 45;
-        let found = learned_request(Some(&book), Some("O/App"), &next).expect("the handler's shape");
+        let found = learned_request(Some(&book), Some("O/App"), &next, None).expect("the handler's shape");
         assert_eq!(found, shape);
         let applied = crate::hint::apply(&next, &found).unwrap();
         assert_eq!(applied.entry.route.as_deref(), Some("/api/items/{item_id}/fetch"));
         // Another input of the same handler: the route and the method, not where that input goes.
         let mut sibling = next.clone();
         sibling.input.as_mut().unwrap().names = vec!["callback".into()];
-        let borrowed = learned_request(Some(&book), Some("o/app"), &sibling).unwrap();
+        let borrowed = learned_request(Some(&book), Some("o/app"), &sibling, None).unwrap();
         assert_eq!((borrowed.route.as_deref(), borrowed.name.as_deref(), borrowed.location.as_deref()), (Some("/api/items/{INPUT}/fetch"), None, None), "the nearest");
         assert_eq!(borrowed.encoding, None, "how another input is encoded is its own");
         // A handler of another function, another file or another repository is not this one.
         next.function = Some("fetch_item".into());
-        assert!(learned_request(Some(&book), Some("o/app"), &next).is_some(), "a shape kept without a function matches by its lines");
+        assert!(learned_request(Some(&book), Some("o/app"), &next, None).is_some(), "a shape kept without a function matches by its lines");
         let named = serde_json::json!({"requests": {"a": entry("o/app", Some("preview"), 40, "item_id", "ssrf", &shape, 1)}}).to_string();
-        assert!(learned_request(Some(&named), Some("o/app"), &next).is_none());
+        assert!(learned_request(Some(&named), Some("o/app"), &next, None).is_none());
         next.source.file = "app/other.py".into();
-        assert!(learned_request(Some(&book), Some("o/app"), &next).is_none());
-        assert!(learned_request(Some(&book), Some("o/else"), &sibling).is_none());
-        assert!(learned_request(None, Some("o/app"), &sibling).is_none());
+        assert!(learned_request(Some(&book), Some("o/app"), &next, None).is_none());
+        assert!(learned_request(Some(&book), Some("o/else"), &sibling, None).is_none());
+        assert!(learned_request(None, Some("o/app"), &sibling, None).is_none());
+    }
+
+    #[test]
+    fn a_shape_of_another_declared_route_a_few_lines_away_is_another_handlers() {
+        // vulnerable-java-application: the SSRF verified at `POST /test-website` (line 7) is not
+        // the request of the command injection in `testDomain` (line 3), 4 lines above.
+        let root = crate::util::temp_dir("spector-learned-handlers").unwrap();
+        let file = "src/main/java/app/MainController.java";
+        std::fs::create_dir_all(root.join("src/main/java/app")).unwrap();
+        std::fs::write(
+            root.join(file),
+            "@RestController\npublic class MainController {\n  @RequestMapping(method=RequestMethod.POST, value=\"/test-domain\", consumes=\"application/json\")\n  public ResponseEntity<String> testDomain(@RequestBody DomainTestRequest request) {\n    return ok(service.testDomain(request.domainName));\n  }\n  @RequestMapping(method=RequestMethod.POST, value=\"/test-website\", consumes=\"application/json\")\n  public ResponseEntity<String> testWebsite(@RequestBody WebsiteTestRequest request) {\n    return ok(service.testWebsite(request));\n  }\n}\n",
+        )
+        .unwrap();
+        let shape = crate::hint::parse(r#"{"method": "POST", "route": "/test-website", "location": "json", "name": "url"}"#).unwrap();
+        let book = serde_json::json!({"requests": {"a": {"repository": "o/app", "file": file, "lines": [8, 8], "input": "url", "class": "ssrf", "shape": shape, "verified": 1}}}).to_string();
+        let mut domain = routed("/x", InputLocation::Json, "domainName");
+        (domain.entry.route, domain.entry.kind, domain.source.file, domain.source.line) = (None, "request".into(), file.into(), 4);
+        assert_eq!(crate::conventions::route(&root, file, 4).map(|(_, route)| route).as_deref(), Some("/test-domain"));
+        assert!(learned_request(Some(&book), Some("o/app"), &domain, Some(&root)).is_none(), "another declared route");
+        assert!(learned_request(Some(&book), Some("o/app"), &domain, None).is_some(), "without the checkout, by its lines");
+        let mut website = domain.clone();
+        website.source.line = 9;
+        assert!(learned_request(Some(&book), Some("o/app"), &website, Some(&root)).is_some(), "the same declared route");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

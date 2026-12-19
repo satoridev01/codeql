@@ -1111,7 +1111,7 @@ fn run_group_steps(
         // input goes); each only suggests, and the attack and the oracles decide as for any other.
         let recovered: Option<Candidate>;
         let unrouted = candidate.entry.kind == "request" && candidate.entry.route.is_none();
-        let book_shape = crate::learned::learned_request(request_book.as_deref(), repository, candidate);
+        let book_shape = crate::learned::learned_request(request_book.as_deref(), repository, candidate, Some(root));
         let from_book = book_shape
             .as_ref()
             .filter(|_| unrouted)
