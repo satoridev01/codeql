@@ -337,10 +337,16 @@ impl DockerSandbox {
     fn start_services(&mut self) {
         for service in self.target.services.clone() {
             let (repository, preferred) = service.images();
-            let Some(image) = service_image(repository, preferred) else {
+            let Some(mut image) = service_image(repository, preferred) else {
                 self.notes.push(format!("no {} image could be obtained; the program runs without that service", service.name()));
                 continue;
             };
+            if matches!(service, services::Service::Postgres) {
+                match ensure_postgis_image(&image) {
+                    Ok(built) => image = built,
+                    Err(error) => self.notes.push(format!("PostGIS could not be added to PostgreSQL ({}); it runs without it", util::clip(error.message(), 200))),
+                }
+            }
             let name = self.name(&format!("svc-{}", service.name()));
             let mut args = vec!["run".to_string(), "-d".to_string(), "--name".to_string(), name.clone()];
             args.extend(self.labels());
@@ -1032,6 +1038,23 @@ pub fn ensure_tomcat_image(java: &str) -> Result<String, StageError> {
     let dockerfile = TOMCAT_DOCKERFILE.replacen("JAVA", java, 1);
     let digest = util::sha256_hex(dockerfile.as_bytes());
     ensure_image(&format!("{PREFIX}tomcat-{java}:{}", &digest[..12]), "tomcat", &[("Dockerfile", &dockerfile)])
+}
+
+/// PostgreSQL with PostGIS beside pgvector, the extension created in the database at its first
+/// start: a program that stores geometries (DHIS2's tables have `geometry` columns, its
+/// migration fails without the type) runs on it as its deployments document, with the
+/// extension an administrator creates; the others do not notice.
+const POSTGIS_DOCKERFILE: &str = r#"FROM BASE
+RUN set -e; major=$(ls /usr/lib/postgresql | sort -n | tail -n 1); apt-get update; apt-get install -y --no-install-recommends postgresql-$major-postgis-3 postgresql-$major-postgis-3-scripts; rm -rf /var/lib/apt/lists/*
+COPY postgis.sql /docker-entrypoint-initdb.d/10-postgis.sql
+"#;
+const POSTGIS_SQL: &str = "CREATE EXTENSION IF NOT EXISTS postgis;\n";
+
+/// The PostGIS image built on the PostgreSQL image `base`, once per base and Dockerfile.
+pub fn ensure_postgis_image(base: &str) -> Result<String, StageError> {
+    let dockerfile = POSTGIS_DOCKERFILE.replacen("BASE", base, 1);
+    let digest = util::sha256_hex(format!("{dockerfile}{POSTGIS_SQL}").as_bytes());
+    ensure_image(&format!("{PREFIX}postgis:{}", &digest[..12]), "postgis", &[("Dockerfile", &dockerfile), ("postgis.sql", POSTGIS_SQL)])
 }
 
 /// The WildFly stack's image, once per content of its Dockerfile.
