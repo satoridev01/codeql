@@ -314,6 +314,12 @@ pub trait Sandbox {
     /// Paths of every request the marker service has received.
     fn marker_paths(&mut self) -> Vec<String>;
 
+    /// Every request the marker service has received, with where it came from and what made
+    /// it, when the runtime records that; the paths alone otherwise.
+    fn marker_requests(&mut self) -> Vec<crate::marker::Recorded> {
+        self.marker_paths().into_iter().map(|path| crate::marker::Recorded { method: "GET".to_string(), path, ..Default::default() }).collect()
+    }
+
     /// Base URL of the marker service as the program reaches it. `public` asks for the
     /// address on the public-looking control network, which only the Docker runtime has.
     fn marker_base(&self, public: bool) -> Option<String>;

@@ -10,8 +10,21 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
-/// The prefix of a recorded request line: `MARKER\t<method>\t<path>`.
+/// The prefix of a recorded request line: `MARKER\t<method>\t<path>\t<peer>\t<user agent>` (the
+/// address the request came from and its `User-Agent`, empty when it sent none; a record of an
+/// older marker has the method and the path only).
 pub const RECORD_PREFIX: &str = "MARKER\t";
+
+/// One request the marker service received.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recorded {
+    pub method: String,
+    pub path: String,
+    /// The address it came from (the application's container on the sandbox network).
+    pub peer: String,
+    /// Its `User-Agent`: what made it (`Java/21`, `python-requests`, `curl`), when it said.
+    pub agent: String,
+}
 
 /// Serves until the listener fails. `record` receives one line per request.
 pub fn serve<F>(listener: TcpListener, record: F)
@@ -43,6 +56,12 @@ fn answer(mut stream: TcpStream) -> Option<String> {
         }
     }
     let text = String::from_utf8_lossy(&head);
+    let peer = stream.peer_addr().map(|address| address.ip().to_string()).unwrap_or_default();
+    let agent = text
+        .lines()
+        .skip(1)
+        .find_map(|line| line.split_once(':').filter(|(name, _)| name.trim().eq_ignore_ascii_case("user-agent")).map(|(_, value)| value.trim().to_string()))
+        .unwrap_or_default();
     let request_line = text.lines().next()?;
     let mut parts = request_line.split_whitespace();
     let method = parts.next()?;
@@ -58,16 +77,25 @@ fn answer(mut stream: TcpStream) -> Option<String> {
         body
     );
     let _ = stream.flush();
-    let clean = |value: &str| value.chars().filter(|character| !character.is_control()).collect::<String>();
-    Some(format!("{RECORD_PREFIX}{}\t{}", clean(method), clean(path)))
+    let clean = |value: &str| value.chars().filter(|character| !character.is_control()).take(200).collect::<String>();
+    Some(format!("{RECORD_PREFIX}{}\t{}\t{}\t{}", clean(method), clean(path), clean(&peer), clean(&agent)))
 }
 
 /// The request paths in a marker log, in the order they arrived.
 pub fn recorded_paths(log: &str) -> Vec<String> {
+    recorded_requests(log).into_iter().map(|request| request.path).collect()
+}
+
+/// The requests in a marker log, in the order they arrived.
+pub fn recorded_requests(log: &str) -> Vec<Recorded> {
     log.lines()
         .filter_map(|line| line.strip_prefix(RECORD_PREFIX))
-        .filter_map(|rest| rest.split_once('\t'))
-        .map(|(_, path)| path.to_string())
+        .filter_map(|rest| {
+            let mut fields = rest.split('\t');
+            let method = fields.next()?.to_string();
+            let path = fields.next()?.to_string();
+            Some(Recorded { method, path, peer: fields.next().unwrap_or_default().to_string(), agent: fields.next().unwrap_or_default().to_string() })
+        })
         .collect()
 }
 
@@ -104,7 +132,7 @@ mod tests {
         std::thread::spawn(move || serve(listener, move |line| sink.lock().unwrap().push(line)));
 
         let mut stream = TcpStream::connect(address).unwrap();
-        stream.write_all(b"GET /cb/rs0123 HTTP/1.1\r\nHost: marker\r\n\r\n").unwrap();
+        stream.write_all(b"GET /cb/rs0123 HTTP/1.1\r\nHost: marker\r\nUser-Agent: Java/21.0.12\r\n\r\n").unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         assert!(response.starts_with("HTTP/1.1 200 OK"));
@@ -118,11 +146,15 @@ mod tests {
         }
         let log = hits.lock().unwrap().join("\n");
         assert_eq!(recorded_paths(&log), vec!["/cb/rs0123"]);
+        let received = recorded_requests(&log).remove(0);
+        assert_eq!((received.method.as_str(), received.peer.as_str(), received.agent.as_str()), ("GET", "127.0.0.1", "Java/21.0.12"));
     }
 
     #[test]
     fn ignores_lines_that_are_not_records() {
         let log = "spector-marker listening on 0.0.0.0:80\nMARKER\tPOST\t/a?b=c\nnoise\tGET\t/x";
         assert_eq!(recorded_paths(log), vec!["/a?b=c"]);
+        // An older marker's record has the method and the path only.
+        assert_eq!(recorded_requests("MARKER\tGET\t/cb/x")[0], Recorded { method: "GET".into(), path: "/cb/x".into(), ..Recorded::default() });
     }
 }

@@ -413,6 +413,11 @@ impl Sandbox for LocalSandbox {
         marker::recorded_paths(&log)
     }
 
+    fn marker_requests(&mut self) -> Vec<marker::Recorded> {
+        let log = self.marker_hits.lock().map(|hits| hits.join("\n")).unwrap_or_default();
+        marker::recorded_requests(&log)
+    }
+
     fn marker_base(&self, public: bool) -> Option<String> {
         (!public).then(|| format!("http://127.0.0.1:{}", self.marker_port))
     }

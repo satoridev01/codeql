@@ -3399,13 +3399,33 @@ fn excerpt(root: &Path, candidate: &Candidate) -> Option<String> {
     }
     let first = sink.saturating_sub(4).max(1);
     let last = (sink + 2).min(lines.len());
-    let mut excerpt = format!("`{}`\n\n```rust\n", candidate.sink.file);
+    let mut excerpt = format!("`{}`\n\n```{}\n", candidate.sink.file, fence_language(&candidate.sink.file));
     for number in first..=last {
         let marker = if number == sink { '>' } else { ' ' };
         excerpt.push_str(&format!("{marker}{number:>5} | {}\n", util::clip(lines[number - 1], 200)));
     }
     excerpt.push_str("```");
     Some(excerpt)
+}
+
+/// The code fence's language of a source file, by its extension (`java` for `TestInstallUtil.java`,
+/// not the Rust every excerpt was once fenced as); none for a file of another kind.
+fn fence_language(file: &str) -> &'static str {
+    match crate::language::Language::of_file(file) {
+        "Rust" => "rust",
+        "Go" => "go",
+        "Java" => "java",
+        "Kotlin" => "kotlin",
+        "JavaScript" => "javascript",
+        "TypeScript" => "typescript",
+        "Python" => "python",
+        "Ruby" => "ruby",
+        "C#" => "csharp",
+        "PHP" => "php",
+        "C" => "c",
+        "C++" => "cpp",
+        _ => "",
+    }
 }
 
 /// Reads a candidate file written by `scan`.
@@ -3417,6 +3437,15 @@ pub fn read_candidates(path: &Path) -> Result<CandidateFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_excerpt_is_fenced_in_its_own_language() {
+        assert_eq!(fence_language("web/src/main/java/org/openmrs/web/filter/initialization/TestInstallUtil.java"), "java");
+        assert_eq!(fence_language("lib/server/clocks.js"), "javascript");
+        assert_eq!(fence_language("dcmnet/libsrc/dulfsm.cc"), "cpp");
+        assert_eq!(fence_language("src/main.rs"), "rust");
+        assert_eq!(fence_language("templates/page.vm"), "");
+    }
 
     #[test]
     fn a_cors_policy_proven_without_credentials_says_so_at_low_severity() {

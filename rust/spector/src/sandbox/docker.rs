@@ -1753,6 +1753,11 @@ impl Sandbox for DockerSandbox {
         marker::recorded_paths(&logs.out())
     }
 
+    fn marker_requests(&mut self) -> Vec<marker::Recorded> {
+        let logs = docker(&["logs", &self.marker_name], None, QUICK);
+        marker::recorded_requests(&logs.out())
+    }
+
     fn marker_base(&self, public: bool) -> Option<String> {
         if public {
             self.has_public_network.then(|| format!("http://{PUBLIC_ALIAS}"))
