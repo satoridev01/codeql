@@ -1016,6 +1016,24 @@ RUN chmod -R a+rwX /opt/wildfly
 ENV JBOSS_HOME=/opt/wildfly
 "#;
 
+/// Maven on a Java release, with Tomcat 9, 10.1 and 11 beside it (`build_agent::TOMCAT_STACK_IMAGE`):
+/// a WAR plan copies the one it needs instead of downloading it over the host's slow link.
+const TOMCAT_DOCKERFILE: &str = r#"FROM maven:3.9-eclipse-temurin-JAVA
+USER root
+COPY --from=tomcat:9.0 /usr/local/tomcat /opt/tomcat9
+COPY --from=tomcat:10.1 /usr/local/tomcat /opt/tomcat10
+COPY --from=tomcat:11.0 /usr/local/tomcat /opt/tomcat11
+RUN chmod -R a+rX /opt/tomcat9 /opt/tomcat10 /opt/tomcat11
+ENV TOMCAT9_HOME=/opt/tomcat9 TOMCAT10_HOME=/opt/tomcat10 TOMCAT11_HOME=/opt/tomcat11
+"#;
+
+/// A Tomcat stack's image for a Java release, once per content of its Dockerfile.
+pub fn ensure_tomcat_image(java: &str) -> Result<String, StageError> {
+    let dockerfile = TOMCAT_DOCKERFILE.replacen("JAVA", java, 1);
+    let digest = util::sha256_hex(dockerfile.as_bytes());
+    ensure_image(&format!("{PREFIX}tomcat-{java}:{}", &digest[..12]), "tomcat", &[("Dockerfile", &dockerfile)])
+}
+
 /// The WildFly stack's image, once per content of its Dockerfile.
 pub fn ensure_wildfly_image() -> Result<String, StageError> {
     let digest = util::sha256_hex(WILDFLY_DOCKERFILE.as_bytes());
@@ -1078,6 +1096,9 @@ pub fn ensure_stack_image(stack: &str, image: &str) -> Result<String, StageError
         built.as_str()
     } else if image == crate::build_agent::WILDFLY_STACK_IMAGE {
         built = ensure_wildfly_image()?;
+        built.as_str()
+    } else if let Some(java) = image.strip_prefix("codeql-java-tomcat-") {
+        built = ensure_tomcat_image(java)?;
         built.as_str()
     } else {
         image
