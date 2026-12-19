@@ -1496,6 +1496,8 @@ fn run_group_steps(
         let repaired: Option<Candidate>;
         // The input with a value of the shape the program's validator asks for before the attack.
         let prefixed: Option<Candidate>;
+        // The request with the other fields its handler reads set (request switches).
+        let request_switched: Option<Candidate>;
         // The value moved to the input whose placeholder the program's answer named.
         let relocated: Option<Candidate>;
         // The request shapes the program's own pages give, and the request a model suggests for a
@@ -2026,6 +2028,44 @@ fn run_group_steps(
             if !switched {
                 for switch in &switches {
                     session.sandbox.remove_env(&switch.name);
+                }
+            }
+        }
+        // A field the handler reads beside the input, compared to a literal on the way to the
+        // sink (railsgoat's `benefits[backup] == "true"` before it runs `cp` with the uploaded
+        // file's name): once more with those fields set to `true`, when the attack did not
+        // reach the sink.
+        if exploitation.outcome == "not-reproduced" && !mcp && !session.reached && !progress.exhausted() {
+            let plan = session.candidate.input.as_ref();
+            let input = plan.and_then(|plan| plan.names.first().cloned()).unwrap_or_default();
+            let location = plan
+                .map(|plan| plan.location)
+                .filter(|location| matches!(location, crate::model::InputLocation::Form | crate::model::InputLocation::Multipart | crate::model::InputLocation::Query | crate::model::InputLocation::Json));
+            let fields: Vec<String> = match (location, std::fs::read_to_string(root.join(&session.candidate.source.file))) {
+                (Some(_), Ok(text)) => crate::switches::request_fields(&text, session.candidate.source.line, &input)
+                    .into_iter()
+                    .filter(|field| plan.is_none_or(|plan| !plan.siblings.iter().any(|sibling| &sibling.name == field && sibling.value.is_some())))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if let (Some(location), false) = (location, fields.is_empty()) {
+                let mut shaped = session.candidate.clone();
+                if let Some(plan) = shaped.input.as_mut() {
+                    plan.siblings.retain(|sibling| !fields.contains(&sibling.name));
+                    plan.siblings.extend(fields.iter().map(|field| crate::model::Sibling { location, name: field.clone(), ty: "String".to_string(), value: Some("true".to_string()) }));
+                }
+                progress.debug(format!("trying again with the other fields its handler reads set: {}", fields.iter().map(|field| format!("{field}=true")).collect::<Vec<_>>().join(", ")));
+                request_switched = Some(shaped);
+                let previous = session.candidate;
+                session.candidate = request_switched.as_ref().unwrap_or(candidate);
+                let (retried, retried_hit) = exploit::verify(&mut session);
+                tried_by.push("request-switch".to_string());
+                if retried.is_verified() {
+                    exploitation = retried;
+                    hit = retried_hit;
+                    enabled_by.push("request-switch".to_string());
+                } else {
+                    session.candidate = previous;
                 }
             }
         }

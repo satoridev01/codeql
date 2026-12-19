@@ -260,6 +260,81 @@ impl<'ast> Visit<'ast> for Finder {
 }
 
 /// The text a finding proven with switches carries: what has to be set for it to hold.
+/// The most request switches set at once.
+const MAX_REQUEST_SWITCHES: usize = 4;
+
+/// Whether a line starts a function or method (the next handler of a controller).
+fn starts_definition(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    ["def ", "async def ", "function ", "async function ", "func ", "fn ", "pub fn ", "async fn ", "pub async fn "].iter().any(|start| trimmed.starts_with(start))
+        || (["public ", "private ", "protected ", "internal "].iter().any(|start| trimmed.starts_with(start)) && trimmed.contains('(') && !trimmed.contains('='))
+}
+
+/// The fields of `key`'s read after a request collection (`[:benefits][:backup]`,
+/// `["q"]`, `.get('q')`, `.q`), written as a form names them (`benefits[backup]`).
+fn field_after(rest: &str) -> Option<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut rest = rest;
+    loop {
+        let word = |text: &str| text.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<String>();
+        let key = if let Some(after) = rest.strip_prefix("[:") {
+            word(after)
+        } else if let Some(after) = rest.strip_prefix("[\"").or_else(|| rest.strip_prefix("['")) {
+            word(after)
+        } else if let Some(after) = rest.strip_prefix(".get(\"").or_else(|| rest.strip_prefix(".get('")) {
+            word(after)
+        } else if let Some(after) = rest.strip_prefix('.').filter(|_| keys.is_empty()) {
+            word(after)
+        } else {
+            break;
+        };
+        if key.is_empty() || ["get", "require", "permit", "fetch", "to_s", "to_i", "present", "nil", "each", "keys"].contains(&key.as_str()) {
+            break;
+        }
+        // Past the key and its closing quote and bracket or parenthesis.
+        let at = rest.find(key.as_str()).unwrap_or(0) + key.len();
+        rest = rest[at..].trim_start_matches(['"', '\'']).trim_start_matches([']', ')']);
+        keys.push(key);
+        if keys.len() == 3 {
+            break;
+        }
+    }
+    let first = keys.first()?.clone();
+    Some(keys[1..].iter().fold(first, |name, key| format!("{name}[{key}]")))
+}
+
+/// Request switches: the other fields of the request the handler around `line` of `text` reads
+/// (`params[:benefits][:backup]`, `request.form.get("backup")`, `req.body.backup`), `input`
+/// left out. A field compared to a literal on the way to the sink (railsgoat's
+/// `backup == "true"` before it runs `cp` with the uploaded file's name) keeps the sink from
+/// running until it is set: an attack that did not reach the sink is tried once more with them
+/// set to `true`.
+pub fn request_fields(text: &str, line: usize, input: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    if line == 0 || line > lines.len() {
+        return Vec::new();
+    }
+    let at = line - 1;
+    let start = (at.saturating_sub(30)..=at).rev().find(|&index| starts_definition(lines[index])).unwrap_or(at);
+    let end = (start + 1..lines.len().min(start + 60)).find(|&index| starts_definition(lines[index])).unwrap_or(lines.len().min(start + 60));
+    let window = lines[start..end].join("\n");
+    let mut fields: Vec<String> = Vec::new();
+    for collection in ["params", "request.form", "request.args", "request.values", "request.POST", "request.GET", "req.body", "req.query"] {
+        for (position, _) in window.match_indices(collection) {
+            let before = window[..position].chars().next_back();
+            if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
+                continue;
+            }
+            let Some(field) = field_after(&window[position + collection.len()..]) else { continue };
+            if field != input && !input.starts_with(&format!("{field}[")) && !fields.contains(&field) {
+                fields.push(field);
+            }
+        }
+    }
+    fields.truncate(MAX_REQUEST_SWITCHES);
+    fields
+}
+
 pub fn precondition(switches: &[Switch]) -> String {
     let settings: Vec<String> = switches.iter().map(|switch| format!("`{}={}`", switch.name, switch.value())).collect();
     format!(
@@ -275,6 +350,18 @@ pub fn precondition(switches: &[Switch]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_other_fields_a_handler_reads_are_its_request_switches() {
+        // railsgoat's upload: `backup` decides whether the file's name reaches `system`.
+        let rails = "class BenefitFormsController < ApplicationController\n  def index\n    @benefits = Benefits.new\n  end\n\n  def upload\n    file = params[:benefits][:upload]\n    if file.nil?\n      return\n    end\n    Benefits.save(file, params[:benefits][:backup])\n    redirect_to user_benefit_forms_path(user_id: current_user.id)\n  end\n\n  def download\n    path = params[:name]\n  end\nend\n";
+        assert_eq!(request_fields(rails, 7, "benefits[upload]"), ["benefits[backup]"], "not the next handler's `name`");
+        let flask = "@app.route('/run', methods=['POST'])\ndef run():\n    cmd = request.form.get('cmd')\n    if request.form.get(\"confirm\") == \"yes\":\n        os.system(cmd)\n";
+        assert_eq!(request_fields(flask, 3, "cmd"), ["confirm"]);
+        let express = "app.post('/x', function (req, res) {\n  const name = req.body.name;\n  if (req.query.debug) exec(name);\n});\n";
+        assert_eq!(request_fields(express, 2, "name"), ["debug"]);
+        assert!(request_fields(rails, 0, "x").is_empty());
+    }
 
     fn switches(source: &str) -> Vec<Switch> {
         let mut found = Finder::default();
