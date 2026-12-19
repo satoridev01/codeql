@@ -849,7 +849,7 @@ impl DockerSandbox {
             run.extend(
                 [
                     "--network", "none", "--user", USER, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-                    "--memory", "256m", "--pids-limit", "64", "-v", &format!("{}:/src", self.name("src")), &self.image,
+                    "--memory", "256m", "--pids-limit", "64", "--init", "-v", &format!("{}:/src", self.name("src")), &self.image,
                     "sleep", "infinity",
                 ]
                 .iter()
@@ -1590,7 +1590,10 @@ impl Sandbox for DockerSandbox {
             args.extend(self.weight());
             args.extend(
                 [
-                    "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,exec,nosuid,size=512m,mode=1777",
+                    // An init that reaps what each render leaves: under `sleep` as PID 1, the
+                    // processes Chromium orphans stayed as zombies (74 after 15 renders), and the
+                    // pids limit ended the renders of a program with many pages ("Cannot fork").
+                    "--init", "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,exec,nosuid,size=512m,mode=1777",
                     "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "1g", "--memory-swap", "1g",
                     "--pids-limit", "512", "--user", USER, "-e", "HOME=/tmp", &image, "sleep", "infinity",
                 ]
