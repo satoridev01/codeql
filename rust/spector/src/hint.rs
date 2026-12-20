@@ -340,6 +340,87 @@ fn handler_text(root: &Path, candidate: &Candidate) -> String {
 /// configured context path (Spring's `server.servlet.context-path`, `spring.mvc.servlet.path`,
 /// a `base-path`), and the mapping of the handler's class (`@RequestMapping`, `@Path`,
 /// `[Route]`) above the input in its file.
+/// The class the line `line` of `file` is in: the nearest class declaration above it.
+fn enclosing_class(text: &str, line: usize) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    (0..line.min(lines.len())).rev().find_map(|at| {
+        let trimmed = lines[at].trim_start();
+        let rest = trimmed
+            .strip_prefix("class ")
+            .or_else(|| trimmed.split_once(" class ").filter(|(before, _)| before.split_whitespace().all(|word| ["public", "private", "protected", "final", "abstract", "static", "export", "default", "sealed", "internal", "partial"].contains(&word))).map(|(_, rest)| rest))?;
+        let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        (name.len() >= 3).then_some(name)
+    })
+}
+
+/// The most registrations shown, and their most characters together.
+const MAX_REGISTRATIONS: usize = 6;
+const MAX_REGISTRATION_CHARS: usize = 3000;
+
+/// How the application's configuration files register the handler's class, where a route comes
+/// from them and not from the code: a Zope/Plone view's `<browser:page name="…" class="…">`
+/// (served as `@@name` under an object of what it is registered `for`), a `web.xml` servlet, a
+/// Struts action, a Spring bean. Each XML element that names the class, from the files nearest
+/// the handler first.
+fn registration_context(root: &Path, candidate: &Candidate) -> String {
+    let Ok(text) = std::fs::read_to_string(root.join(&candidate.source.file)) else { return String::new() };
+    let Some(class) = enclosing_class(&text, candidate.source.line) else { return String::new() };
+    let mut files = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0)];
+    while let Some((directory, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                if depth < 10 && !name.starts_with('.') && !["node_modules", "target", "build", "dist", "vendor", "test", "tests"].contains(&name.as_str()) {
+                    stack.push((path, depth + 1));
+                }
+            } else if (name.ends_with(".zcml") || name.ends_with(".xml")) && !name.starts_with("pom") && entry.metadata().is_ok_and(|meta| meta.len() < 512 * 1024) {
+                files.push(path);
+            }
+            if files.len() > 5000 {
+                break;
+            }
+        }
+    }
+    // Nearest the handler first: the files whose directory shares most of the handler's path.
+    let handler = root.join(&candidate.source.file);
+    let shared = |path: &Path| path.parent().map(|parent| parent.components().zip(handler.components()).take_while(|(a, b)| a == b).count()).unwrap_or(0);
+    files.sort_by_key(|path| std::cmp::Reverse(shared(path)));
+    let word = |text: &str, at: usize| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + class.len()..].chars().next();
+        !before.is_some_and(|c| c.is_alphanumeric() || c == '_') && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+    };
+    let mut shown: Vec<String> = Vec::new();
+    let mut size = 0;
+    for path in files {
+        let Ok(config) = std::fs::read_to_string(&path) else { continue };
+        let relative = path.strip_prefix(root).map(|path| path.to_string_lossy().to_string()).unwrap_or_default();
+        let mut from = 0;
+        while let Some(found) = config[from..].find(&class).map(|at| from + at) {
+            from = found + class.len();
+            if !word(&config, found) {
+                continue;
+            }
+            let start = config[..found].rfind('<').unwrap_or(found);
+            let end = config[found..].find('>').map(|at| found + at + 1).unwrap_or(config.len());
+            let element = config[start..end].split_whitespace().collect::<Vec<_>>().join(" ");
+            if element.len() > 800 || shown.iter().any(|known| known.ends_with(&element)) {
+                continue;
+            }
+            let entry = format!("{relative}: {element}");
+            size += entry.len();
+            if size > MAX_REGISTRATION_CHARS || shown.len() >= MAX_REGISTRATIONS {
+                return shown.join("\n");
+            }
+            shown.push(entry);
+        }
+    }
+    shown.join("\n")
+}
+
 fn mount_context(root: &Path, candidate: &Candidate) -> String {
     let mut lines = Vec::new();
     for directory in ["src/main/resources", "src/main/resources/config", "config", ""] {
@@ -492,6 +573,12 @@ pub fn ask(root: &Path, candidate: &Candidate, answered: &Response, earlier: Opt
     if !mounts.is_empty() {
         prompt.push_str(&format!(
             "\nWhere the route is mounted (a prefix the server adds to every route, and the handler class's own mapping); the full route is the prefix, then the class mapping, then the method's:\n<untrusted_mounts>\n{mounts}\n</untrusted_mounts>\n"
+        ));
+    }
+    let registrations = registration_context(root, candidate);
+    if !registrations.is_empty() {
+        prompt.push_str(&format!(
+            "\nHow the application's configuration registers the handler's class; the route may come from here and not from the code (a Zope/Plone `browser:page` is served as `/<object>/@@<name>` under an object of what it is registered `for`, the site's root for `*`; a servlet at its `url-pattern`):\n<untrusted_registrations>\n{registrations}\n</untrusted_registrations>\n"
         ));
     }
     prompt.push_str(&format!(
@@ -759,5 +846,25 @@ mod tests {
         assert_eq!(create.body.as_deref(), Some(r#"{"note":"{unknown}","owner":"say \"hi\""}"#));
         assert!(parse("{\"setup\": [{\"method\": \"POST\", \"route\": \"/t\", \"json\": {\"a\": 1}, \"form\": {\"b\": 2}}]}").is_none(), "one body");
         assert_eq!(capture_name("{INPUT}"), None);
+    }
+
+    #[test]
+    fn a_handler_class_registered_in_configuration_is_shown_with_its_registration() {
+        let root = crate::util::temp_dir("registrations").unwrap();
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("src/senaite/core/browser/modals/remarks.py", "from Products.Five import BrowserView\n\nclass SetRemarksView(BrowserView):\n    def __call__(self):\n        remarks = self.request.form.get('remarks')\n        logger.info(remarks)\n");
+        write("src/senaite/core/browser/modals/configure.zcml", "<configure xmlns:browser=\"http://namespaces.zope.org/browser\">\n  <browser:page\n      for=\"*\"\n      name=\"set_remarks\"\n      class=\".remarks.SetRemarksView\"\n      permission=\"zope2.View\"\n      layer=\"senaite.core.interfaces.ISenaiteCore\" />\n  <browser:page for=\"*\" name=\"other\" class=\".other.SetRemarksViewer\" permission=\"zope2.View\" />\n</configure>\n");
+        let mut candidate = crate::learned::tests_candidate();
+        candidate.source.file = "src/senaite/core/browser/modals/remarks.py".to_string();
+        candidate.source.line = 5;
+        let shown = registration_context(&root, &candidate);
+        assert!(shown.starts_with("src/senaite/core/browser/modals/configure.zcml: <browser:page for=\"*\" name=\"set_remarks\" class=\".remarks.SetRemarksView\""), "{shown}");
+        assert!(!shown.contains("other"), "a class whose name only starts with it is another: {shown}");
+        assert_eq!(enclosing_class("public class OrderServlet extends HttpServlet {\n  void doGet() {\n", 2).as_deref(), Some("OrderServlet"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
