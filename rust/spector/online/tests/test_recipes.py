@@ -182,7 +182,8 @@ class LearnedBookTest(unittest.TestCase):
         self.assertIsNone(recipes.record_build(book, started(plan, source="guess"), "o/app"))
         self.assertFalse(book.exists(), "no plan that did not start is ever recorded")
 
-        self.assertEqual(recipes.record_build(book, started(plan), "O/App"), "learned")
+        self.assertEqual(recipes.record_build(book, started(plan, program="app-audit"), "O/App"), "learned")
+        self.assertEqual(json.loads(book.read_text())["builds"]["o/app|python|."]["program"], "app-audit")
         self.assertEqual(recipes.record_build(book, started(plan, source="learned"), "o/app"), "counted")
         entry = json.loads(book.read_text())["builds"]["o/app|python|."]
         self.assertEqual((entry["repository"], entry["source"], entry["started"], entry["reused"]), ("o/app", "model", 2, 1))

@@ -465,6 +465,10 @@ def record_build(path: Path, build: Mapping[str, Any], repository: str, verified
             builds[key] = entry
         entry["manifests"] = manifests
         entry["manifests_digest"] = str(build.get("manifests_digest") or "")
+        # The program the plan was made for (a library module it may start through another).
+        program = build.get("program")
+        if isinstance(program, str) and program and len(program) <= 300:
+            entry["program"] = program
         entry["last_started_at"] = now
         if len(builds) > MAX_BUILDS:
             def started_at(name: str) -> float:

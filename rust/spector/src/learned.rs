@@ -176,6 +176,11 @@ pub struct StartedBuild {
     /// The learned plan that did not start the program, which this one replaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instead_of: Option<BuildPlan>,
+    /// The program the plan was made for: the directory of the manifest of the findings' code
+    /// (a library module, which the plan may start through another: dcm4che's `dcm4che-net-audit`
+    /// in its syslog tool).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub program: String,
 }
 
 /// Where a plan came from, as the build book names it.
@@ -201,7 +206,7 @@ pub fn build_step(plan: &BuildPlan) -> &'static str {
 /// What verify reports of a planned program: the plan in use when it listened (`listened`), and
 /// the learned plan it replaces when the program was first planned from the book (`first`) and
 /// that plan did not start it. `None` when the program never listened.
-pub fn started_build(first: Option<&BuildPlan>, listened: Option<&BuildPlan>, language: &str, manifests: Manifests) -> Option<StartedBuild> {
+pub fn started_build(first: Option<&BuildPlan>, listened: Option<&BuildPlan>, language: &str, manifests: Manifests, program: &str) -> Option<StartedBuild> {
     let plan = listened?;
     Some(StartedBuild {
         language: language.to_string(),
@@ -212,6 +217,7 @@ pub fn started_build(first: Option<&BuildPlan>, listened: Option<&BuildPlan>, la
         plan: plan.clone(),
         listened: true,
         instead_of: first.filter(|first| first.learned && !first.same_commands(plan)).cloned(),
+        program: program.to_string(),
     })
 }
 
@@ -232,6 +238,8 @@ struct BookBuild {
     started: u64,
     /// How many findings were verified with it.
     verified: u64,
+    /// The program it was made for, when the book knows it.
+    program: String,
     last: f64,
 }
 
@@ -258,6 +266,7 @@ fn book_builds(book: Option<&str>) -> Vec<BookBuild> {
                 source: text("source"),
                 started: entry.get("started").and_then(serde_json::Value::as_u64).unwrap_or(0),
                 verified: entry.get("verified").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                program: text("program"),
                 last: entry.get("last_started_at").and_then(serde_json::Value::as_f64).unwrap_or(0.0),
             })
         })
@@ -296,15 +305,20 @@ pub fn learned_build(book: Option<&str>, language: &str, repository: Option<&str
 /// The plan of `learned_build` when a model wrote it and findings were verified with it: what a
 /// verifier that plans by model reuses (a model planning afresh may deploy the program
 /// elsewhere, OpenMRS in Tomcat's root after WildFly's `/openmrs`).
-pub fn learned_model_build(book: Option<&str>, language: &str, repository: Option<&str>, manifests: &Manifests, files: &[String]) -> Option<BuildPlan> {
-    let verified: Vec<String> = book_builds(book)
+///
+/// With it, whether the book says it was made for `program`: such a plan is that program's
+/// though it starts another (a library module's findings, verified through a tool that uses it).
+pub fn learned_model_build(book: Option<&str>, language: &str, repository: Option<&str>, manifests: &Manifests, files: &[String], program: &str) -> Option<(BuildPlan, bool)> {
+    let verified: Vec<(String, String)> = book_builds(book)
         .into_iter()
         .filter(|build| build.source == "model" && build.verified > 0)
-        .map(|build| serde_json::to_string(&build.plan).unwrap_or_default())
+        .map(|build| (serde_json::to_string(&build.plan).unwrap_or_default(), build.program))
         .collect();
     let plan = learned_build(book, language, repository, manifests, files)?;
-    let bare = BuildPlan { learned: false, by_convention: false, ..plan.clone() };
-    verified.contains(&serde_json::to_string(&bare).unwrap_or_default()).then_some(plan)
+    let bare = serde_json::to_string(&BuildPlan { learned: false, by_convention: false, ..plan.clone() }).unwrap_or_default();
+    let (_, made_for) = verified.into_iter().find(|(known, _)| *known == bare)?;
+    // A book that does not know the program says nothing of it.
+    Some((plan, !made_for.is_empty() && made_for == program))
 }
 
 /// Up to `MAX_BUILD_EXAMPLES` plans that started programs of `language` in other repositories,
@@ -971,13 +985,17 @@ mod tests {
         good["verified"] = serde_json::json!(2);
         let book = serde_json::json!({"builds": {"o/app|java|.": good}}).to_string();
         let here = manifests_of(&["pom.xml"], "d1");
-        assert!(learned_model_build(Some(&book), "java", Some("o/app"), &here, &[]).is_some_and(|plan| plan.learned));
+        assert!(learned_model_build(Some(&book), "java", Some("o/app"), &here, &[], "").is_some_and(|(plan, mine)| plan.learned && !mine));
+        let mut library = serde_json::from_str::<serde_json::Value>(&book).unwrap();
+        library["builds"]["o/app|java|."]["program"] = serde_json::json!("app-audit");
+        let library = library.to_string();
+        assert_eq!(learned_model_build(Some(&library), "java", Some("o/app"), &here, &[], "app-audit").map(|(_, mine)| mine), Some(true), "made for this program");
         let unverified = serde_json::json!({"builds": {"o/app|java|.": entry("o/app", "java", &["pom.xml"], "d1", serde_json::to_value(plan("java-tomcat", "catalina.sh run", ".")).unwrap(), "model", 5)}}).to_string();
-        assert!(learned_model_build(Some(&unverified), "java", Some("o/app"), &here, &[]).is_none(), "it verified nothing");
+        assert!(learned_model_build(Some(&unverified), "java", Some("o/app"), &here, &[], "").is_none(), "it verified nothing");
         let mut convention = entry("o/app", "java", &["pom.xml"], "d1", serde_json::to_value(plan("java-maven", "java -jar app.jar", ".")).unwrap(), "convention", 1);
         convention["verified"] = serde_json::json!(4);
         let by_convention = serde_json::json!({"builds": {"o/app|java|.": convention}}).to_string();
-        assert!(learned_model_build(Some(&by_convention), "java", Some("o/app"), &here, &[]).is_none(), "no model wrote it");
+        assert!(learned_model_build(Some(&by_convention), "java", Some("o/app"), &here, &[], "").is_none(), "no model wrote it");
     }
 
     fn manifests_of(files: &[&str], digest: &str) -> Manifests {
@@ -1047,18 +1065,19 @@ mod tests {
         let mut convention = plan("node", "npm start", ".");
         convention.by_convention = true;
         let manifests = manifests_of(&["package.json"], "d");
-        assert!(started_build(Some(&learned), None, "javascript", manifests.clone()).is_none(), "nothing listened: nothing to learn");
-        let replaced = started_build(Some(&learned), Some(&convention), "javascript", manifests.clone()).unwrap();
+        assert!(started_build(Some(&learned), None, "javascript", manifests.clone(), "").is_none(), "nothing listened: nothing to learn");
+        let replaced = started_build(Some(&learned), Some(&convention), "javascript", manifests.clone(), "").unwrap();
         assert_eq!((replaced.source.as_str(), replaced.listened, replaced.stack.as_str()), ("convention", true, "node"));
         assert_eq!(replaced.instead_of.as_ref().map(|plan| plan.start.as_str()), Some("node old.js"), "the learned plan it replaces");
         assert_eq!(build_step(&convention), "convention-build");
-        let again = started_build(Some(&learned), Some(&learned), "javascript", manifests.clone()).unwrap();
+        let again = started_build(Some(&learned), Some(&learned), "javascript", manifests.clone(), "").unwrap();
         assert_eq!((again.source.as_str(), again.instead_of.is_none()), ("learned", true));
         let model = plan("node", "node server.js", ".");
         assert_eq!(build_step(&model), "model-build");
-        let reported = serde_json::to_value(started_build(None, Some(&model), "javascript", manifests).unwrap()).unwrap();
+        let reported = serde_json::to_value(started_build(None, Some(&model), "javascript", manifests, "api").unwrap()).unwrap();
         assert_eq!(reported["plan"], serde_json::json!({"stack": "node", "fetch": ["install"], "build": [], "start": "node server.js", "env": {}, "workdir": "."}));
         assert!(reported.get("instead_of").is_none());
+        assert_eq!(reported["program"], "api", "the program it was made for");
     }
 
     #[test]

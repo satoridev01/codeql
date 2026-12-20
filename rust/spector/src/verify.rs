@@ -371,21 +371,17 @@ fn planned_launch(
             // A plan is this program's when the directory it starts in belongs to it (the nearest
             // manifest above it is the program's): Damn-Vulnerable-RESTaurant starts in `app/`,
             // its program is the root's `pyproject.toml`.
-            let same_program = |plan: &crate::build_agent::BuildPlan| {
-                let workdir = plan.workdir.trim_start_matches("./").trim_end_matches('/');
-                let workdir = if workdir == "." { "" } else { workdir };
-                let owner = crate::conventions::program_of(root, language, &format!("{}{}spector-start", workdir, if workdir.is_empty() { "" } else { "/" }));
-                owner.as_deref() == Some(program) || workdir == program
-            };
+            let same_program = |plan: &crate::build_agent::BuildPlan| plan_is_programs(root, language, program, plan);
             let model_first = options.plan_by_model && options.fix.as_ref().is_some_and(|fix| fix.llm);
             // Planning by model, the plan a model wrote that findings were verified with is
             // reused; a model planning afresh may deploy the program elsewhere.
             let learned = if model_first {
-                crate::learned::learned_model_build(book.as_deref(), language.codeql(), repository, &crate::learned::manifests(root), files)
+                crate::learned::learned_model_build(book.as_deref(), language.codeql(), repository, &crate::learned::manifests(root), files, program)
+                    .filter(|(plan, made_for_it)| *made_for_it || same_program(plan))
+                    .map(|(plan, _)| plan)
             } else {
-                crate::learned::learned_build(book.as_deref(), language.codeql(), repository, &crate::learned::manifests(root), files)
-            }
-            .filter(same_program);
+                crate::learned::learned_build(book.as_deref(), language.codeql(), repository, &crate::learned::manifests(root), files).filter(same_program)
+            };
             let plan = match learned.or_else(|| (!model_first).then(|| crate::conventions::plan(root, language, files)).flatten()) {
                 Some(plan) => {
                     let how = if plan.learned { "as an earlier run started this repository's program" } else { "by convention" };
@@ -640,7 +636,9 @@ fn run_group(
     }
     if started_build.is_none() && listened.is_some() {
         let language = options.language.unwrap_or_else(|| crate::language::Language::detect(root));
-        *started_build = crate::learned::started_build(launch.plan.as_ref(), listened.as_ref(), language.codeql(), crate::learned::manifests(root));
+        // The program the plan was made for: the one of the group's findings' code.
+        let program = members.first().and_then(|index| crate::conventions::program_of(root, language, &file.candidates[*index].sink.file)).unwrap_or_default();
+        *started_build = crate::learned::started_build(launch.plan.as_ref(), listened.as_ref(), language.codeql(), crate::learned::manifests(root), &program);
     }
     for (index, verdict) in verdicts.iter_mut() {
         for step in steps.get(index).into_iter().flatten() {
@@ -3037,6 +3035,28 @@ const SANDBOX_DIRECTORIES: &[&str] = &["/app", "/tmp", "/src", "/cargo-home", "/
 /// file's directory is given for a file (a name with an extension), the directory itself
 /// otherwise. System directories, the sandbox's own and anything under them that the
 /// program already has are left out: giving those would replace what is there.
+/// Whether `plan` builds and starts `program`: the directory it starts in belongs to it (the
+/// nearest manifest above it is the program's: Damn-Vulnerable-RESTaurant starts in `app/`, its
+/// program is the root's `pyproject.toml`), or it starts at the repository's root and its
+/// commands name the program's directory (a Maven reactor's module, `-pl dcm4che-tool/x -am`).
+fn plan_is_programs(root: &Path, language: crate::language::Language, program: &str, plan: &crate::build_agent::BuildPlan) -> bool {
+    let workdir = plan.workdir.trim_start_matches("./").trim_end_matches('/');
+    let workdir = if workdir == "." { "" } else { workdir };
+    let owner = crate::conventions::program_of(root, language, &format!("{}{}spector-start", workdir, if workdir.is_empty() { "" } else { "/" }));
+    if owner.as_deref() == Some(program) || workdir == program {
+        return true;
+    }
+    let program = program.trim_end_matches('/');
+    workdir.is_empty()
+        && program.contains('/')
+        && plan.fetch.iter().chain(&plan.build).chain(std::iter::once(&plan.start)).any(|command| {
+            command.match_indices(program).any(|(at, _)| {
+                let after = command[at + program.len()..].chars().next();
+                !after.is_some_and(|c| c.is_alphanumeric() || c == '-' || c == '_')
+            })
+        })
+}
+
 /// Whether a program's output says a database object it expects is not there: a PostgreSQL
 /// schema, relation or role, a MySQL table.
 fn database_object_missing(output: &str) -> bool {
@@ -4140,6 +4160,21 @@ mod tests {
         assert!(database_object_missing("Caused by: org.postgresql.util.PSQLException: ERROR: schema \"clinlims\" does not exist"));
         assert!(database_object_missing("ERROR 1146 (42S02): Table 'app.users' doesn't exist"));
         assert!(!database_object_missing("file \"config.yml\" does not exist"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_plan_that_builds_a_module_from_the_root_is_the_modules() {
+        let root = crate::util::temp_dir("module-plan").unwrap();
+        for manifest in ["pom.xml", "dcm4che-tool/pom.xml", "dcm4che-tool/dcm4che-tool-syslogd/pom.xml", "dcm4che-tool/dcm4che-tool-syslogd-extra/pom.xml"] {
+            let path = root.join(manifest);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "<project/>").unwrap();
+        }
+        let plan = |start: &str| crate::build_agent::parse(&serde_json::json!({"stack": "java-maven", "fetch": ["mvn -B -q -pl dcm4che-tool/dcm4che-tool-syslogd -am install"], "start": start, "workdir": "."}).to_string()).unwrap();
+        let java = crate::language::Language::Java;
+        assert!(plan_is_programs(&root, java, "dcm4che-tool/dcm4che-tool-syslogd", &plan("java -cp dcm4che-tool/dcm4che-tool-syslogd/target/classes Main")));
+        assert!(!plan_is_programs(&root, java, "dcm4che-tool/dcm4che-tool-syslogd-extra", &plan("java Main")), "another module whose name starts alike");
         let _ = std::fs::remove_dir_all(&root);
     }
 
