@@ -111,6 +111,9 @@ pub struct DockerSandbox {
     /// enough to have it planned again; a program that still waits is then attacked as it is
     /// (its installer is an attack surface too: OpenMRS's verified SSRF is its).
     installation_reported: bool,
+    /// A program planned again to install itself was waited for once, until its installation
+    /// page gave way (OpenMRS installs in the background after it starts, redirecting meanwhile).
+    installation_waited: bool,
     /// The files container runs (`files_exec`).
     files_started: bool,
     /// How many times the application container moved to a new name (`app_name`).
@@ -272,6 +275,7 @@ impl DockerSandbox {
             page_browser_started: false,
             raw_entry: false,
             installation_reported: false,
+            installation_waited: false,
             files_started: false,
             app_generation: 0,
             stale_apps: Vec::new(),
@@ -299,25 +303,42 @@ impl DockerSandbox {
     /// deployed it at (OpenMRS at `/openmrs`, whose root is the server's 404) redirects to an
     /// installation page.
     fn installation_pending(&mut self, root: Option<&Response>) -> Option<String> {
-        if self.installation_reported {
+        if self.installation_reported && self.installation_waited {
             return None;
         }
-        let said = |path: &str, location: String| {
+        let said = |path: &str, location: &str| {
             format!("the program waits for its first-run installation: it answers `{path}` with a redirect to its installation page `{location}`; plan its unattended installation")
         };
-        let mut pending = root.and_then(|answer| crate::sandbox::installation_redirect(answer.status, answer.header("location"))).map(|location| said("/", location));
+        let mut pending: Option<(String, String)> =
+            root.and_then(|answer| crate::sandbox::installation_redirect(answer.status, answer.header("location"))).map(|location| ("/".to_string(), location));
         if pending.is_none() {
             for context in crate::sandbox::deployed_contexts(&self.logs()) {
                 let path = format!("{context}/");
                 let answer = self.send(&RequestSpec::get(&path));
                 if let Some(location) = crate::sandbox::installation_redirect(answer.status, answer.header("location")) {
-                    pending = Some(said(&path, location));
+                    pending = Some((path, location));
                     break;
                 }
             }
         }
-        self.installation_reported = pending.is_some();
-        pending
+        let (path, location) = pending?;
+        if !self.installation_reported {
+            // Once: planned again, to install it unattended.
+            self.installation_reported = true;
+            return Some(said(&path, &location));
+        }
+        // Planned again: a program that installs itself in the background redirects meanwhile;
+        // it is waited for once, then attacked as it is.
+        self.installation_waited = true;
+        let deadline = Instant::now() + INSTALLATION_WAIT;
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_secs(5));
+            let answer = self.send(&RequestSpec::get(&path));
+            if crate::sandbox::installation_redirect(answer.status, answer.header("location")).is_none() {
+                break;
+            }
+        }
+        None
     }
 
     /// The program container's memory: a planned program's working copy (`/app`, a tmpfs of up
@@ -1087,6 +1108,10 @@ pub fn ensure_postgis_image(base: &str) -> Result<String, StageError> {
     let digest = util::sha256_hex(format!("{dockerfile}{POSTGIS_SQL}").as_bytes());
     ensure_image(&format!("{PREFIX}postgis:{}", &digest[..12]), "postgis", &[("Dockerfile", &dockerfile), ("postgis.sql", POSTGIS_SQL)])
 }
+
+/// How long a program planned again to install itself is waited for, once, until its
+/// installation page gives way.
+const INSTALLATION_WAIT: Duration = Duration::from_secs(360);
 
 /// The WildFly stack's image, once per content of its Dockerfile.
 pub fn ensure_wildfly_image() -> Result<String, StageError> {
@@ -2339,6 +2364,7 @@ mod tests {
             page_browser_started: false,
             raw_entry: false,
             installation_reported: false,
+            installation_waited: false,
             files_started: false,
             app_generation: 0,
             stale_apps: Vec::new(),
