@@ -1574,6 +1574,8 @@ fn run_group_steps(
         let rescued_again: std::cell::OnceCell<Candidate> = std::cell::OnceCell::new();
         // The same request with the other body encoding, after a 415.
         let reencoded: Option<Candidate>;
+        // The route under the base the application redirected requests to.
+        let rebased: Option<Candidate>;
         // The request with its other fields repaired from the framework's own message.
         let repaired: Option<Candidate>;
         // The input with a value of the shape the program's validator asks for before the attack.
@@ -1972,6 +1974,31 @@ fn run_group_steps(
                         exploitation = retried;
                         hit = retried_hit;
                         enabled_by.push("re-encode".to_string());
+                    } else {
+                        session.candidate = candidate;
+                    }
+                }
+            }
+        }
+        // Requests redirected to one base the application lives under (OpenELIS's
+        // `/api/OpenELIS-Global/`): the route under it.
+        if exploitation.outcome == "not-reproduced" && !progress.exhausted() {
+            let base = session.redirect_base();
+            let route = candidate.entry.route.clone();
+            if let (Some(base), Some(route)) = (base, route) {
+                let base = base.trim_end_matches('/').to_string();
+                if route.starts_with('/') && !route.starts_with(&format!("{base}/")) && route != base {
+                    let mut moved = candidate.clone();
+                    moved.entry.route = Some(format!("{base}{route}"));
+                    progress.debug(format!("requests were redirected to `{base}/`: trying the route under it"));
+                    rebased = Some(moved);
+                    session.candidate = rebased.as_ref().unwrap_or(candidate);
+                    let (retried, retried_hit) = exploit::verify(&mut session);
+                    tried_by.push("redirect-base".to_string());
+                    if retried.is_verified() {
+                        exploitation = retried;
+                        hit = retried_hit;
+                        enabled_by.push("redirect-base".to_string());
                     } else {
                         session.candidate = candidate;
                     }
