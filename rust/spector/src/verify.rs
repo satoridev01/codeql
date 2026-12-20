@@ -378,9 +378,14 @@ fn planned_launch(
                 owner.as_deref() == Some(program) || workdir == program
             };
             let model_first = options.plan_by_model && options.fix.as_ref().is_some_and(|fix| fix.llm);
-            let learned = crate::learned::learned_build(book.as_deref(), language.codeql(), repository, &crate::learned::manifests(root), files)
-                .filter(same_program)
-                .filter(|_| !model_first);
+            // Planning by model, the plan a model wrote that findings were verified with is
+            // reused; a model planning afresh may deploy the program elsewhere.
+            let learned = if model_first {
+                crate::learned::learned_model_build(book.as_deref(), language.codeql(), repository, &crate::learned::manifests(root), files)
+            } else {
+                crate::learned::learned_build(book.as_deref(), language.codeql(), repository, &crate::learned::manifests(root), files)
+            }
+            .filter(same_program);
             let plan = match learned.or_else(|| (!model_first).then(|| crate::conventions::plan(root, language, files)).flatten()) {
                 Some(plan) => {
                     let how = if plan.learned { "as an earlier run started this repository's program" } else { "by convention" };

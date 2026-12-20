@@ -419,11 +419,12 @@ def build_key(repository: str, language: str, plan: Mapping[str, Any]) -> str:
     return "%s|%s|%s" % (repository.casefold(), language, build_workdir(plan))
 
 
-def record_build(path: Path, build: Mapping[str, Any], repository: str) -> Optional[str]:
-    """Keeps the plan the adapter reports `repository`'s program listened with. What changed:
-    `learned` (the book had no plan for this program), `replaced` (it replaces the plan the book
-    had), `counted` (the book's plan started it again), or `None` when the report holds no plan
-    that started a program."""
+def record_build(path: Path, build: Mapping[str, Any], repository: str, verified: int = 0) -> Optional[str]:
+    """Keeps the plan the adapter reports `repository`'s program listened with, and how many
+    findings were verified with it (`verified`). What changed: `learned` (the book had no plan for
+    this program), `replaced` (it replaces the plan the book had), `counted` (the book's plan
+    started it again), `kept` (the book's plan verified findings and this one none: the book keeps
+    it), or `None` when the report holds no plan that started a program."""
     if not isinstance(build, Mapping) or build.get("listened") is not True or not repository:
         return None
     plan = build_plan(build.get("plan"))
@@ -446,15 +447,21 @@ def record_build(path: Path, build: Mapping[str, Any], repository: str) -> Optio
             if stale_key != key and field(stale_key, "plan") == stale:
                 del builds[stale_key]
         entry = builds.get(key)
+        verified = max(0, int(verified or 0))
         if isinstance(entry, dict) and entry.get("plan") == plan:
             entry["started"] = int(entry.get("started") or 0) + 1
+            entry["verified"] = int(entry.get("verified") or 0) + verified
             if source == "learned":
                 entry["reused"] = int(entry.get("reused") or 0) + 1
             change = "counted"
+        elif isinstance(entry, dict) and int(entry.get("verified") or 0) > 0 and verified == 0:
+            # A plan another run verified findings with outlives one that started the program
+            # and verified none (a model planning afresh may deploy it elsewhere).
+            return "kept"
         else:
             change = "learned" if entry is None else "replaced"
             entry = {"repository": repository.casefold(), "language": language, "stack": plan["stack"], "plan": plan,
-                     "source": source, "started": 1, "reused": 0, "learned_at": now}
+                     "source": source, "started": 1, "reused": 0, "verified": verified, "learned_at": now}
             builds[key] = entry
         entry["manifests"] = manifests
         entry["manifests_digest"] = str(build.get("manifests_digest") or "")

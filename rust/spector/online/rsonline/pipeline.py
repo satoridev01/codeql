@@ -454,7 +454,10 @@ class Pipeline:
         if not isinstance(build, dict):
             return
         try:
-            change = recipes.record_build(recipes.build_book_path(self.recipe_book()), build, job.name)
+            findings = (job.document or {}).get("findings") if isinstance(job.document, dict) else None
+            verified = sum(1 for item in findings or [] if isinstance(item, dict) and isinstance(item.get("exploitation"), dict)
+                           and item["exploitation"].get("outcome") == "verified")
+            change = recipes.record_build(recipes.build_book_path(self.recipe_book()), build, job.name, verified)
         except OSError as error:
             self.log("warning", "the learned build book could not be updated: %s" % error)
             return

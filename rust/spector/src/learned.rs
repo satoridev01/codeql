@@ -230,6 +230,8 @@ struct BookBuild {
     plan: BuildPlan,
     source: String,
     started: u64,
+    /// How many findings were verified with it.
+    verified: u64,
     last: f64,
 }
 
@@ -255,6 +257,7 @@ fn book_builds(book: Option<&str>) -> Vec<BookBuild> {
                 plan,
                 source: text("source"),
                 started: entry.get("started").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                verified: entry.get("verified").and_then(serde_json::Value::as_u64).unwrap_or(0),
                 last: entry.get("last_started_at").and_then(serde_json::Value::as_f64).unwrap_or(0.0),
             })
         })
@@ -283,10 +286,25 @@ pub fn learned_build(book: Option<&str>, language: &str, repository: Option<&str
                 .relative_workdir()
                 .len()
                 .cmp(&b.plan.relative_workdir().len())
+                .then(a.verified.cmp(&b.verified))
                 .then(a.started.cmp(&b.started))
                 .then(a.last.total_cmp(&b.last))
         })
         .map(|build| BuildPlan { learned: true, by_convention: false, ..build.plan })
+}
+
+/// The plan of `learned_build` when a model wrote it and findings were verified with it: what a
+/// verifier that plans by model reuses (a model planning afresh may deploy the program
+/// elsewhere, OpenMRS in Tomcat's root after WildFly's `/openmrs`).
+pub fn learned_model_build(book: Option<&str>, language: &str, repository: Option<&str>, manifests: &Manifests, files: &[String]) -> Option<BuildPlan> {
+    let verified: Vec<String> = book_builds(book)
+        .into_iter()
+        .filter(|build| build.source == "model" && build.verified > 0)
+        .map(|build| serde_json::to_string(&build.plan).unwrap_or_default())
+        .collect();
+    let plan = learned_build(book, language, repository, manifests, files)?;
+    let bare = BuildPlan { learned: false, by_convention: false, ..plan.clone() };
+    verified.contains(&serde_json::to_string(&bare).unwrap_or_default()).then_some(plan)
 }
 
 /// Up to `MAX_BUILD_EXAMPLES` plans that started programs of `language` in other repositories,
@@ -944,6 +962,22 @@ mod tests {
     fn entry(repository: &str, language: &str, manifests: &[&str], digest: &str, plan: serde_json::Value, source: &str, started: u64) -> serde_json::Value {
         serde_json::json!({"repository": repository, "language": language, "manifests": manifests, "manifests_digest": digest,
                            "plan": plan, "source": source, "started": started, "last_started_at": 1.0})
+    }
+
+    #[test]
+    fn planning_by_model_reuses_only_a_model_plan_that_verified_findings() {
+        let verified = serde_json::to_value(plan("java-wildfly", "/opt/wildfly/bin/standalone.sh", ".")).unwrap();
+        let mut good = entry("o/app", "java", &["pom.xml"], "d1", verified, "model", 3);
+        good["verified"] = serde_json::json!(2);
+        let book = serde_json::json!({"builds": {"o/app|java|.": good}}).to_string();
+        let here = manifests_of(&["pom.xml"], "d1");
+        assert!(learned_model_build(Some(&book), "java", Some("o/app"), &here, &[]).is_some_and(|plan| plan.learned));
+        let unverified = serde_json::json!({"builds": {"o/app|java|.": entry("o/app", "java", &["pom.xml"], "d1", serde_json::to_value(plan("java-tomcat", "catalina.sh run", ".")).unwrap(), "model", 5)}}).to_string();
+        assert!(learned_model_build(Some(&unverified), "java", Some("o/app"), &here, &[]).is_none(), "it verified nothing");
+        let mut convention = entry("o/app", "java", &["pom.xml"], "d1", serde_json::to_value(plan("java-maven", "java -jar app.jar", ".")).unwrap(), "convention", 1);
+        convention["verified"] = serde_json::json!(4);
+        let by_convention = serde_json::json!({"builds": {"o/app|java|.": convention}}).to_string();
+        assert!(learned_model_build(Some(&by_convention), "java", Some("o/app"), &here, &[]).is_none(), "no model wrote it");
     }
 
     fn manifests_of(files: &[&str], digest: &str) -> Manifests {

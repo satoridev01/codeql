@@ -194,6 +194,11 @@ class LearnedBookTest(unittest.TestCase):
         mended = dict(plan, start=".venv/bin/python -m flask run --port 8080")
         self.assertEqual(recipes.record_build(book, started(mended, source="convention"), "o/app"), "replaced")
         self.assertEqual(json.loads(book.read_text())["builds"]["o/app|python|."]["started"], 1)
+        # A plan that verified findings is kept from one that started the program and verified none.
+        self.assertEqual(recipes.record_build(book, started(mended, source="learned"), "o/app", verified=2), "counted")
+        self.assertEqual(recipes.record_build(book, started(plan), "o/app"), "kept")
+        self.assertEqual(json.loads(book.read_text())["builds"]["o/app|python|."]["plan"], mended)
+        self.assertEqual(json.loads(book.read_text())["builds"]["o/app|python|."]["verified"], 2)
         api = dict(plan, workdir="./api/")
         self.assertEqual(recipes.record_build(book, started(api, instead_of=mended), "o/app"), "learned")
         builds = json.loads(book.read_text())["builds"]
