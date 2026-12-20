@@ -86,9 +86,6 @@ class PeerReviewConfig:
         if self.timeout_s <= 0:
             raise ValueError("the peer-review deadline must be positive")
 
-    def describe(self) -> Dict[str, Any]:
-        return {"model": self.model, "reasoning_effort": self.reasoning_effort, "policy": POLICY}
-
 
 @dataclass(frozen=True)
 class ReviewBundle:

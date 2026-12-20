@@ -59,7 +59,7 @@ class GateCase(unittest.TestCase):
 class LockdownTest(GateCase):
     def test_argv_switches_every_capability_off_and_the_prompt_goes_on_stdin(self):
         runner = Runner(envelope('```json\n{"plans": []}\n```'))
-        reply = ClaudeCLI(runner=runner, env={}).ask_json("PROMPT", model="m1", timeout_s=7, system="SYS")
+        reply = ClaudeCLI(runner=runner, env={}).ask_structured("PROMPT", {"type": "object"}, model="m1", timeout_s=7, system="SYS")
         self.assertEqual(reply.value, {"plans": []})
         self.assertEqual((reply.model, reply.cost_usd, reply.session_id), ("m1", 0.01, "s1"))
         call = runner.calls[0]
@@ -78,9 +78,9 @@ class LockdownTest(GateCase):
         self.assertEqual(call["timeout"], 7)
 
     def test_the_working_directory_is_empty_temporary_and_removed(self):
-        runner = Runner(envelope("hello"))
-        reply = ClaudeCLI(runner=runner, env={}).ask_text("p", model="m")
-        self.assertEqual(reply.value, "hello")
+        runner = Runner(envelope('{"hello": 1}'))
+        reply = ClaudeCLI(runner=runner, env={}).ask_structured("p", {"type": "object"}, model="m")
+        self.assertEqual(reply.value, {"hello": 1})
         call = runner.calls[0]
         self.assertTrue(os.path.basename(call["cwd"]).startswith("rustspector-llm-"))
         self.assertEqual(call["cwd_entries"], [])
@@ -94,8 +94,8 @@ class LockdownTest(GateCase):
                   "ANTHROPIC_AUTH_TOKEN": "stale", "ANTHROPIC_BASE_URL": "https://old", "ANTHROPIC_MODEL": "x"}
         self.assertEqual(child_environment(source), {"PATH": "/bin", "HOME": "/home/u", "LANG": "C",
                                                      "CLAUDE_CONFIG_DIR": "/c", "HTTPS_PROXY": "http://p"})
-        runner = Runner(envelope("ok"))
-        ClaudeCLI(runner=runner, env=source).ask_text("p", model="m")
+        runner = Runner(envelope("{}"))
+        ClaudeCLI(runner=runner, env=source).ask_structured("p", {"type": "object"}, model="m")
         self.assertEqual(runner.calls[0]["env"], child_environment(source))
         self.assertTrue(set(runner.calls[0]["env"]) <= claude.SAFE_ENV_NAMES)
 
@@ -116,14 +116,14 @@ class LockdownTest(GateCase):
         runner = Runner(envelope("{}"))
         with mock.patch.object(claude, "MAX_PROMPT_CHARS", 10):
             with self.assertRaises(LLMError):
-                ClaudeCLI(runner=runner, env={}).ask_json("x" * 11)
+                ClaudeCLI(runner=runner, env={}).ask_structured("x" * 11, {"type": "object"})
         self.assertEqual(runner.calls, [])
 
     def test_a_missing_cli_is_unavailable_and_nothing_is_started(self):
         cli = ClaudeCLI(binary="/nonexistent/rustspector-test-no-such-cli", env={})
         self.assertFalse(cli.available())
         with self.assertRaises(LLMUnavailable) as raised:
-            cli.ask_text("p", model="m")
+            cli.ask_structured("p", {"type": "object"}, model="m")
         self.assertIn("not installed", str(raised.exception))
         self.assertTrue(ClaudeCLI(runner=Runner(), env={}).available())
 
@@ -131,11 +131,11 @@ class LockdownTest(GateCase):
         cli = ClaudeCLI(runner=Runner(OSError("exec format error"), LLMError("the model call timed out after 5s")),
                         env={})
         with self.assertRaises(LLMError) as raised:
-            cli.ask_text("p", model="m")
+            cli.ask_structured("p", {"type": "object"}, model="m")
         self.assertIn("could not run", str(raised.exception))
         self.assertNotIsInstance(raised.exception, LLMUnavailable)
         with self.assertRaises(LLMError) as raised:
-            cli.ask_text("p", model="m")
+            cli.ask_structured("p", {"type": "object"}, model="m")
         self.assertIn("timed out", str(raised.exception))
 
 
@@ -150,15 +150,13 @@ class ReplyTest(GateCase):
             with self.assertRaises(LLMError):
                 decode_json_reply(text)
 
-    def test_ask_text_returns_the_reply_as_it_is(self):
-        reply = ClaudeCLI(runner=Runner(envelope('{"not": "decoded"}')), env={}).ask_text("p", model="m")
-        self.assertEqual(reply.value, '{"not": "decoded"}')
-        empty = ClaudeCLI(runner=Runner(envelope(None, total_cost_usd="n/a")), env={}).ask_text("p", model="m")
-        self.assertEqual((empty.value, empty.cost_usd), ("", None))
+    def test_a_cost_that_is_no_number_is_none(self):
+        reply = ClaudeCLI(runner=Runner(envelope(None, total_cost_usd="n/a", structured_output={})), env={}).ask_structured("p", {"type": "object"}, model="m")
+        self.assertEqual((reply.value, reply.cost_usd), ({}, None))
 
-    def test_ask_json_needs_a_json_value(self):
+    def test_a_reply_needs_a_json_value(self):
         with self.assertRaises(LLMError):
-            ClaudeCLI(runner=Runner(envelope("I cannot answer that.")), env={}).ask_json("p")
+            ClaudeCLI(runner=Runner(envelope("I cannot answer that.")), env={}).ask_structured("p", {"type": "object"})
 
     def test_ask_structured_binds_the_schema_and_returns_the_validated_object(self):
         schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
@@ -203,18 +201,18 @@ class GateTest(GateCase):
         runner = Runner(envelope("You've hit your limit · resets 3pm", is_error=True), envelope("{}"))
         cli = ClaudeCLI(runner=runner, env={})
         with self.assertRaises(LLMUnavailable):
-            cli.ask_json("p")
+            cli.ask_structured("p", {"type": "object"})
         self.assertGreater(GATE.paused_until, time.time())
         other = Runner(envelope("{}"))
         with self.assertRaises(LLMUnavailable) as raised:
-            ClaudeCLI(runner=other, env={}).ask_json("p")             # another client of the same process
+            ClaudeCLI(runner=other, env={}).ask_structured("p", {"type": "object"})             # another client of the same process
         self.assertIn("usage limit", str(raised.exception))
         self.assertEqual((len(runner.calls), len(other.calls)), (1, 0))
         # Recorded for every pass on the host (the engine reads the same file).
         self.assertGreater(claude.shared_pause(), time.time())
         GATE.paused_until = time.time() - 1                           # the reset time has passed
         os.remove(claude.pause_file())
-        self.assertEqual(cli.ask_json("p").value, {})
+        self.assertEqual(cli.ask_structured("p", {"type": "object"}).value, {})
 
     def test_the_accounts_five_hour_limit_message_is_a_usage_limit_in_utc(self):
         now = datetime(2026, 12, 18, 10, 39, tzinfo=timezone.utc)
@@ -224,7 +222,7 @@ class GateTest(GateCase):
     def test_a_usage_limit_printed_without_an_envelope_also_pauses(self):
         runner = Runner((1, "", "Claude usage limit reached. Your limit resets at 9:30am"))
         with self.assertRaises(LLMUnavailable):
-            ClaudeCLI(runner=runner, env={}).ask_text("p", model="m")
+            ClaudeCLI(runner=runner, env={}).ask_structured("p", {"type": "object"}, model="m")
         self.assertGreater(GATE.paused_until, time.time())
 
     def test_reset_gate_reopens_model_calls(self):
@@ -269,7 +267,7 @@ class GateTest(GateCase):
             cli = ClaudeCLI(runner=runner, env={})
             for _attempt in range(2):
                 with self.assertRaises(LLMUnavailable) as raised:
-                    cli.ask_json("p")
+                    cli.ask_structured("p", {"type": "object"})
                 self.assertIn("budget", str(raised.exception))
             self.assertEqual(len(runner.calls), 1)
             self.assertTrue(GATE.budget_exhausted)
@@ -280,10 +278,10 @@ class GateTest(GateCase):
         cli = ClaudeCLI(runner=runner, env={})
         for needle in ("Invalid API key", "segfault", "not json at all"):
             with self.assertRaises(LLMError) as raised:
-                cli.ask_json("p")
+                cli.ask_structured("p", {"type": "object"})
             self.assertNotIsInstance(raised.exception, LLMUnavailable)
             self.assertIn(needle, str(raised.exception))
-        self.assertEqual(cli.ask_json("p").value, {"ok": 1})
+        self.assertEqual(cli.ask_structured("p", {"type": "object"}).value, {"ok": 1})
 
     def test_a_failure_message_never_carries_a_credential(self):
         key = "llm-key-0123456789abcdef"
@@ -292,7 +290,7 @@ class GateTest(GateCase):
         cli = ClaudeCLI(runner=runner, env={"PATH": "/bin", "LLM_API_KEY": key})
         for _attempt in range(3):
             with self.assertRaises(LLMError) as raised:
-                cli.ask_text("p", model="m")
+                cli.ask_structured("p", {"type": "object"}, model="m")
             self.assertNotIn(key, str(raised.exception))
             self.assertNotIn("sk-ant-REDACTME", str(raised.exception))
             self.assertIn("[redacted]", str(raised.exception))
@@ -325,7 +323,7 @@ class ProcessTest(GateCase):
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GITHUB_TOKEN": "ghp_never", "LLM_API_KEY": "k" * 20}
         cli = ClaudeCLI(binary=str(self.binary), env=env)
         self.assertTrue(cli.available())
-        reply = cli.ask_json("what is proven?", model="m9", timeout_s=30)
+        reply = cli.ask_structured("what is proven?", {"type": "object"}, model="m9", timeout_s=30)
         self.assertEqual(reply.value["prompt"], "what is proven?")
         self.assertEqual(reply.value["argv"][:3], ["-p", "--model", "m9"])
         self.assertTrue(os.path.basename(reply.value["cwd"]).startswith("rustspector-llm-"))
@@ -340,7 +338,7 @@ class ProcessTest(GateCase):
         cli = ClaudeCLI(binary=str(self.binary), env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
         started = time.monotonic()
         with self.assertRaises(LLMError) as raised:
-            cli.ask_text("sleep", model="m", timeout_s=0.3)
+            cli.ask_structured("sleep", {"type": "object"}, model="m", timeout_s=0.3)
         self.assertIn("timed out", str(raised.exception))
         self.assertNotIsInstance(raised.exception, LLMUnavailable)
         self.assertLess(time.monotonic() - started, 30)

@@ -33,7 +33,6 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from . import util
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
-RESCUE_MODEL = "claude-opus-5-5"
 MAX_PROMPT_CHARS = 400_000
 
 #: Print mode with every capability switched off: the model can only answer.
@@ -235,20 +234,6 @@ class ClaudeCLI:
 
     def available(self) -> bool:
         return self._runner is not _run or shutil.which(self.binary) is not None
-
-    def ask_json(self, prompt: str, *, model: str = DEFAULT_MODEL, timeout_s: float = 90.0,
-                 system: Optional[str] = None) -> LLMReply:
-        """The reply decoded as one JSON value."""
-        reply = self.ask_text(prompt, model=model, timeout_s=timeout_s, system=system)
-        reply.value = decode_json_reply(reply.value)
-        return reply
-
-    def ask_text(self, prompt: str, *, model: str = DEFAULT_MODEL, timeout_s: float = 90.0,
-                 system: Optional[str] = None) -> LLMReply:
-        """The reply as text (`LLMReply.value` is a `str`)."""
-        envelope, reply = self._invoke(prompt, model, timeout_s, system, [])
-        reply.value = str(envelope.get("result") or "")
-        return reply
 
     def ask_structured(self, prompt: str, schema: Mapping[str, Any], *, model: str = DEFAULT_MODEL,
                        effort: Optional[str] = None, timeout_s: float = 600.0,

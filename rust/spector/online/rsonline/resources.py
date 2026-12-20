@@ -22,7 +22,6 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from . import util
 
 RUN_LABEL = "ci.satori.spector.verify-run"
-SCAN_LABEL = "ci.satori.rustspector.run"
 
 
 class Gate:
@@ -622,11 +621,3 @@ class DownloadProxy:
             return None, "the engine named no address on this host"
         return url, None
 
-
-def wait_until(predicate: Callable[[], bool], stop: Callable[[], bool], poll: float = 1.0) -> bool:
-    """True once `predicate()` holds; False when `stop()` came first."""
-    while not predicate():
-        if stop():
-            return False
-        time.sleep(poll)
-    return True

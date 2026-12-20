@@ -124,8 +124,6 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(PR.DECISIONS, PR.PUBLISHABLE | {"retry_fix", "hold_inconclusive", "delete_false_positive"})
         config = PeerReviewConfig()
         self.assertEqual((config.model, config.reasoning_effort, config.timeout_s), ("claude-opus-5-5", "medium", 600.0))
-        self.assertEqual(config.describe(), {"model": "claude-opus-5-5", "reasoning_effort": "medium",
-                                             "policy": "codeql-peer-review"})
         for bad in (0, -1):
             with self.assertRaises(ValueError):
                 PeerReviewConfig(timeout_s=bad)

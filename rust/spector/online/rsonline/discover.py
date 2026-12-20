@@ -32,9 +32,6 @@ FORK_MODES = ("exclude", "include", "only")
 _LANGUAGE = re.compile(r"^[A-Za-z][A-Za-z0-9 +#.\-]{0,40}\Z")
 _TERMS = re.compile(r"^[a-z0-9-]{2,30}\Z")
 _LICENSE_KEYWORD = re.compile(r"^[a-z0-9][a-z0-9.+-]{1,30}\Z")
-#: The license keywords of the search that name an OSI-approved license, most used first.
-SEARCH_LICENSES = ("mit", "apache-2.0", "gpl-3.0", "agpl-3.0", "bsd-3-clause", "mpl-2.0", "unlicense",
-                   "bsd-2-clause", "isc", "lgpl-3.0", "gpl-2.0", "0bsd", "bsl-1.0", "zlib")
 _SECOND = timedelta(seconds=1)
 
 #: The SPDX identifiers GitHub reports for licenses the Open Source Initiative approved. The
@@ -258,14 +255,6 @@ class Coverage:
             else:
                 merged.append((low, high))
         self.spans = merged
-
-    def walked_within(self, since: datetime, until: datetime) -> timedelta:
-        total = timedelta(0)
-        for a, b in self.spans:
-            low, high = max(a, since), min(b, until)
-            if low <= high:
-                total += high - low + _SECOND
-        return total
 
     @classmethod
     def load(cls, path: util.PathLike, query: str, since: datetime) -> "Coverage":

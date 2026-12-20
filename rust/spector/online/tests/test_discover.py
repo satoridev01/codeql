@@ -403,7 +403,6 @@ class CoverageAcrossPasses(unittest.TestCase):
         self.assertEqual(loaded.spans, [(NOW - 5 * HOUR, NOW - HOUR)])
         self.assertEqual(loaded.gaps(since, NOW), [(NOW - HOUR + timedelta(seconds=1), NOW),
                                                    (since, NOW - 5 * HOUR - timedelta(seconds=1))])
-        self.assertEqual(loaded.walked_within(since, NOW), timedelta(hours=4, seconds=1))
         self.assertEqual(dc.Coverage.load(path, dc.discovery_query(dc.DiscoveryOptions(max_size_kb=30000)), since).spans, [])
         self.assertEqual(dc.Coverage.load(path, query.replace("axum", "actix"), since).spans, [])
         self.assertEqual(dc.Coverage.load(Path(directory) / "missing.json", query, since).spans, [])

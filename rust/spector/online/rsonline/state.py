@@ -315,12 +315,6 @@ class StateDir:
             os.replace(temporary, self.path(HANDED_NAME))
         return kept
 
-    def ledger_size(self) -> int:
-        with self._ledger_lock:
-            if self._done is None:
-                self._done = self._load_ledger()
-            return len(self._done)
-
 
 def follow_events(path: util.PathLike, *, from_start: bool = True) -> Iterator[List[Dict[str, Any]]]:
     """Yield the new whole lines of an events file each time it is asked (a generator a

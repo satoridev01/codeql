@@ -323,16 +323,6 @@ class GitHubClient:
         """The tokens, for `util.redact`."""
         return self._tokens
 
-    @property
-    def authenticated(self) -> bool:
-        return bool(self._tokens)
-
-    @property
-    def rejected_tokens(self) -> int:
-        """How many of the tokens GitHub refused as credentials during this run."""
-        with self._lock:
-            return sum(1 for slot in self._slots if slot.rejected)
-
     # -- requests ---------------------------------------------------------------------
     def get_json(self, path: str, params: Optional[Mapping[str, Any]] = None, *, bucket: str = "core") -> Any:
         """GET an API path (`/repos/o/r`) and parse the JSON it answers. Any status that a retry

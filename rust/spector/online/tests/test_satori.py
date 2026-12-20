@@ -663,28 +663,24 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(client.reports_for_key("k"), [{"id": "x"}])
 
     def test_a_cli_that_cannot_run_or_times_out_is_an_error(self):
-        client, _ = self.client(subprocess.TimeoutExpired(["satori-v2"], 600), OSError("no such file"), (7, "", ""))
+        client, _ = self.client(subprocess.TimeoutExpired(["satori-v2"], 600), OSError("no such file"))
         with self.assertRaisesRegex(SatoriError, "satori-v2 local timed out"):
             client.local_sync(Path("/stage"), REPO, [])
         with self.assertRaisesRegex(SatoriError, "could not run: no such file"):
             client.query(["issues"])
-        with self.assertRaisesRegex(SatoriError, "report delete failed: exit 7"):
-            client.delete_report("rep-1")
 
     def test_the_commands_are_spelled_as_the_cli_expects(self):
-        client, runner = self.client('{"items": []}', '{"items": []}', "updated", "Report ID rep-9\n", "deleted")
+        client, runner = self.client('{"items": []}', '{"items": []}', "updated", "Report ID rep-9\n")
         client.reports_for_key("abc")
         client.issues("rep-1")
         client.set_status("rep-1-i0", "TP")
         output = client.local_sync(Path("/stage"), REPO, [("campaign", "verified_research"), ("sync_key", "abc")])
-        client.delete_report("rep-9")
         self.assertEqual(runner.calls, [
             ["satori-v2", "--json", "reports", "search", "--tag", "sync_key:abc", "--quantity", "10"],
             ["satori-v2", "--json", "issues", "rep-1", "--quantity", "100"],
             ["satori-v2", "issue", "rep-1-i0", "status", "TP"],
             ["satori-v2", "--json", "local", "/stage", "--repo", REPO, "--visibility", "private",
-             "--tag", "campaign", "verified_research", "--tag", "sync_key", "abc", "--sync"],
-            ["satori-v2", "report", "rep-9", "delete"]])
+             "--tag", "campaign", "verified_research", "--tag", "sync_key", "abc", "--sync"]])
         self.assertEqual((output, runner.timeouts[3]), ("Report ID rep-9\n", 600.0))
 
     def test_whoami(self):

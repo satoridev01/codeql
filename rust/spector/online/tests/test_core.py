@@ -162,7 +162,7 @@ class StateTests(unittest.TestCase):
             store.release()
             again = state.StateDir(directory)
             self.assertTrue(again.completed("o/scanned", old))
-            self.assertEqual(again.ledger_size(), 4)
+            self.assertTrue(again.completed("o/cheap", old), "the ledger is read again whole")
 
     def test_an_outcome_the_pass_no_longer_stops_for_is_reopened(self):
         with tempfile.TemporaryDirectory() as directory:

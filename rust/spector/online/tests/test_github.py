@@ -124,8 +124,6 @@ class Tokens(unittest.TestCase):
         client = gh.GitHubClient([A, B, A], http=FakeHttp(lambda call: answer()))
         self.assertEqual(client.secrets, (A, B))
         self.assertNotIn(A, repr(client))
-        self.assertTrue(client.authenticated)
-        self.assertFalse(gh.GitHubClient([], http=FakeHttp(lambda call: answer())).authenticated)
         self.assertEqual(gh.GitHubClient(A, http=FakeHttp(lambda call: answer())).secrets, (A,))
 
 
@@ -245,12 +243,11 @@ class TokenChoice(unittest.TestCase):
             return answer({"by": call.token}, headers=budget(4000, limit=5000))
 
         h = Harness(handler)
-        self.assertEqual(h.client.rejected_tokens, 0)
         for _ in range(3):
             self.assertEqual(h.client.get_json("/x"), {"by": B})
         self.assertEqual(h.client.search_repositories("q"), {"by": B})
         self.assertEqual(h.http.tokens, [A, B, B, B, B])             # in no bucket is A sent again
-        self.assertEqual((h.client.rejected_tokens, h.client.rate_summary()), (1, {"core": 4000, "search": 4000}))
+        self.assertEqual(h.client.rate_summary(), {"core": 4000, "search": 4000})
         self.assertEqual(h.client.secrets, (A, B))                   # it is still a secret
         # the last token is not set aside: its refusal is the answer
         for tokens in ((A,), (A, "tokenCCCCCCCCCCCCCCCC")):

@@ -186,7 +186,7 @@ impl Project {
     }
 
     /// Same as [`Project::load`], from in-memory `(relative_path, source_text)` pairs.
-    #[allow(dead_code)] // the adapter loads from disk; the unit tests load from memory
+    #[cfg(test)] // the adapter loads from disk; the unit tests load from memory
     pub fn from_sources(files: Vec<(String, String)>) -> Project {
         let mut index = Index::default();
         for (_, source) in &files {

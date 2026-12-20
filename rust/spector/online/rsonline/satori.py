@@ -250,11 +250,6 @@ class SatoriClient:
                 break
         return found
 
-    def delete_report(self, report_id: str) -> None:
-        done = self.run(["report", report_id, "delete"], timeout_s=60.0)
-        if done.returncode:
-            raise self._failure("report delete failed", done)
-
 
 def repository_key(name: str) -> str:
     """`owner/repo` in one spelling: without the GitHub URL around it or a `.git` suffix, in

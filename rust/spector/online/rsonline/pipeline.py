@@ -197,7 +197,6 @@ class Job:
     #: lane takes the most promising first.
     verify_priority: float = 0.0
     candidates_path: Optional[Path] = None
-    verified_path: Optional[Path] = None
     drivable: List[str] = field(default_factory=list)
     document: Optional[Dict[str, Any]] = None
     verified: List[Dict[str, Any]] = field(default_factory=list)
@@ -931,8 +930,6 @@ class Pipeline:
         document = util.read_json(report)
         if not isinstance(document, dict) or not isinstance(document.get("findings"), list):
             return None, finished
-        if suffix == "":
-            job.verified_path = report
         return document, finished
 
     def verify(self, job: Job) -> Optional[str]:
