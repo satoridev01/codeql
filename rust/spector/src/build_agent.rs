@@ -155,12 +155,37 @@ pub fn war_in_tomcat(plan: &BuildPlan, printed: &str) -> Option<BuildPlan> {
         return None;
     }
     let stack = if plan.stack.ends_with("-17") { "java-tomcat-17" } else { "java-tomcat" };
-    let start = format!(
+    // What the plan's start did before `java` (DHIS2's wrote its `dhis.conf` and exported
+    // DHIS2_HOME) is kept, in the same shell, and the JVM's options (`-Xmx2g`, `-Dx=y`) go to
+    // Tomcat's.
+    let (before, options) = java_launch(&plan.start);
+    let tomcat = format!(
         "W='{archive}'; if jar tf \"$W\" 2>/dev/null | grep -qE 'WEB-INF/lib/(jakarta[.]|spring-[a-z-]+-6[.])'; then T=$TOMCAT10_HOME; else T=$TOMCAT9_HOME; fi; \
          B=\"$PWD/.tomcat-base\"; rm -rf \"$B\"; mkdir -p \"$B/logs\" \"$B/temp\" \"$B/work\" \"$B/webapps\"; cp -r \"$T/conf\" \"$B/conf\"; \
-         cp \"$W\" \"$B/webapps/ROOT.war\"; CATALINA_BASE=\"$B\" exec sh \"$T/bin/catalina.sh\" run"
+         cp \"$W\" \"$B/webapps/ROOT.war\"; CATALINA_BASE=\"$B\" CATALINA_OPTS=\"$CATALINA_OPTS {options}\" exec sh \"$T/bin/catalina.sh\" run"
     );
+    let start = if before.is_empty() { tomcat } else { format!("{before} && {{ {tomcat}; }}") };
     Some(BuildPlan { stack: stack.to_string(), start, ..plan.clone() })
+}
+
+/// A start command's part before it runs `java … -jar` (its setup: a settings file written, a
+/// variable exported), without a trailing `&&` or `exec`; and the JVM options of that `java`
+/// (`-Xmx2g`, `-Dname=value`), those alone.
+fn java_launch(start: &str) -> (String, String) {
+    let at = ["exec java ", "&& java ", "; java "]
+        .iter()
+        .filter_map(|marker| start.rfind(marker).map(|at| at + marker.len() - "java ".len()))
+        .max()
+        .or_else(|| start.starts_with("java ").then_some(0));
+    let Some(at) = at else { return (String::new(), String::new()) };
+    let before = start[..at].trim_end().trim_end_matches("exec").trim_end().trim_end_matches("&&").trim_end_matches(';').trim_end().to_string();
+    let java = &start[at + "java ".len()..];
+    let options: Vec<&str> = java
+        .split_whitespace()
+        .take_while(|word| *word != "-jar")
+        .filter(|word| (word.starts_with("-X") || word.starts_with("-D")) && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_.=:/,".contains(c)))
+        .collect();
+    (before, options.join(" "))
 }
 
 /// What the code of a program's installer reads its settings from, for a plan that has to install
@@ -512,6 +537,16 @@ mod tests {
         assert!(war.start.contains("W='/app/dhis-2/dhis-web-server/target/dhis.war'") && war.start.contains("catalina.sh\" run"), "{}", war.start);
         assert_eq!((war.fetch.clone(), war.build.clone()), (plan.fetch.clone(), plan.build.clone()));
         assert!(war_in_tomcat(&plan, "no main manifest attribute, in /app/target/app.jar").is_none(), "a jar is no web archive");
+        // DHIS2's start writes its settings and exports its home before `java`: both are kept.
+        let configured = BuildPlan {
+            start: "mkdir -p $PWD/home && printf 'connection.url=jdbc:postgresql://spector-postgres:5432/spector\\n' > $PWD/home/dhis.conf && export DHIS2_HOME=$PWD/home && exec java -Xmx2g -Ddhis2.home=/app/home -jar $(ls dhis-web-server/target/*.war | head -1)".to_string(),
+            ..plan.clone()
+        };
+        let kept = war_in_tomcat(&configured, dhis).unwrap();
+        assert!(kept.start.starts_with("mkdir -p $PWD/home && printf") && kept.start.contains("export DHIS2_HOME=$PWD/home && { W="), "{}", kept.start);
+        assert!(kept.start.contains("CATALINA_OPTS=\"$CATALINA_OPTS -Xmx2g -Ddhis2.home=/app/home\""), "{}", kept.start);
+        let parsed = std::process::Command::new("sh").arg("-n").arg("-c").arg(&kept.start).output().unwrap();
+        assert!(parsed.status.success(), "{}", String::from_utf8_lossy(&parsed.stderr));
         let parsed = std::process::Command::new("sh").arg("-n").arg("-c").arg(&war.start).output().unwrap();
         assert!(parsed.status.success(), "{}", String::from_utf8_lossy(&parsed.stderr));
     }
