@@ -111,6 +111,10 @@ impl Entry {
         if let (Some(tool), Some(route)) = (&self.tool, &self.route) {
             return Some(format!("MCP tool `{tool}` at {route}"));
         }
+        // A program's own protocol on its port: no method or route to name.
+        if self.kind == "socket" {
+            return Some("a raw TCP connection".to_string());
+        }
         match (&self.method, &self.route) {
             (Some(method), Some(route)) => Some(format!("{method} {route}")),
             (None, Some(route)) => Some(route.clone()),

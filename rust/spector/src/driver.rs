@@ -142,6 +142,12 @@ fn absolute_referer(key: &str, value: &str, base: &str) -> String {
 
 /// The reproduction a person can paste, with the host left as `TARGET_HOST`.
 pub fn poc_command(spec: &RequestSpec) -> String {
+    // A program's own protocol: the bytes written to its port.
+    if spec.method == "RAW" {
+        let body = spec.body.as_deref().unwrap_or_default();
+        let hex = body.strip_prefix("hex:").map(str::to_string).unwrap_or_else(|| util::hex(body.as_bytes()));
+        return format!("printf '%s' {} | xxd -r -p | nc -w 3 TARGET_HOST TARGET_PORT", util::shell_quote(&hex));
+    }
     let mut command = format!("curl -sS -i --path-as-is --globoff -X {}", spec.method);
     for (key, value) in &spec.headers {
         command.push_str(&format!(" -H {}", util::shell_quote(&format!("{key}: {}", absolute_referer(key, value, "http://TARGET_HOST")))));
@@ -230,6 +236,17 @@ mod tests {
 
     fn output(stdout: &[u8]) -> util::Output {
         util::Output { code: Some(0), stdout: stdout.to_vec(), ..util::Output::default() }
+    }
+
+    #[test]
+    fn a_raw_message_reproduces_with_netcat() {
+        let spec = RequestSpec { method: "RAW".to_string(), path: String::new(), headers: Vec::new(), body: Some("hex:313033203c3131303e3120".to_string()) };
+        assert_eq!(poc_command(&spec), "printf '%s' 313033203c3131303e3120 | xxd -r -p | nc -w 3 TARGET_HOST TARGET_PORT");
+        let text = RequestSpec { body: Some("hello".to_string()), ..spec };
+        assert!(poc_command(&text).starts_with("printf '%s' 68656c6c6f |"));
+        // Its finding names it as a connection, not as `RAW` and an empty route.
+        let socket = crate::model::Entry { kind: "socket".to_string(), method: Some("RAW".to_string()), route: Some(String::new()), ..crate::model::Entry::default() };
+        assert_eq!(socket.label().as_deref(), Some("a raw TCP connection"));
     }
 
     #[test]
