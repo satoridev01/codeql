@@ -827,7 +827,17 @@ fn run_group_steps(
     }
 
     let mut example_env = project::example_env(root, &launch.package_dir);
-    let wanted = services::needed(root, &launch.package_dir, &launch.workspace_dir, &example_env);
+    let mut wanted = services::needed(root, &launch.package_dir, &launch.workspace_dir, &example_env);
+    // And those the plan points the program at (a monorepo's stores, declared in a package the
+    // manifests read do not reach).
+    if let Some(plan) = &launch.plan {
+        for service in services::named_by_plan(plan) {
+            if !wanted.contains(&service) {
+                wanted.push(service);
+            }
+        }
+        wanted.sort();
+    }
     // A Python program's database URL in the scheme its SQLAlchemy needs (`postgresql+asyncpg`),
     // when its example environment names none: the sandbox's own is `postgres://`.
     let python = options.language.unwrap_or_else(|| crate::language::Language::detect(root)) == crate::language::Language::Python;

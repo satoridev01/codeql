@@ -366,6 +366,23 @@ pub fn declared_elsewhere(texts: &[String]) -> Vec<Service> {
     found
 }
 
+/// The services a build plan points its program at: a setting whose value is a service's URL or
+/// names the sandbox's host for it (`REDIS_HOST=spector-redis`), or a command that names that
+/// host. A monorepo declares its stores in a package the manifests read do not reach (Medplum's
+/// Redis is its server package's).
+pub fn named_by_plan(plan: &crate::build_agent::BuildPlan) -> Vec<Service> {
+    let mut found = Vec::new();
+    let texts: Vec<&str> = plan.env.values().map(String::as_str).chain(plan.fetch.iter().chain(&plan.build).map(String::as_str)).chain(std::iter::once(plan.start.as_str())).collect();
+    for service in Service::ALL {
+        let named = texts.iter().any(|text| text.contains(service.alias()))
+            || plan.env.values().any(|value| Service::of_url(value).is_some_and(|(of, _)| of == service));
+        if named && !found.contains(&service) {
+            found.push(service);
+        }
+    }
+    found
+}
+
 /// The services a program at `package_dir` needs: those its manifests declare and those the
 /// URLs of its example environment name.
 pub fn needed(root: &Path, package_dir: &str, workspace_dir: &str, example_env: &[(String, String)]) -> Vec<Service> {
@@ -513,6 +530,23 @@ pub fn value_for(services: &[Service], variable: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plan_that_points_its_program_at_a_service_has_it() {
+        let plan = crate::build_agent::BuildPlan {
+            stack: "node-24".to_string(),
+            fetch: vec!["npm ci".to_string()],
+            build: Vec::new(),
+            start: "node packages/server/dist/index.js".to_string(),
+            env: [("REDIS_HOST".to_string(), "spector-redis".to_string()), ("DATABASE_URL".to_string(), "postgres://spector:spector-sandbox@spector-postgres:5432/spector".to_string())].into_iter().collect(),
+            workdir: ".".to_string(),
+            by_convention: false,
+            learned: false,
+        };
+        assert_eq!(named_by_plan(&plan), vec![Service::Postgres, Service::Redis]);
+        let none = crate::build_agent::BuildPlan { env: Default::default(), ..plan };
+        assert!(named_by_plan(&none).is_empty());
+    }
 
     #[test]
     fn other_languages_manifests_name_their_services() {
