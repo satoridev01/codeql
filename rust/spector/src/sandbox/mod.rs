@@ -565,6 +565,15 @@ pub fn installation_redirect(status: u16, location: Option<&str>) -> Option<Stri
     (matches!(status, 301 | 302 | 303 | 307 | 308) && installing).then(|| location.to_string())
 }
 
+/// The path of a redirect's location on the program's own server: an absolute URL's path, a
+/// scheme-relative one's (`//initialsetup` from a root context is `/initialsetup`), a path as it
+/// is.
+pub fn location_path(location: &str) -> String {
+    let rest = location.split_once("://").map(|(_, rest)| rest.find('/').map(|at| &rest[at..]).unwrap_or("/")).unwrap_or(location);
+    let trimmed = rest.trim_start_matches('/');
+    format!("/{trimmed}")
+}
+
 /// The context paths an application server says it deployed applications at, other than the
 /// root: Tomcat's archives and directories by their name (`webapps/openmrs.war` at `/openmrs`,
 /// `ROOT` at `/`), WildFly's registered web contexts (`WFLYUT0021: Registered web context:
@@ -823,6 +832,9 @@ mod tests {
         assert!(installation_redirect(302, Some("/setup")).is_none(), "a first account's sign-up is the sign-in's");
         assert!(installation_redirect(302, Some("/login?next=/install")).is_none(), "only the path counts");
         assert!(installation_redirect(200, Some("/initialsetup")).is_none());
+        assert_eq!(location_path("http://app:8080/openmrs/initialsetup"), "/openmrs/initialsetup");
+        assert_eq!(location_path("//initialsetup"), "/initialsetup");
+        assert_eq!(location_path("/openmrs/initialsetup?page=x"), "/openmrs/initialsetup?page=x");
         let tomcat = "INFO [main] org.apache.catalina.startup.HostConfig.deployWAR Deploying web application archive [/app/tomcat/webapps/openmrs.war]\nINFO [main] Deploying web application directory [/app/tomcat/webapps/ROOT]\n";
         assert_eq!(deployed_contexts(tomcat), vec!["/openmrs".to_string()]);
         assert_eq!(deployed_contexts("INFO [org.wildfly.extension.undertow] WFLYUT0021: Registered web context: '/dhis' for server 'default-server'\n"), vec!["/dhis".to_string()]);

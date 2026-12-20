@@ -328,8 +328,11 @@ impl DockerSandbox {
             return Some(said(&path, &location));
         }
         // Planned again: a program that installs itself in the background redirects meanwhile;
-        // it is waited for once, then attacked as it is.
+        // it is waited for once, then attacked as it is. Its installation page is visited first:
+        // an installer given its settings may start only when it is (OpenMRS's `initialsetup`
+        // runs its unattended installation on a visit).
         self.installation_waited = true;
+        let _ = self.send(&RequestSpec::get(&crate::sandbox::location_path(&location)));
         let deadline = Instant::now() + INSTALLATION_WAIT;
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_secs(5));
