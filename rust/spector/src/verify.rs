@@ -1015,6 +1015,9 @@ fn run_group_steps(
     let mut serving = false;
     let mut moved = false;
     let mut granted: Vec<String> = Vec::new();
+    // The repository's database initialization scripts were loaded into the sandbox's database
+    // (which outlives the program's restarts and the candidates).
+    let mut initialized = false;
     let mut configured = false;
     let mut flagged = false;
     // Starts a model suggested, after the built-in remedies, and the last one.
@@ -1337,6 +1340,26 @@ fn run_group_steps(
                             in_effect.files.push(crate::learned::ConfigFile { path: path.clone(), example });
                             progress.debug(format!("start remedy: `{path}` from the repository's example"));
                             notes.push(format!("`{}` was started with `{path}` copied from the repository's example of it", launch.bin));
+                            started = sandbox.start("original");
+                            continue;
+                        }
+                    }
+                }
+                // A database object the program expects to find (`schema "clinlims" does not
+                // exist`): the repository's own initialization scripts, the ones its database
+                // image runs from `/docker-entrypoint-initdb.d`, are loaded first, as there.
+                if !initialized && database_object_missing(message) {
+                    initialized = true;
+                    if let Some(service) = provided.iter().copied().find(|service| matches!(service, services::Service::Postgres | services::Service::Mysql)) {
+                        let scripts = initdb_scripts(root);
+                        let loaded = load_scripts(sandbox.as_mut(), service, root, &scripts);
+                        if !loaded.is_empty() {
+                            progress.debug(format!("start remedy: the database initialized with the repository's scripts {}", loaded.join(", ")));
+                            notes.push(format!(
+                                "the {} database was initialized with the repository's scripts for `/docker-entrypoint-initdb.d`: {}",
+                                service.name(),
+                                loaded.iter().map(|script| format!("`{script}`")).collect::<Vec<_>>().join(", ")
+                            ));
                             started = sandbox.start("original");
                             continue;
                         }
@@ -3014,6 +3037,124 @@ const SANDBOX_DIRECTORIES: &[&str] = &["/app", "/tmp", "/src", "/cargo-home", "/
 /// file's directory is given for a file (a name with an extension), the directory itself
 /// otherwise. System directories, the sandbox's own and anything under them that the
 /// program already has are left out: giving those would replace what is there.
+/// Whether a program's output says a database object it expects is not there: a PostgreSQL
+/// schema, relation or role, a MySQL table.
+fn database_object_missing(output: &str) -> bool {
+    output.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        (["schema \"", "relation \"", "role \""].iter().any(|kind| lower.contains(kind)) && lower.contains("\" does not exist"))
+            || (lower.contains("table '") && lower.contains("' doesn't exist"))
+    })
+}
+
+/// The most initialization scripts loaded, and their most bytes together.
+const MAX_INIT_SCRIPTS: usize = 20;
+const MAX_INIT_BYTES: u64 = 64 << 20;
+
+/// The SQL scripts the repository's database image runs at its first start: the files a
+/// Dockerfile copies (`COPY ./db/dbInit /docker-entrypoint-initdb.d`) or a compose file mounts
+/// (`- ./sql:/docker-entrypoint-initdb.d`) there, in the order the image's entrypoint runs them
+/// (by name). Paths relative to the repository; a source is read from the repository's root, as
+/// a build context, or else beside the file that names it. Shell scripts are left out.
+fn initdb_scripts(root: &Path) -> Vec<String> {
+    const TARGET: &str = "/docker-entrypoint-initdb.d";
+    let mut sources: Vec<std::path::PathBuf> = Vec::new();
+    let mut files = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0)];
+    while let Some((directory, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                if depth < 3 && !name.starts_with('.') && !["node_modules", "target", "build", "dist", "vendor"].contains(&name.as_str()) {
+                    stack.push((path, depth + 1));
+                }
+            } else if name == "Dockerfile" || name.ends_with(".Dockerfile") || name.starts_with("Dockerfile.") || ((name.starts_with("docker-compose") || name.starts_with("compose")) && (name.ends_with(".yml") || name.ends_with(".yaml"))) {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        let beside = file.parent().unwrap_or(root).to_path_buf();
+        for line in text.lines() {
+            let line = line.trim();
+            if !line.contains(TARGET) {
+                continue;
+            }
+            let named: Vec<String> = if let Some(rest) = line.strip_prefix("COPY ").or_else(|| line.strip_prefix("ADD ")) {
+                let words: Vec<&str> = rest.split_whitespace().filter(|word| !word.starts_with("--")).collect();
+                words.split_last().filter(|(target, _)| target.starts_with(TARGET)).map(|(_, sources)| sources.iter().map(|source| source.to_string()).collect()).unwrap_or_default()
+            } else {
+                // A compose volume, short syntax: `- <source>:<target>[:ro]`.
+                let volume = line.trim_start_matches('-').trim().trim_matches(['"', '\'']);
+                volume.split_once(':').filter(|(_, target)| target.starts_with(TARGET)).map(|(source, _)| vec![source.to_string()]).unwrap_or_default()
+            };
+            for source in named {
+                if source.contains("..") || source.starts_with('/') || source.contains('$') {
+                    continue;
+                }
+                let relative = source.trim_start_matches("./").trim_end_matches('/');
+                let found = [root.join(relative), beside.join(relative)].into_iter().find(|path| path.exists());
+                if let Some(found) = found.filter(|path| path.starts_with(root)) {
+                    if !sources.contains(&found) {
+                        sources.push(found);
+                    }
+                }
+            }
+        }
+    }
+    let mut scripts: Vec<(String, String)> = Vec::new();
+    for source in sources {
+        let candidates: Vec<std::path::PathBuf> = if source.is_dir() {
+            std::fs::read_dir(&source).map(|entries| entries.flatten().map(|entry| entry.path()).collect()).unwrap_or_default()
+        } else {
+            vec![source]
+        };
+        for path in candidates {
+            let name = path.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
+            if path.is_file() && name.ends_with(".sql") && !scripts.iter().any(|(known, _)| known == &name) {
+                if let Ok(relative) = path.strip_prefix(root) {
+                    scripts.push((name, relative.to_string_lossy().to_string()));
+                }
+            }
+        }
+    }
+    scripts.sort();
+    scripts.into_iter().map(|(_, path)| path).take(MAX_INIT_SCRIPTS).collect()
+}
+
+/// Loads `scripts` into the sandbox's database of `service`, each on its own, going on past
+/// the statements that fail (a role the sandbox does not have, an object a script creates
+/// twice), as an image's first start leaves them. The scripts loaded.
+fn load_scripts(sandbox: &mut dyn Sandbox, service: services::Service, root: &Path, scripts: &[String]) -> Vec<String> {
+    let Some(mut client) = service.client_for(services::DATABASE) else { return Vec::new() };
+    match service {
+        services::Service::Postgres => {
+            if let Some(at) = client.iter().position(|part| part == "ON_ERROR_STOP=1") {
+                client.drain(at - 1..=at);
+            }
+        }
+        _ => client.push("--force".to_string()),
+    }
+    let command: Vec<&str> = client.iter().map(String::as_str).collect();
+    let mut loaded = Vec::new();
+    let mut bytes = 0;
+    for script in scripts {
+        let Ok(text) = std::fs::read_to_string(root.join(script)) else { continue };
+        bytes += text.len() as u64;
+        if bytes > MAX_INIT_BYTES {
+            break;
+        }
+        if sandbox.run_in_service(service, &command, Some(&text)).is_ok() {
+            loaded.push(script.clone());
+        }
+    }
+    loaded
+}
+
 fn writable_directories(output: &str) -> Vec<String> {
     let lines: Vec<&str> = output.lines().collect();
     let mut considered: Vec<usize> = Vec::new();
@@ -3977,6 +4118,29 @@ mod tests {
         // A path far from the refusal is not a directory the program wanted.
         assert!(writable_directories("serving /static from /srv/www\n\n\n\nfailed: Read-only file system").is_empty());
         assert!(writable_directories("Error: /data/db is not a directory").is_empty());
+    }
+
+    #[test]
+    fn a_database_images_initialization_scripts_are_found_in_its_order() {
+        let root = crate::util::temp_dir("initdb").unwrap();
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        // OpenELIS: its database image copies the directory, then two of its files again.
+        write("db/Dockerfile", "FROM postgres:14\nCOPY ./db/dbInit /docker-entrypoint-initdb.d\nCOPY ./db/dbInit/siteInfo.sql /docker-entrypoint-initdb.d/siteInfo.sql\n");
+        write("db/dbInit/OpenELIS-Global.sql", "CREATE SCHEMA clinlims;");
+        write("db/dbInit/siteInfo.sql", "INSERT INTO clinlims.site_information VALUES (1);");
+        write("db/dbInit/init.sh", "psql -f permissions.psql");
+        // A compose file's mount, beside it.
+        write("deploy/docker-compose.yml", "services:\n  db:\n    image: postgres\n    volumes:\n      - ./sql/00-roles.sql:/docker-entrypoint-initdb.d/00-roles.sql:ro\n      - ../etc:/docker-entrypoint-initdb.d\n");
+        write("deploy/sql/00-roles.sql", "CREATE ROLE app;");
+        assert_eq!(initdb_scripts(&root), vec!["deploy/sql/00-roles.sql", "db/dbInit/OpenELIS-Global.sql", "db/dbInit/siteInfo.sql"]);
+        assert!(database_object_missing("Caused by: org.postgresql.util.PSQLException: ERROR: schema \"clinlims\" does not exist"));
+        assert!(database_object_missing("ERROR 1146 (42S02): Table 'app.users' doesn't exist"));
+        assert!(!database_object_missing("file \"config.yml\" does not exist"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
