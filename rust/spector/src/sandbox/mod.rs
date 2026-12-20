@@ -591,6 +591,36 @@ pub fn deployed_contexts(logs: &str) -> Vec<String> {
     contexts
 }
 
+/// Why an application server could not deploy the application, when its output says it failed
+/// (Tomcat's "startup failed due to previous errors" or "One or more listeners failed to start",
+/// WildFly's `WFLYCTL0013` or `WFLYSRV0021`, Spring Boot's "APPLICATION FAILED TO START"): that
+/// line and the causes of the exception (`Caused by:`), the deepest last, at most eight. The
+/// server then answers 404 for the application's every path.
+pub fn deployment_failed(logs: &str) -> Option<String> {
+    const FAILED: &[&str] = &[
+        "startup failed due to previous errors",
+        "One or more listeners failed to start",
+        "Error deploying web application",
+        "WFLYCTL0013",
+        "WFLYSRV0021",
+        "APPLICATION FAILED TO START",
+    ];
+    let marker = logs.lines().find(|line| FAILED.iter().any(|failed| line.contains(failed)))?;
+    let mut said = vec![crate::util::clip(marker.trim(), 300)];
+    let causes: Vec<&str> = logs.lines().filter(|line| line.trim_start().starts_with("Caused by:")).collect();
+    let mut seen: Vec<&str> = Vec::new();
+    for cause in causes.iter().rev().take(16).rev() {
+        let cause = cause.trim();
+        if !seen.contains(&cause) {
+            seen.push(cause);
+        }
+    }
+    for cause in seen.iter().rev().take(8).rev() {
+        said.push(crate::util::clip(cause, 300));
+    }
+    Some(said.join("\n"))
+}
+
 /// Whether an application server's output says a deployment ended, deployed or not: what ends
 /// `still_deploying`, read from the end of the output when its start has scrolled out.
 pub fn deployment_ended(logs: &str) -> bool {
@@ -776,6 +806,10 @@ mod tests {
         assert!(!still_deploying("Listening on :8080\n"));
         assert!(!deployment_ended("liquibase: ChangeSet ran successfully\n"));
         assert!(deployment_ended("WFLYSRV0025: WildFly started in 61234ms\n"));
+        let tomcat_failed = "SEVERE [main] org.apache.catalina.core.StandardContext.startInternal One or more listeners failed to start.\n\tat x\nCaused by: org.springframework.beans.factory.BeanCreationException: Error creating bean 'dataSource'\nCaused by: org.postgresql.util.PSQLException: FATAL: database \"clinlims\" does not exist\nCaused by: org.postgresql.util.PSQLException: FATAL: database \"clinlims\" does not exist\n";
+        let why = deployment_failed(tomcat_failed).unwrap();
+        assert!(why.starts_with("SEVERE [main]") && why.contains("database \"clinlims\" does not exist") && why.matches("does not exist").count() == 1, "{why}");
+        assert!(deployment_failed("INFO Deployment of web application archive [/app/x.war] has finished in [6,882] ms\n").is_none());
         assert_eq!(installation_redirect(302, Some("http://app:8080/initialsetup")).as_deref(), Some("http://app:8080/initialsetup"));
         assert!(installation_redirect(302, Some("/wp-admin/install.php")).is_some());
         assert!(installation_redirect(302, Some("/setup")).is_none(), "a first account's sign-up is the sign-in's");

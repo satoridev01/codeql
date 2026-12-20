@@ -2060,6 +2060,11 @@ impl DockerSandbox {
                     break;
                 }
                 if listening.len() == 1 {
+                    // An application server that answers 404 because it could not deploy the
+                    // application (its context failed): not started, and why.
+                    if let Some(why) = crate::sandbox::deployment_failed(&logs) {
+                        return Err(StageError::Start(format!("the application server could not deploy the application (it answers 404):\n{why}")));
+                    }
                     if let Some(waiting) = self.installation_pending(None) {
                         return Err(StageError::Start(waiting));
                     }
@@ -2070,6 +2075,9 @@ impl DockerSandbox {
             if let Some((port, tls)) = answering.filter(|_| !deploying) {
                 self.port = Some(port);
                 self.tls = tls;
+                if let Some(why) = crate::sandbox::deployment_failed(&self.logs()) {
+                    return Err(StageError::Start(format!("the application server could not deploy the application (it answers 404):\n{why}")));
+                }
                 if let Some(waiting) = self.installation_pending(None) {
                     return Err(StageError::Start(waiting));
                 }
