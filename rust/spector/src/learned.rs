@@ -1151,7 +1151,7 @@ mod tests {
     #[test]
     fn a_request_shape_that_verified_is_tried_for_a_finding_of_the_same_handler() {
         let verified = routed("/api/items/{item_id}/fetch", InputLocation::Path, "item_id");
-        let setup = vec![crate::hint::Setup { method: "POST".into(), route: "/api/items".into(), json: None }];
+        let setup = vec![crate::hint::Setup { method: "POST".into(), route: "/api/items".into(), json: None, form: None }];
         let shape = shape_of(&verified, &setup).expect("a shape");
         assert_eq!(shape.route.as_deref(), Some("/api/items/{INPUT}/fetch"), "the input's own placeholder is the hint's");
         assert_eq!((shape.method.as_deref(), shape.location.as_deref(), shape.name.as_deref()), (Some("POST"), Some("path"), Some("item_id")));

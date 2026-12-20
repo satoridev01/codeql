@@ -1045,7 +1045,7 @@ fn request_with(step: &Step, account: &Account, use_email: bool, csrf: &Csrf) ->
 }
 
 /// A bearer token in a JSON answer: the value of a key that names one, up to three levels deep.
-fn token_in(value: &serde_json::Value, depth: usize) -> Option<String> {
+pub fn token_in(value: &serde_json::Value, depth: usize) -> Option<String> {
     let serde_json::Value::Object(object) = value else { return None };
     for (key, item) in object {
         let lower = key.to_ascii_lowercase().replace(['_', '-'], "");
