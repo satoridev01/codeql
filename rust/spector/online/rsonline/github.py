@@ -618,6 +618,11 @@ def git_command(*args: str, allow_file: bool = False, proxy: Optional[str] = Non
     return argv + list(args)
 
 
+# The longest a clone waits for its submodules: past it the checkout goes on without the rest of
+# them (OHIF's took longer than the whole clone's 600 s and the repository was lost).
+SUBMODULE_SECONDS = 240.0
+
+
 def _concurrency() -> int:
     try:
         return max(1, int(os.environ.get("RUSTSPECTOR_CLONE_CONCURRENCY") or 8))
@@ -734,10 +739,15 @@ def clone(repository: str, dest: util.PathLike, *, token: Optional[str] = None, 
         if not local and (target / ".gitmodules").is_file():
             # Submodules a build needs (OpenELIS's `dataexport`): one level deep, at the commits the
             # repository pins, over HTTPS only (no file, ssh or other transport), without hooks; one
-            # that cannot be fetched leaves its directory empty, as before.
-            git("submodule", "-C", str(target), "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
-                "-c", "core.hooksPath=%s" % os.devnull, "submodule", "update", "--init", "--depth", "1", "--jobs", "2",
-                budget=left())
+            # that cannot be fetched leaves its directory empty, as before. They are a help, not the
+            # repository: past their own budget, or when the clone is stopped, the checkout goes on
+            # without the rest of them.
+            fetched = util.run(git_command("-C", str(target), "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+                                           "-c", "core.hooksPath=%s" % os.devnull, "submodule", "update", "--init",
+                                           "--depth", "1", "--jobs", "2", allow_file=local, proxy=proxy),
+                               timeout=max(1.0, min(left(), SUBMODULE_SECONDS)), env=env, stop=stop)
+            if fetched.stopped:
+                raise CloneError("failed", "stopped during git submodule")
         head = git("rev-parse", "-C", str(target), "rev-parse", "HEAD", budget=left())
         revision = head.stdout.strip()
         if head.code != 0 or not _REVISION.match(revision):

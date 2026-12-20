@@ -694,6 +694,25 @@ class CloneCommand(unittest.TestCase):
         self.clone(plain)
         self.assertFalse([argv for argv, _, _ in plain.calls if subcommand(argv) == "submodule"])
 
+    def test_submodules_that_take_too_long_leave_the_checkout_without_them(self):
+        def slow_modules(argv):
+            if subcommand(argv) == "clone":
+                Path(argv[-1]).mkdir(parents=True)
+                (Path(argv[-1]) / "main.rs").write_bytes(b"x" * 3000)
+                (Path(argv[-1]) / ".gitmodules").write_text('[submodule "testdata"]\n\tpath = testdata\n\turl = https://github.com/acme/testdata.git\n')
+                return util.Finished(0, "", "", False, 0.0)
+            if subcommand(argv) == "submodule":
+                return util.Finished(-9, "", "", True, 240.0)
+            return None
+
+        run = RecordedRun(slow_modules)
+        result = self.clone(run, timeout=600)
+        self.assertEqual(result.revision, "a" * 40)
+        self.assertTrue((self.tmp / "dest" / "main.rs").is_file())
+        updates = [timeout for argv, _, timeout in run.calls if subcommand(argv) == "submodule"]
+        self.assertEqual(len(updates), 1)
+        self.assertLessEqual(updates[0], gh.SUBMODULE_SECONDS)
+
     def test_a_destination_that_holds_something_is_refused_and_kept(self):
         (self.tmp / "dest").mkdir()
         (self.tmp / "dest" / "keep").write_text("mine")
