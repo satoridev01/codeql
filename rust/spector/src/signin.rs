@@ -1306,12 +1306,45 @@ pub fn basic_at(sandbox: &mut dyn Sandbox, path: &str, username: &str, password:
     let header = |password: &str| ("Authorization".to_string(), format!("Basic {}", util::base64_encode(format!("{username}:{password}").as_bytes())));
     let mut spec = RequestSpec::get(path);
     spec.headers = vec![header(password)];
+    // Refused: a 401, or a redirect to the sign-in (the program takes no HTTP Basic there).
     let right = sandbox.send(&spec);
-    if !right.answered() || right.status == 401 {
+    if !right.answered() || crate::exploit::asks_to_sign_in(&right) {
         return None;
     }
     spec.headers = vec![header(&format!("Wq{}!x{}", util::hex(&util::random_bytes(6)), util::hex(&util::random_bytes(2))))];
-    (sandbox.send(&spec).status == 401).then(|| vec![header(password)])
+    crate::exploit::asks_to_sign_in(&sandbox.send(&spec)).then(|| vec![header(password)])
+}
+
+/// The sources that create a program's first accounts, by their names (`DefaultAdminUserPopulator.java`,
+/// `seed.py`, `bootstrap.ts`), in any language, outside test code: what `source_credentials`
+/// reads beside the Rust sources. At most `limit` files.
+pub fn seed_sources(root: &std::path::Path, limit: usize) -> Vec<(String, String)> {
+    const EXTENSIONS: &[&str] = &["java", "kt", "js", "ts", "mjs", "py", "rb", "php", "go", "cs"];
+    const NAMES: &[&str] = &["admin", "default", "seed", "populat", "bootstrap", "initial", "superuser", "firstrun", "first_run"];
+    let mut sources = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    let mut total = 0usize;
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if !name.starts_with('.') && !["node_modules", "target", "vendor", "build", "dist", "test", "tests", "__tests__"].contains(&name.as_str()) {
+                    pending.push(path);
+                }
+                continue;
+            }
+            let wanted = name.rsplit_once('.').is_some_and(|(stem, extension)| EXTENSIONS.contains(&extension) && NAMES.iter().any(|word| stem.contains(word)));
+            if !wanted || sources.len() >= limit || total > 4_000_000 {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                total += text.len();
+                sources.push((path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned(), text));
+            }
+        }
+    }
+    sources
 }
 
 /// The accounts tried with HTTP Basic on a route that asks for it, in order, at most two
@@ -1322,7 +1355,8 @@ pub fn basic_at(sandbox: &mut dyn Sandbox, path: &str, username: &str, password:
 pub fn basic_accounts(source_defaults: &[(String, String)], root: &std::path::Path) -> Vec<(String, String)> {
     let mut accounts: Vec<(String, String)> =
         vec![(SEED_USERNAME.to_string(), SEED_PASSWORD.to_string()), ("admin".to_string(), SEED_PASSWORD.to_string())];
-    for pair in source_defaults.iter().cloned().chain(documented_credentials(root)) {
+    let seeded = source_credentials(&seed_sources(root, 200));
+    for pair in source_defaults.iter().cloned().chain(seeded).chain(documented_credentials(root)) {
         let tried = accounts.iter().filter(|(user, _)| *user == pair.0).count();
         if !accounts.contains(&pair) && tried < 2 {
             accounts.push(pair);
@@ -1936,6 +1970,19 @@ pub fn source_credentials(sources: &[(String, String)]) -> Vec<(String, String)>
                 }
                 continue;
             }
+            // String password = "district"; / password = "district" / username = "admin"
+            if let Some((left, right)) = trimmed.split_once('=') {
+                let name: String = left.trim_end().chars().rev().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
+                let value = right.trim_start();
+                if !right.starts_with('=') && !left.ends_with(['!', '<', '>', '=']) && value.starts_with(['"', '\'']) {
+                    let value = literal(&value.replace('\'', "\""));
+                    if password_name(&name) {
+                        push(&mut passwords, value);
+                    } else if user_name(&name) || name.eq_ignore_ascii_case("username") {
+                        push(&mut usernames, value);
+                    }
+                }
+            }
             // hash_password("admin123") / password: "admin123".to_string()
             for marker in ["hash_password(\"", "hash(\"", "password: \"", "password: String::from(\"", "username: \""] {
                 if let Some(position) = line.find(marker) {
@@ -1981,6 +2028,24 @@ fn default_attempts(plan: &Plan, csrf: &Csrf) -> Vec<RequestSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_seeding_source_in_any_language_gives_its_default_account() {
+        let root = crate::util::temp_dir("spector-seed-sources").unwrap();
+        let dir = root.join("dhis-2/dhis-services/dhis-service-core/src/main/java/org/hisp/dhis/startup");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("DefaultAdminUserPopulator.java"),
+            "public class DefaultAdminUserPopulator {\n  public void execute() {\n    String username = \"admin\";\n    String password = \"district\";\n    if (password == null) {}\n  }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("dhis-2/Unrelated.java"), "String password = \"not-a-seed\";\n").unwrap();
+        let seeds = seed_sources(&root, 200);
+        assert_eq!(seeds.len(), 1, "only the sources named for seeding");
+        assert_eq!(source_credentials(&seeds), vec![("admin".to_string(), "district".to_string())]);
+        assert!(basic_accounts(&[], &root).contains(&("admin".to_string(), "district".to_string())));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_readme_documents_the_default_sign_in() {
