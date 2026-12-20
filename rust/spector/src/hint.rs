@@ -44,7 +44,9 @@ pub struct Hint {
     pub route: Option<String>,
     pub location: Option<String>,
     pub name: Option<String>,
-    #[serde(default)]
+    /// Other fields the request carries; a model's number, boolean, object or list is kept as
+    /// JSON (`exploit::JSON_VALUE` before it), which a JSON body sends as that value.
+    #[serde(default, deserialize_with = "any_values")]
     pub siblings: BTreeMap<String, String>,
     #[serde(default)]
     pub setup: Vec<Setup>,
@@ -55,6 +57,23 @@ pub struct Hint {
     /// message's header up to the field the value fills), as `hex:` and hex digits.
     #[serde(default)]
     pub prefix: Option<String>,
+}
+
+/// A map of field names to values, each kept as text when it is a string and as JSON
+/// (`exploit::JSON_VALUE` before it) when it is not: Medplum's `{"vacuum": true}` was a request
+/// shape refused whole for a boolean.
+fn any_values<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error> {
+    let raw: BTreeMap<String, serde_json::Value> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .map(|(key, value)| {
+            let text = match value {
+                serde_json::Value::String(text) => text,
+                other => format!("{}{}", crate::exploit::JSON_VALUE, other),
+            };
+            (key, text)
+        })
+        .collect())
 }
 
 fn identifier(text: &str) -> bool {
@@ -576,6 +595,12 @@ mod tests {
         let hint = parse("{\"name\": \"file\", \"location\": \"query\", \"encoding\": \"base64\"}").unwrap();
         assert_eq!(hint.kinds(), vec!["location", "name", "encoding"]);
         assert!(parse("{\"encoding\": \"rot13\"}").is_none(), "only encodings the verifier can send");
+        // A model's other fields of other types than strings are kept, typed in a JSON body.
+        let typed = parse("{\"method\": \"POST\", \"route\": \"/api/admin/super/vacuum\", \"location\": \"json\", \"name\": \"tableNames\", \"siblings\": {\"analyze\": false, \"limit\": 10, \"settings\": {\"factor\": 0.1}, \"mode\": \"full\"}}").unwrap();
+        assert_eq!(crate::exploit::sibling_json(&typed.siblings["analyze"]), serde_json::json!(false));
+        assert_eq!(crate::exploit::sibling_json(&typed.siblings["limit"]), serde_json::json!(10));
+        assert_eq!(crate::exploit::sibling_json(&typed.siblings["settings"]), serde_json::json!({"factor": 0.1}));
+        assert_eq!(crate::exploit::sibling_json(&typed.siblings["mode"]), serde_json::json!("full"));
         // A protocol's bytes before the value, for a program that reads its socket: hex only.
         let framed = parse("{\"prefix\": \"hex:0100\"}").unwrap();
         assert_eq!(framed.kinds(), vec!["prefix"]);
