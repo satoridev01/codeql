@@ -2029,6 +2029,10 @@ impl DockerSandbox {
         // An application server still deploying the application has up to four times as long.
         let deploying_deadline = started_at + self.options.start_timeout * 4;
         let mut deploying = false;
+        // The last line the program printed, at the last look: a program that has not listened
+        // yet but keeps printing (migrating its database: Medplum's "Database pre-deploy
+        // migration" past 120 s) is still starting.
+        let mut last_line = String::new();
         let mut listening: Vec<u16>;
         // One exec per round says both whether the program ended and what listens: the
         // daemon serves every sandbox on the host, and each call costs it.
@@ -2119,6 +2123,13 @@ impl DockerSandbox {
             self.tls = false;
             if deploying && deadline < deploying_deadline {
                 deadline = deploying_deadline;
+            }
+            if Instant::now() >= deadline && listening.is_empty() && deadline < deploying_deadline {
+                let line = crate::sandbox::last_output_line(&self.logs());
+                if !line.is_empty() && line != last_line {
+                    last_line = line;
+                    deadline = (Instant::now() + Duration::from_secs(30)).min(deploying_deadline);
+                }
             }
             if Instant::now() >= deadline {
                 break;

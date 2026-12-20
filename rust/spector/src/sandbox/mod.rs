@@ -621,6 +621,12 @@ pub fn deployment_failed(logs: &str) -> Option<String> {
     Some(said.join("\n"))
 }
 
+/// The last line a program printed that is not blank: what a start that is still making progress
+/// keeps changing.
+pub fn last_output_line(logs: &str) -> String {
+    logs.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default().trim().to_string()
+}
+
 /// Whether an application server's output says a deployment ended, deployed or not: what ends
 /// `still_deploying`, read from the end of the output when its start has scrolled out.
 pub fn deployment_ended(logs: &str) -> bool {
@@ -810,6 +816,8 @@ mod tests {
         let why = deployment_failed(tomcat_failed).unwrap();
         assert!(why.starts_with("SEVERE [main]") && why.contains("database \"clinlims\" does not exist") && why.matches("does not exist").count() == 1, "{why}");
         assert!(deployment_failed("INFO Deployment of web application archive [/app/x.war] has finished in [6,882] ms\n").is_none());
+        assert_eq!(last_output_line("{\"msg\":\"Database pre-deploy migration\",\"version\":\"v84\"}\n\n  \n"), "{\"msg\":\"Database pre-deploy migration\",\"version\":\"v84\"}");
+        assert_eq!(last_output_line(""), "");
         assert_eq!(installation_redirect(302, Some("http://app:8080/initialsetup")).as_deref(), Some("http://app:8080/initialsetup"));
         assert!(installation_redirect(302, Some("/wp-admin/install.php")).is_some());
         assert!(installation_redirect(302, Some("/setup")).is_none(), "a first account's sign-up is the sign-in's");
