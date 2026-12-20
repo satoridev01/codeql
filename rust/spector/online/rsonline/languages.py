@@ -99,6 +99,55 @@ _NOT_THE_SERVER = frozenset({".git", "node_modules", "vendor", "static", "public
                              "docs", "test", "tests", "examples", "example", "samples", "sample", "fixtures"})
 
 
+#: The extensions of a language's source files.
+SOURCES: Dict[str, Tuple[str, ...]] = {
+    "Rust": (".rs",),
+    "Go": (".go",),
+    "Java": (".java", ".kt"),
+    "C#": (".cs",),
+    "Ruby": (".rb",),
+    "Python": (".py",),
+    "JavaScript": (".js", ".jsx", ".mjs", ".cjs"),
+    "TypeScript": (".ts", ".tsx"),
+    "C++": (".cpp", ".cc", ".cxx", ".hpp", ".hh"),
+    "C": (".c", ".h"),
+}
+# A file this large is a bundle or generated, not the program's source.
+_LARGEST_SOURCE = 256 * 1024
+_NOT_SOURCE_DIRECTORIES = _NOT_THE_SERVER | {"bower_components", "third_party", "thirdparty", "3rdparty", "__pycache__", "coverage"}
+
+
+def source_bytes(root: Path, searched: Tuple[str, ...], max_depth: int = 8, max_files: int = 100_000) -> Dict[str, int]:
+    """How many bytes of source the checkout holds in each searched language, without output,
+    vendored, static and test directories, minified files and bundles: what its program is
+    written in, where GitHub's count (SENAITE's is JavaScript, its Plone add-on's bundled
+    scripts) says otherwise."""
+    counted = {language: 0 for language in searched if language in SOURCES}
+    by_extension = {extension: language for language, extensions in SOURCES.items() if language in counted for extension in extensions}
+    root = Path(root)
+    seen = 0
+    for directory, names, files in os.walk(str(root)):
+        depth = len(Path(directory).relative_to(root).parts)
+        names[:] = [name for name in names if name.lower() not in _NOT_SOURCE_DIRECTORIES and not name.startswith(".")] if depth < max_depth else []
+        for name in files:
+            seen += 1
+            if seen > max_files:
+                return counted
+            lower = name.lower()
+            if lower.endswith((".min.js", ".d.ts", ".bundle.js")):
+                continue
+            language = by_extension.get(os.path.splitext(lower)[1])
+            if language is None:
+                continue
+            try:
+                size = os.lstat(os.path.join(directory, name)).st_size
+            except OSError:
+                continue
+            if size <= _LARGEST_SOURCE:
+                counted[language] += size
+    return counted
+
+
 def checkout_languages(root: Path, searched: Tuple[str, ...], max_depth: int = 3) -> List[str]:
     """The searched languages whose manifests the checkout holds, in the pass's order: what a
     repository may be analyzed in when GitHub's language (its largest, often a page's: HTML,

@@ -713,14 +713,19 @@ class Pipeline:
         return True
 
     def _checkout_language(self, job: Job, destination: Path) -> str:
-        """The language the checkout's program is in: GitHub's when the pass searches it and the
-        screen finds a program in it, else the first other searched language whose manifests the
-        tree holds and whose screen does (pygoat is "HTML" on GitHub, AspGoat "JavaScript");
-        GitHub's, or the pass's first, when none does."""
+        """The language the checkout's program is in: of the searched languages whose manifests
+        the tree holds, and GitHub's, the first the screen finds a program in, those with more
+        source in the tree first (SENAITE is "JavaScript" on GitHub for its bundled scripts, its
+        Plone add-on is Python), GitHub's unless another has more than twice its source (pygoat is "HTML" on GitHub, AspGoat
+        "JavaScript"); GitHub's, or the pass's first, when none does."""
         searched = tuple(self.options.languages)
         reported = languages.canonical(job.candidate.language)
         order = [job.language] if reported in searched else []
         order += [language for language in languages.checkout_languages(destination, searched) if language not in order]
+        written = languages.source_bytes(destination, searched)
+        # GitHub's yields only to a language with more than twice its source; the sort is stable.
+        github = job.language if reported in searched else None
+        order.sort(key=lambda language: -written.get(language, 0) * (2 if language == github else 1))
         for language in order:
             if prefilter.skip_reason(job.manifests, language):
                 continue

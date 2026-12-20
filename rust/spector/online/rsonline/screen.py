@@ -92,8 +92,12 @@ PROGRAMS: Dict[str, "re.Pattern[str]"] = {
     "go": re.compile(r"^package\s+main\b", re.M),
     "javascript": re.compile(r"\.listen\s*\(|\bNestFactory\.create\b|\bcreateServer\s*\(|\bBun\.serve\s*\(|\bDeno\.serve\s*\(|"
                              r"\bserve\s*\(\s*\{[^}]*\bfetch\b|\bexport\s+(?:async\s+)?function\s+(?:GET|POST)\b"),
-    "python": re.compile(r"=\s*(?:Flask|FastAPI|Quart|Sanic|Starlette)\s*\(|\bget_[wa]sgi_application\s*\(|\buvicorn\.run\s*\(|"
-                         r"\bweb\.run_app\s*\(|\bexecute_from_command_line\s*\("),
+    # A Plone add-on (`Products.CMFPlone` among its requirements, a buildout's Zope instance) and
+    # a Tryton module run in their server's process: the server is the program.
+    "python": re.compile(r"=\s*(?:Flask|FastAPI|Quart|Sanic|Starlette|Bottle|falcon\.(?:App|API))\s*\(|\bget_[wa]sgi_application\s*\(|"
+                         r"\buvicorn\.run\s*\(|\bweb\.run_app\s*\(|\bexecute_from_command_line\s*\(|\bProducts\.CMFPlone\b|"
+                         r"\bplone\.recipe\.zope2instance\b|\bConfigurator\s*\(|\btornado\.web\.Application\s*\(|\bbottle\.run\s*\(|"
+                         r"\bcherrypy\.quickstart\s*\(|\bfrom\s+trytond\b|\bimport\s+trytond\b"),
     "java": re.compile(r"\bSpringApplication\.run\b|\bpublic\s+static\s+void\s+main\s*\(|\bQuarkus\.run\b|\bMicronaut\.run\b"),
     "ruby": re.compile(r"\bRails\.application\b|<\s*Sinatra::Base\b|^\s*require\s+['\"]sinatra['\"]|\bRack::Builder\b|"
                        r"\bRoda\b|\bHanami::App\b", re.M),

@@ -364,6 +364,19 @@ class CheckoutLanguages(unittest.TestCase):
                           "wwwroot/lib/jquery/jquery.js": "function x(){}\n" * 100})
         self.assertEqual(self.checkout_language(root, "JavaScript"), "C#")
 
+    def test_a_plone_add_on_github_calls_javascript_for_its_bundles_is_python(self):
+        bundle = "!function(e){var t={};function n(r){return t[r]}}(" + "x" * 300000 + ");\n"
+        root = self.tree({"setup.py": "from setuptools import setup\nsetup(name='senaite.core', install_requires=['Products.CMFPlone'])\n",
+                          "package.json": "{\"devDependencies\": {\"webpack\": \"5\"}}",
+                          "webpack/app/senaite.core.js": "import $ from 'jquery';\n$(function(){ init(); });\n",
+                          "src/senaite/core/browser/static/js/senaite.core.js": bundle,
+                          "src/senaite/core/browser/static/js/vendor.min.js": "x" * 2000,
+                          "src/senaite/core/browser/views.py": "from Products.Five import BrowserView\nclass Report(BrowserView):\n"
+                                                               "    def __call__(self):\n        return open(self.request.form.get('report')).read()\n" * 20})
+        written = languages.source_bytes(root, ("Python", "JavaScript"))
+        self.assertGreater(written["Python"], written["JavaScript"])
+        self.assertEqual(self.checkout_language(root, "JavaScript", searched=("Java", "JavaScript", "TypeScript", "Python")), "Python")
+
     def test_a_language_github_reports_and_the_screen_accepts_stays(self):
         root = self.tree({"package.json": "{\"dependencies\": {\"express\": \"4\"}}",
                           "server.js": "app.get('/file', (req, res) => {\n  res.sendFile(req.query.name);\n});\napp.listen(8080);\n",
