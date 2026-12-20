@@ -290,6 +290,13 @@ class StageTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
 
+    def test_a_report_carries_no_nul_character(self):
+        published = finding()
+        published["exploitation"]["poc"] = {"stdout": "SPECTOR-FORGED-ENTRY l1 level=INFO\x00\x00\x00", "command": "nc"}
+        report = sync_report(document(published), [published], Path(ROOT))
+        self.assertEqual(report["findings"][0]["exploitation"]["poc"]["stdout"], "SPECTOR-FORGED-ENTRY l1 level=INFO")
+        self.assertNotIn("\\u0000", json.dumps(report))
+
     def test_the_playbook_replays_the_report_under_the_tools_own_name(self):
         self.assertEqual(satori.REPLAY_NAME, "codeql")
         self.assertEqual(playbook_commands(Path("/x/codeql")), ["/x/codeql scan --json ."])

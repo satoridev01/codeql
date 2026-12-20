@@ -406,7 +406,19 @@ def sync_report(document: Mapping[str, Any], findings: Sequence[Mapping[str, Any
     report["findings"] = [rated_finding(finding) for finding in approved_findings(findings)]
     if checkout is not None:
         report = _relativize(report, checkout_prefixes(checkout))
-    return report
+    return _without_nul(report)
+
+
+def _without_nul(value: Any) -> Any:
+    """`value` with every NUL character left out of its text: Satori's store refuses them, and a
+    report that carries one (a program's log with a buffer's zero padding) cannot be read back."""
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, Mapping):
+        return {_without_nul(key): _without_nul(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_without_nul(item) for item in value]
+    return value
 
 
 # ------------------------------------------------------------------------------ state
