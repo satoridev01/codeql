@@ -163,6 +163,59 @@ pub fn war_in_tomcat(plan: &BuildPlan, printed: &str) -> Option<BuildPlan> {
     Some(BuildPlan { stack: stack.to_string(), start, ..plan.clone() })
 }
 
+/// What the code of a program's installer reads its settings from, for a plan that has to install
+/// it unattended: the start said it redirects to its installation page (`installation page
+/// `//initialsetup``), so the sources that name that page (OpenMRS's `InitializationFilter.java`)
+/// are read for the lines that take settings (environment variables, system properties, a
+/// properties file: `install_method`, `connection.url`, `admin_user_password`), at most forty.
+/// `None` when the message names no page or no source names it.
+pub fn installer_settings(root: &Path, message: &str) -> Option<String> {
+    let at = message.find("installation page `")? + "installation page `".len();
+    let location = message[at..].split('`').next()?;
+    let page = location.split(['?', '#']).next()?.trim_end_matches('/').rsplit('/').next()?.to_string();
+    if page.len() < 4 || !page.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        return None;
+    }
+    const EXTENSIONS: &[&str] = &["java", "kt", "py", "js", "ts", "php", "rb", "go", "cs"];
+    const READS: &[&str] = &["getenv", "getProperty(", "getProperties", "environ", "process.env", "ENV[", "normalize", "installation", "Install"];
+    let quoted = [format!("\"{page}\""), format!("\"/{page}\""), format!("'{page}'"), format!("'/{page}'")];
+    let mut pending = vec![root.to_path_buf()];
+    let (mut seen, mut found) = (0usize, Vec::new());
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if !name.starts_with('.') && !["node_modules", "target", "vendor", "build", "dist", "test", "tests"].contains(&name.as_str()) {
+                    pending.push(path);
+                }
+                continue;
+            }
+            let wanted = name.rsplit_once('.').is_some_and(|(_, extension)| EXTENSIONS.contains(&extension));
+            seen += 1;
+            if !wanted || seen > 40_000 || found.len() >= 2 {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            if quoted.iter().any(|literal| text.contains(literal.as_str())) {
+                found.push((path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned(), text));
+            }
+        }
+    }
+    let mut out = String::new();
+    let mut lines = 0;
+    for (file, text) in &found {
+        out.push_str(&format!("The installer's code, `{file}`, reads its settings in these lines:\n"));
+        for (number, line) in text.lines().enumerate() {
+            if lines < 40 && READS.iter().any(|read| line.contains(read)) {
+                out.push_str(&format!("  {:>5} | {}\n", number + 1, crate::util::clip(line.trim(), 180)));
+                lines += 1;
+            }
+        }
+    }
+    (lines > 0).then_some(out)
+}
+
 /// The maven-dependency-plugin a plan's `copy` or `unpack` of a single artifact runs with when
 /// the project pins one too old for `-Dartifact`.
 const DEPENDENCY_PLUGIN: &str = "3.6.1";
@@ -390,6 +443,24 @@ pub fn plan(root: &Path, earlier: Option<(&BuildPlan, &str)>, files: &[String], 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_waiting_for_its_installation_shows_the_model_what_its_installer_reads() {
+        let root = crate::util::temp_dir("spector-installer-settings").unwrap();
+        let dir = root.join("web/src/main/java/org/openmrs/web/filter/initialization");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("InitializationFilter.java"),
+            "class InitializationFilter {\n  String page = \"/initialsetup\";\n  void init() {\n    getEnvironmentVariables().forEach((key, value) -> script.setProperty(normalizeEnvVariableKey(key), value));\n    wizardModel.installMethod = script.getProperty(\"install_method\", wizardModel.installMethod);\n    wizardModel.adminUserPassword = script.getProperty(\"admin_user_password\", null);\n    int unrelated = 1;\n  }\n}\n",
+        )
+        .unwrap();
+        let message = "the program waits for its first-run installation: it answers `/openmrs/` with a redirect to its installation page `//initialsetup`; plan its unattended installation";
+        let said = installer_settings(&root, message).unwrap();
+        assert!(said.contains("InitializationFilter.java") && said.contains("install_method") && said.contains("admin_user_password") && said.contains("normalizeEnvVariableKey"), "{said}");
+        assert!(!said.contains("unrelated"));
+        assert!(installer_settings(&root, "the program exited before it listened").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_war_on_tomcat_has_its_stack() {

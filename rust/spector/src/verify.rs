@@ -1380,7 +1380,14 @@ fn run_group_steps(
                     };
                     if let (Some(plan), true) = (current_plan.clone().filter(replannable), replans < max_replans) {
                         replans += 1;
-                        match next_plan(root, language, &plan, message, &plan_files, &examples, model) {
+                        // A program that waits for its installation: what its installer reads, for the
+                        // model to install it unattended with.
+                        let installer = message
+                            .contains("first-run installation")
+                            .then(|| crate::build_agent::installer_settings(root, message))
+                            .flatten();
+                        let printed = installer.map(|settings| format!("{message}\n\n{settings}")).unwrap_or_else(|| message.to_string());
+                        match next_plan(root, language, &plan, &printed, &plan_files, &examples, model) {
                             Some(next) => {
                                 if plan.learned {
                                     max_replans = replans + MAX_REPLANS + usize::from(next.by_convention);
