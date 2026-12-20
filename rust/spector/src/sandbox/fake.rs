@@ -32,7 +32,16 @@ pub struct Fake {
     /// The services running beside the program, and what they answer.
     pub provided: Vec<services::Service>,
     pub service: Option<ServiceHandler>,
+    /// The marker service's address, when the test gives the sandbox one, and the paths it
+    /// was asked for.
+    pub marker: Option<String>,
+    pub marker_seen: Vec<String>,
+    /// The program's page in a browser: the document it leaves for a URL, and the URLs its
+    /// scripts request.
+    pub page: Option<PageHandler>,
 }
+
+pub type PageHandler = Box<dyn FnMut(&str) -> (String, Vec<String>)>;
 
 impl Fake {
     pub fn new(fingerprint: &str, handler: Handler) -> Fake {
@@ -53,6 +62,9 @@ impl Fake {
             sources: Vec::new(),
             provided: Vec::new(),
             service: None,
+            marker: None,
+            marker_seen: Vec::new(),
+            page: None,
         }
     }
 
@@ -199,11 +211,24 @@ impl Sandbox for Fake {
     }
 
     fn marker_paths(&mut self) -> Vec<String> {
-        Vec::new()
+        self.marker_seen.clone()
     }
 
     fn marker_base(&self, _public: bool) -> Option<String> {
-        None
+        self.marker.clone()
+    }
+
+    fn render_url(&mut self, path: &str) -> Result<String, String> {
+        let page = self.page.as_mut().ok_or("this runtime has no browser that reaches the program")?;
+        let (document, requested) = page(path);
+        if let Some(base) = &self.marker {
+            for url in requested {
+                if let Some(rest) = url.strip_prefix(base.as_str()) {
+                    self.marker_seen.push(rest.to_string());
+                }
+            }
+        }
+        Ok(document)
     }
 
     fn logs(&mut self) -> String {

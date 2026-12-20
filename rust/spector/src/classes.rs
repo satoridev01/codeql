@@ -547,6 +547,7 @@ const RULE_ALIASES: &[(&str, &str)] = &[
     ("concatenated-sql-query", "sql-injection"),
     ("unsafe-quoting", "sql-injection"),
     ("request-forgery", "ssrf"),
+    ("client-side-request-forgery", "ssrf"),
     ("full-ssrf", "ssrf"),
     ("partial-ssrf", "ssrf"),
     ("server-side-request-forgery", "ssrf"),
